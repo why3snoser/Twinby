@@ -4055,8 +4055,9 @@ function renderPresetDetail(){
     +'<span class="hint" id="likeStatusLine"></span>'
     +'</div>';
 
-  html+='<div style="margin-top:16px"><label class="l">Сообщения для рассылки (по одному на строку — при мэтче без нашего ответа уйдёт случайное)</label>'
-    +'<textarea id="broadcastMessages" rows="4" style="width:100%" onchange="saveBroadcastMessages()">'+esc(pcfg.messages||'')+'</textarea></div>';
+  html+='<div style="margin-top:16px"><label class="l" for="broadcastMessages">Сообщения для рассылки (по одному на строку — при мэтче без нашего ответа уйдёт случайное)</label>'
+    +'<textarea id="broadcastMessages" aria-describedby="broadcastMessageHint" rows="4" style="width:100%" onchange="saveBroadcastMessages()">'+esc(pcfg.messages||'')+'</textarea>'
+    +'<div id="broadcastMessageHint" class="hint">Вставь <code>{name}</code>, чтобы подставить имя собеседника.</div></div>';
   html+='<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
     +'<div><label class="l">Пауза рассылки, сек (от)</label><input type="number" step="0.1" min="0" id="msgDelayMin" value="'+esc(pcfg.msg_delay_min||'0.5')+'" style="max-width:90px" onchange="saveDelaySetting(\'msg_delay_min\',\'msgDelayMin\')"></div>'
     +'<div><label class="l">до</label><input type="number" step="0.1" min="0" id="msgDelayMax" value="'+esc(pcfg.msg_delay_max||'1.5')+'" style="max-width:90px" onchange="saveDelaySetting(\'msg_delay_max\',\'msgDelayMax\')"></div>'
@@ -5513,8 +5514,13 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: "th
                             break
                         if not messages:
                             continue
+                        interlocutor = chat.get("interlocutor")
+                        name = interlocutor.get("name") if isinstance(interlocutor, dict) else ""
+                        name = name.strip() if isinstance(name, str) else ""
+                        text = random.choice(messages).replace("{name}", name).strip()
+                        if not text:
+                            continue
                         operation = f"отправка в чат {chat_id}"
-                        text = random.choice(messages)
                         c.call("POST", path, json={"id": str(uuid.uuid4()), "text": text, "attaches": []})
                     except _WebClientResponseError as exc:
                         if exc.status_code not in (404, 410):
@@ -5525,9 +5531,7 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: "th
 
                     sent += 1
                     _increment_account_stat(label, acc, "messages_sent", tee)
-                    interlocutor = chat.get("interlocutor")
-                    who = interlocutor.get("name", "?") if isinstance(interlocutor, dict) else "?"
-                    tee(f"MSG #{sent} -> {who}: {text!r}")
+                    tee(f"MSG #{sent} -> {name or '?'}: {text!r}")
                     _mark_messaged(chat_id, label, text)
                     if stop_event.wait(random.uniform(delay_min, delay_max)):
                         break
