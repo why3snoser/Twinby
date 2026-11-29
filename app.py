@@ -3338,6 +3338,12 @@ def send_liveness(c, video_file, tee) -> None:
     tee(f"❌ Верификация НЕ пройдена после {max_attempts} попыток")
 
 
+class _WebClientResponseError(RuntimeError):
+    def __init__(self, method: str, path: str, response: httpx.Response) -> None:
+        self.status_code = response.status_code
+        super().__init__(f"{method} {path} -> {response.status_code}: {response.text[:300]}")
+
+
 def _make_web_client(token: str, dry: bool, tee, proxy: str = ""):
     """Создаёт WebClient с логированием. proxy (если задан) — закреплённый за
     аккаунтом прокси (ip:port:user:pass или уже готовый http://...)."""
@@ -3347,7 +3353,7 @@ def _make_web_client(token: str, dry: bool, tee, proxy: str = ""):
             # Точечный опрос чатов (список/история/счётчик/мэтчи-без-переписки)
             # не логируем — это фоновый polling, он забивал лог мусором и не
             # нёс полезной информации по сравнению с самими LIKE/MSG-строками.
-            # Ошибки (>=400) всё равно всплывают ниже через RuntimeError.
+            # Ошибки HTTP всплывают ниже через _WebClientResponseError.
             is_noisy_poll = path.startswith("/api/chats/")
             if not is_noisy_poll:
                 tee(f"{method} {shown}" + (" [dry-run]" if self.dry and method != "GET" else ""))
@@ -3355,7 +3361,7 @@ def _make_web_client(token: str, dry: bool, tee, proxy: str = ""):
                 return {}
             r = self.http.request(method, path, **kw)
             if r.status_code >= 400:
-                raise RuntimeError(f"{method} {path} -> {r.status_code}: {r.text[:300]}")
+                raise _WebClientResponseError(method, path, r)
             return r.json() if r.content else {}
 
     if "refreshToken" in token or '"' in token:
@@ -4197,7 +4203,22 @@ function renderPresetJob(kind, state){
   const stopId = 'stop' + kind[0].toUpperCase() + kind.slice(1) + 'Btn';
   const line = document.getElementById(kind + 'StatusLine');
   if (!line) return;
-  line.textContent = state.running ? presetJobLabels[kind] : 'остановлено';
+  let status = state.running ? presetJobLabels[kind] : 'остановлено';
+  if (kind === 'broadcast') {
+    const accounts = Object.values(state.accounts || {});
+    if (state.running && accounts.length) {
+      const active = accounts.filter(account => account.state !== 'stopped');
+      const retrying = active.filter(account => account.state === 'retrying');
+      const lastPoll = accounts.map(account => account.last_poll_at).filter(Boolean).sort().pop();
+      status = 'работают ' + (active.length - retrying.length) + ' из ' + accounts.length;
+      if (retrying.length) status += ' · ждут повтора: ' + retrying.length;
+      if (lastPoll) status += ' · последний опрос: ' + new Date(lastPoll).toLocaleTimeString();
+    } else if (!state.running && accounts.length === 1 && accounts[0].stopped_reason) {
+      status += ' · ' + accounts[0].stopped_reason;
+    }
+    if (state.unavailable) status = 'статус рассылки недоступен';
+  }
+  line.textContent = status;
   document.getElementById(kind + 'Btn').style.display = state.running ? 'none' : '';
   document.getElementById(stopId).style.display = state.running ? '' : 'none';
 }
@@ -4208,18 +4229,25 @@ async function pollPresetJob(monitor, kind){
   let delay = 1000;
   try {
     const query = new URLSearchParams({preset:monitor.preset, job_id:state.id, after:state.cursor});
-    const response = await fetch('/api/preset-' + kind + '/status?' + query, {cache:'no-store'});
+    const response = await fetch('/api/preset-' + kind + '/status?' + query, {
+      cache:'no-store', signal:AbortSignal.timeout?.(10000)
+    });
     if (!response.ok) throw new Error();
     const data = await response.json();
     if (monitor !== presetJobMonitor || monitor.preset !== OPEN_PRESET) return;
     state.id = data.job_id;
     state.cursor = data.next_cursor;
-    state.running = data.running || data.has_more;
+    state.running = data.running || (kind === 'like' && data.has_more);
+    state.accounts = data.accounts;
+    state.unavailable = false;
     appendPresetLog(data.log);
     renderPresetJob(kind, state);
     if (data.has_more) delay = 0;
   } catch {
-    // Retry with the same cursor after a failed request.
+    if (kind === 'broadcast' && monitor === presetJobMonitor && monitor.preset === OPEN_PRESET) {
+      state.unavailable = true;
+      renderPresetJob(kind, state);
+    }
   } finally {
     if (monitor === presetJobMonitor && monitor.preset === OPEN_PRESET) {
       setTimeout(() => pollPresetJob(monitor, kind), delay);
@@ -4250,6 +4278,8 @@ async function requestPresetJob(kind, action){
     if (action === 'start' && OPEN_PRESET === preset) {
       const state = presetJobMonitor.jobs[kind];
       state.running = true;
+      state.accounts = {};
+      state.unavailable = false;
       renderPresetJob(kind, state);
     }
   } catch (error) {
@@ -5331,26 +5361,38 @@ def api_preset_like_status():
 # тот же _is_limit_error/_is_token_expired_error/_refresh_account_jwt. Если
 # окажется иначе — лог покажет точную ошибку с сервера.
 BROADCAST_POLL_SEC = 20  # пауза между проходами по списку чатов одного аккаунта
+BROADCAST_MAX_RETRY_SEC = 5 * 60
 
 BROADCAST_JOBS_LOCK = threading.Lock()
 BROADCAST_JOBS: dict[str, dict] = {}  # preset -> {"running","stop_event","log","accounts"}
 
 
-def _chat_list_all_pages(c, max_pages: int = 10) -> list[dict]:
+def _chat_page_results(result: object) -> list[dict]:
+    if not isinstance(result, dict):
+        raise ValueError("В ответе чатов ожидался объект JSON")
+    results = result.get("results")
+    if results is None:
+        return []
+    if not isinstance(results, list) or any(not isinstance(item, dict) for item in results):
+        raise ValueError("Неожиданный формат results в ответе чатов")
+    return results
+
+
+def _chat_list_all_pages(c, stop_event: threading.Event, max_pages: int = 10) -> list[dict]:
     """Проходит /api/chats/list/ по всем страницам (через поле next), до
     max_pages на всякий случай, чтобы не крутиться вечно при баге пагинации."""
     chats: list[dict] = []
     page = 1
-    while page <= max_pages:
+    while page <= max_pages and not stop_event.is_set():
         result = c.call("GET", f"{CHATS_LIST_PATH}?size=20&page={page}")
-        chats.extend(result.get("results") or [])
+        chats.extend(_chat_page_results(result))
         if not result.get("next"):
             break
         page += 1
     return chats
 
 
-def _empty_chats_all_pages(c, max_pages: int = 10) -> list[dict]:
+def _empty_chats_all_pages(c, stop_event: threading.Event, max_pages: int = 10) -> list[dict]:
     """Проходит EMPTY_CHATS_PATH (мэтчи без переписки — "New matches" в
     приложении) по страницам. В ответе нет lastMessage вообще (там его
     физически не бывает — чат ещё пустой), поэтому элементы отсюда приводим
@@ -5359,9 +5401,9 @@ def _empty_chats_all_pages(c, max_pages: int = 10) -> list[dict]:
     size = 20
     raw: list[dict] = []
     page = 1
-    while page <= max_pages:
+    while page <= max_pages and not stop_event.is_set():
         result = c.call("GET", f"{EMPTY_CHATS_PATH}?size={size}&page={page}")
-        batch = result.get("results") or []
+        batch = _chat_page_results(result)
         raw.extend(batch)
         has_next = result.get("next")
         if has_next is None:
@@ -5382,7 +5424,7 @@ def _empty_chats_all_pages(c, max_pages: int = 10) -> list[dict]:
     return normalized
 
 
-def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: "threading.Event", tee,
+def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: "threading.Event", tee, report,
                                  delay_min: float = 0.5, delay_max: float = 1.5) -> dict:
     """Непрерывно опрашивает список чатов аккаунта. Для каждого чата, где мы
     ещё НИ РАЗУ не писали (проверяется не только по lastMessage.ownerId —
@@ -5400,134 +5442,142 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: "th
     proxy = acc.get("proxy", "")
     my_id = str(acc.get("user_id") or "")
 
-    def build_client():
-        return _make_web_client(ACCOUNTS[label]["jwt"], False, tee, proxy=proxy)
-
-    c = build_client()
+    jwt = acc["jwt"]
+    c = _make_web_client(jwt, False, tee, proxy=proxy)
     sent = checked = errors = 0
-    stopped_reason = ""
-    token_refresh_failed = False
+    stopped_reason = "остановлено"
+    retry_delay = BROADCAST_POLL_SEC
+    refresh_attempted = False
+    resume_after = ""
 
-    while not stop_event.is_set():
-        try:
-            chats = _chat_list_all_pages(c)
-        except RuntimeError as e:
-            msg = str(e)
-            if _is_token_expired_error(msg) and not token_refresh_failed:
-                if _refresh_account_jwt(label, tee):
-                    c = build_client()
-                    continue
-                token_refresh_failed = True
-                stopped_reason = "токен истёк, обновить не удалось"
+    try:
+        while not stop_event.is_set():
+            if ACCOUNTS.get(label) is not acc or acc.get("dead") or not acc.get("jwt"):
+                stopped_reason = "аккаунт удалён или недоступен"
                 break
-            if _is_limit_error(msg):
-                tee(f"лимит на списке чатов, жду {LIKE_COOLDOWN_SEC // 60} мин...")
-                if _cooldown_wait(LIKE_COOLDOWN_SEC, stop_event):
-                    stopped_reason = "остановлено"
-                    break
-                continue
-            errors += 1
-            tee(f"ошибка получения списка чатов: {msg[:150]}")
-            if errors >= 5:
-                stopped_reason = "много обычных ошибок подряд"
-                break
-            if _cooldown_wait(BROADCAST_POLL_SEC, stop_event):
-                stopped_reason = "остановлено"
-                break
-            continue
 
-        try:
-            empty_chats = _empty_chats_all_pages(c)
-        except RuntimeError as e:
-            msg = str(e)
-            if _is_token_expired_error(msg) and not token_refresh_failed:
-                if _refresh_account_jwt(label, tee):
-                    c = build_client()
-                    continue
-                token_refresh_failed = True
-                stopped_reason = "токен истёк, обновить не удалось"
-                break
-            # Мэтчи без переписки — вторичный источник, не валим из-за него
-            # весь цикл рассылки (основные chats уже получены выше).
-            empty_chats = []
-            tee(f"не удалось получить мэтчи без переписки: {msg[:150]}")
-
-        seen_ids = {str(chat.get("id") or "") for chat in chats}
-        new_matches = [ec for ec in empty_chats if str(ec.get("id") or "") not in seen_ids]
-        if new_matches:
-            tee(f"мэтчей без переписки (New matches), не входящих в chats/list: {len(new_matches)}")
-        chats = chats + new_matches
-
-        for chat in chats:
-            if stop_event.is_set():
-                stopped_reason = "остановлено"
-                break
-            checked += 1
-            chat_id = str(chat.get("id") or "")
-            if not chat_id or _was_messaged(chat_id):
-                continue
-            last = chat.get("lastMessage") or {}
-            if last and str(last.get("ownerId") or "") == my_id:
-                # Последнее сообщение в чате уже от нас — считаем отвеченным,
-                # в полную историю за этим не лезем (быстрый, но надёжный путь).
-                _mark_messaged(chat_id, label, "(уже отвечали — lastMessage наш)")
-                continue
+            report(state="polling")
+            delay = BROADCAST_POLL_SEC
+            retry_reason = ""
+            operation = "список чатов"
+            chat_id = ""
             try:
-                hist = c.call("GET", f"{CHAT_MESSAGES_PATH_TMPL.format(chat_id=chat_id)}?page=1&size=40")
-            except RuntimeError as e:
-                msg = str(e)
-                if _is_token_expired_error(msg) and not token_refresh_failed:
-                    if _refresh_account_jwt(label, tee):
-                        c = build_client()
-                        continue
-                    token_refresh_failed = True
-                    stopped_reason = "токен истёк, обновить не удалось"
+                chats = _chat_list_all_pages(c, stop_event)
+                if stop_event.is_set():
                     break
-                errors += 1
-                tee(f"ошибка истории чата {chat_id}: {msg[:150]}")
-                continue
-            already_sent = any(str(m.get("ownerId") or "") == my_id for m in (hist.get("results") or []))
-            if already_sent:
-                _mark_messaged(chat_id, label, "(уже отвечали — найдено в истории)")
-                continue
-            if not messages:
-                continue
-            text = random.choice(messages)
-            try:
-                c.call("POST", CHAT_MESSAGES_PATH_TMPL.format(chat_id=chat_id),
-                       json={"id": str(uuid.uuid4()), "text": text, "attaches": []})
-            except RuntimeError as e:
-                msg = str(e)
-                if _is_token_expired_error(msg) and not token_refresh_failed:
-                    if _refresh_account_jwt(label, tee):
-                        c = build_client()
-                        continue
-                    token_refresh_failed = True
-                    stopped_reason = "токен истёк, обновить не удалось"
-                    break
-                if _is_limit_error(msg):
-                    tee(f"лимит отправки сообщений, жду {LIKE_COOLDOWN_SEC // 60} мин...")
-                    if _cooldown_wait(LIKE_COOLDOWN_SEC, stop_event):
-                        stopped_reason = "остановлено"
+                operation = "мэтчи без переписки"
+                try:
+                    empty_chats = _empty_chats_all_pages(c, stop_event)
+                except (_WebClientResponseError, httpx.RequestError, ValueError) as exc:
+                    if isinstance(exc, _WebClientResponseError) and exc.status_code in (401, 429):
+                        raise
+                    empty_chats = []
+                    retry_reason = f"{operation}: {type(exc).__name__}: {str(exc)[:150]}"
+
+                seen_ids = {str(chat.get("id") or "") for chat in chats}
+                new_matches = [chat for chat in empty_chats if str(chat.get("id") or "") not in seen_ids]
+                if new_matches:
+                    tee(f"мэтчей без переписки (New matches), не входящих в chats/list: {len(new_matches)}")
+
+                chats.extend(new_matches)
+                if resume_after:
+                    # После ошибки в одном чате начинаем следующий проход со следующего чата.
+                    for index, chat in enumerate(chats, start=1):
+                        if str(chat.get("id") or "") == resume_after:
+                            chats = chats[index:] + chats[:index]
+                            break
+                    resume_after = ""
+
+                for chat in chats:
+                    if stop_event.is_set():
                         break
-                    continue
-                errors += 1
-                tee(f"ошибка отправки в чат {chat_id}: {msg[:150]}")
-                if errors >= 5:
-                    stopped_reason = "много обычных ошибок подряд"
+                    checked += 1
+                    chat_id = str(chat.get("id") or "")
+                    if not chat_id or _was_messaged(chat_id):
+                        continue
+                    operation = f"проверка чата {chat_id}"
+                    last = chat.get("lastMessage") or {}
+                    if not isinstance(last, dict):
+                        raise ValueError("Неожиданный формат lastMessage")
+                    if last and str(last.get("ownerId") or "") == my_id:
+                        _mark_messaged(chat_id, label, "(уже отвечали — lastMessage наш)")
+                        continue
+
+                    path = CHAT_MESSAGES_PATH_TMPL.format(chat_id=chat_id)
+                    try:
+                        hist = _chat_page_results(c.call("GET", f"{path}?page=1&size=40"))
+                        if any(str(m.get("ownerId") or "") == my_id for m in hist):
+                            _mark_messaged(chat_id, label, "(уже отвечали — найдено в истории)")
+                            continue
+                        if stop_event.is_set():
+                            break
+                        if not messages:
+                            continue
+                        operation = f"отправка в чат {chat_id}"
+                        text = random.choice(messages)
+                        c.call("POST", path, json={"id": str(uuid.uuid4()), "text": text, "attaches": []})
+                    except _WebClientResponseError as exc:
+                        if exc.status_code not in (404, 410):
+                            raise
+                        errors += 1
+                        tee(f"{operation}: чат недоступен ({exc.status_code})")
+                        continue
+
+                    sent += 1
+                    _increment_account_stat(label, acc, "messages_sent", tee)
+                    interlocutor = chat.get("interlocutor")
+                    who = interlocutor.get("name", "?") if isinstance(interlocutor, dict) else "?"
+                    tee(f"MSG #{sent} -> {who}: {text!r}")
+                    _mark_messaged(chat_id, label, text)
+                    if stop_event.wait(random.uniform(delay_min, delay_max)):
+                        break
+            except (_WebClientResponseError, httpx.RequestError, ValueError, OSError) as exc:
+                if stop_event.is_set():
                     break
-                continue
-            sent += 1
-            _increment_account_stat(label, acc, "messages_sent", tee)
-            who = (chat.get("interlocutor") or {}).get("name", "?")
-            tee(f"MSG #{sent} -> {who}: {text!r}")
-            _mark_messaged(chat_id, label, text)
-            time.sleep(random.uniform(delay_min, delay_max))
-        if stopped_reason:
-            break
-        if _cooldown_wait(BROADCAST_POLL_SEC, stop_event):
-            stopped_reason = "остановлено"
-            break
+                status = exc.status_code if isinstance(exc, _WebClientResponseError) else None
+                reason = f"{operation}: {type(exc).__name__}: {str(exc)[:150]}"
+                if status == 401:
+                    expired = _is_token_expired_error(str(exc))
+                    token_changed = acc["jwt"] != jwt
+                    if not refresh_attempted and (token_changed or (expired and _refresh_account_jwt(label, tee))):
+                        refresh_attempted = True
+                        jwt = acc["jwt"]
+                        replacement = _make_web_client(jwt, False, tee, proxy=proxy)
+                        c.http.close()
+                        c = replacement
+                        continue
+                    errors += 1
+                    stopped_reason = "токен истёк, обновить не удалось" if expired else reason
+                    break
+                if status == 429:
+                    delay = LIKE_COOLDOWN_SEC
+                elif status is not None and 400 <= status < 500 and status != 408:
+                    errors += 1
+                    stopped_reason = reason
+                    break
+                elif chat_id:
+                    resume_after = chat_id
+                retry_reason = reason
+
+            if stop_event.is_set():
+                break
+            if retry_reason:
+                errors += 1
+                if delay == BROADCAST_POLL_SEC:
+                    delay = retry_delay
+                    retry_delay = min(retry_delay * 2, BROADCAST_MAX_RETRY_SEC)
+                tee(f"{retry_reason}. Следующий опрос через {delay} сек.")
+                report(state="retrying", sent=sent, checked=checked, errors=errors,
+                       last_error=retry_reason, retry_in=delay)
+            else:
+                retry_delay = BROADCAST_POLL_SEC
+                refresh_attempted = False
+                report(state="waiting", sent=sent, checked=checked, errors=errors,
+                       last_poll_at=datetime.now(timezone.utc).isoformat(),
+                       last_error="", retry_in=0)
+            stop_event.wait(delay)
+    finally:
+        c.http.close()
 
     return {"sent": sent, "checked": checked, "errors": errors, "stopped_reason": stopped_reason}
 
@@ -5547,23 +5597,42 @@ def _run_preset_broadcast_job(preset: str, messages: list[str]) -> None:
     preset_cfg = _load_presets().get(preset) or {}
     delay_min, delay_max = _preset_delay(preset_cfg, "msg_delay_min", "msg_delay_max", 0.5, 1.5)
     job["log"].append(f"Старт рассылки: {len(accs)} анкет(ы), сообщений в списке: {len(messages)}, пауза {delay_min}-{delay_max} сек.")
+    with BROADCAST_JOBS_LOCK:
+        job["accounts"].update({label: {"state": "polling", "sent": 0, "checked": 0, "errors": 0} for label in accs})
 
     def worker(label):
         tee = lambda m: job["log"].append(f"[{label}] {m}")
+
+        def report(**changes):
+            with BROADCAST_JOBS_LOCK:
+                job["accounts"][label].update(changes)
+
         try:
-            res = _broadcast_loop_for_account(label, messages, stop_event, tee, delay_min=delay_min, delay_max=delay_max)
+            res = _broadcast_loop_for_account(label, messages, stop_event, tee, report,
+                                              delay_min=delay_min, delay_max=delay_max)
         except Exception as exc:
-            tee(f"Ошибка фоновой задачи: {exc}")
+            reason = f"{type(exc).__name__}: {exc}"
+            tee(f"Ошибка фоновой задачи: {reason}")
+            report(state="stopped", stopped_reason=reason, retry_in=0)
             return
-        with BROADCAST_JOBS_LOCK:
-            job["accounts"][label] = res
+        report(**res, state="stopped", retry_in=0)
         tee(f"готово: отправлено {res['sent']}, проверено чатов {res['checked']}, стоп: {res.get('stopped_reason') or '-'}")
 
-    threads = [threading.Thread(target=worker, args=(label,), daemon=True) for label in accs]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    threads = []
+    try:
+        for label in accs:
+            thread = threading.Thread(target=worker, args=(label,), daemon=True)
+            thread.start()
+            threads.append(thread)
+    except Exception as exc:
+        stop_event.set()
+        with BROADCAST_JOBS_LOCK:
+            for label in accs[len(threads):]:
+                job["accounts"][label].update(state="stopped", stopped_reason=f"Не удалось запустить поток: {exc}")
+        raise
+    finally:
+        for thread in threads:
+            thread.join()
 
     job["log"].append("Все анкеты пресета завершили рассылку (или были остановлены).")
 
@@ -5586,9 +5655,18 @@ def api_preset_broadcast_start():
         job = {"id": uuid.uuid4().hex, "running": True, "stop_event": threading.Event(),
                "log": [], "accounts": {}}
         BROADCAST_JOBS[preset] = job
-    th = threading.Thread(target=_run_job, args=(job, BROADCAST_JOBS_LOCK, _run_preset_broadcast_job, preset, messages),
-                          daemon=True)
-    th.start()
+    try:
+        thread = threading.Thread(
+            target=_run_job, args=(job, BROADCAST_JOBS_LOCK, _run_preset_broadcast_job, preset, messages),
+            daemon=True,
+        )
+        thread.start()
+    except (OSError, RuntimeError) as exc:
+        error = f"Не удалось запустить рассылку: {exc}"
+        with BROADCAST_JOBS_LOCK:
+            job["log"].append(error)
+            job["running"] = False
+        return jsonify(ok=False, error=error), 503
     return jsonify({"ok": True})
 
 
