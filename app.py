@@ -28,6 +28,185 @@ from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
 
+
+def _run_local_profile_demo(arguments: list[str]) -> None:
+    from argparse import ArgumentParser
+    from calendar import monthrange
+    from datetime import date, timedelta
+    from random import choice, randint, sample
+
+    parser = ArgumentParser(prog="app.py --demo-profile", description="Офлайн-предпросмотр тестовой анкеты.")
+    parser.add_argument("--age", type=int, required=True, help="исполненный возраст (18–120)")
+    parser.add_argument("--height", type=int, required=True, help="рост в сантиметрах (50–250)")
+    parser.add_argument("--gender", choices=("m", "f"), required=True, help="пул тестовых интересов")
+    parser.add_argument("--extra-photos", type=int, choices=range(1, 6), default=1, help="число доп. фото")
+    parser.add_argument("--preview", action="store_true", help="открыть локальную страницу с выбором фото")
+    args = parser.parse_args(arguments)
+    if not 18 <= args.age <= 120:
+        parser.error("возраст должен быть от 18 до 120")
+    if not 50 <= args.height <= 250:
+        parser.error("рост должен быть от 50 до 250 см")
+
+    today = date.today()
+
+    def years_ago(years: int) -> date:
+        year = today.year - years
+        day = min(today.day, monthrange(year, today.month)[1])
+        return today.replace(year=year, day=day)
+
+    earliest = years_ago(args.age + 1) + timedelta(days=1)
+    latest = years_ago(args.age)
+    birthday = earliest + timedelta(days=randint(0, (latest - earliest).days))
+    height = randint(max(50, args.height - 2), min(250, args.height + 2))
+    interest_pool = {
+        "m": ("Рок", "Поп", "Тренажёрный зал", "Бильярд", "Велосипед", "Футбол", "Кино", "Путешествия"),
+        "f": ("Танцы", "Пение", "Музыка", "Макияж", "Фотография", "Кино", "Йога", "Путешествия"),
+    }[args.gender]
+    interests = sample(interest_pool, randint(3, 5))
+    profile_details = (
+        f"Возраст: {args.age} · Дата рождения: {birthday:%d.%m.%Y}",
+        f"Рост: {height} см",
+        f"Интересы: {', '.join(interests)}",
+    )
+    if args.preview:
+        _open_local_profile_preview(profile_details, args.extra_photos)
+        return
+
+    main_photo_pool = [f"Демо: основное №{number}" for number in range(1, 9)]
+    extra_photo_pool = [f"Демо: дополнительное №{number}" for number in range(1, 13)]
+    photos = [choice(main_photo_pool), *sample(extra_photo_pool, args.extra_photos)]
+
+    print("Тестовая анкета (без загрузки фото и отправки данных)")
+    print(*profile_details, sep="\n")
+    for position, photo in enumerate(photos, start=1):
+        print(f"Фото {position}: {photo}")
+
+
+def _open_local_profile_preview(profile_details: tuple[str, ...], extra_count: int) -> None:
+    from html import escape
+    from webbrowser import open as open_browser
+
+    template = r"""<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>Офлайн-предпросмотр анкеты</title>
+<style>
+body { font: 1rem system-ui, sans-serif; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; }
+label { display: block; margin: 1rem 0; }
+input[type=file] { display: block; margin-top: .35rem; max-width: 100%; }
+#photos { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .8rem; }
+figure { margin: 0; min-width: 0; }
+img { width: 100%; height: 11rem; object-fit: contain; background: #f4f4f4; }
+figcaption { overflow-wrap: anywhere; }
+</style>
+<h1>Офлайн-предпросмотр анкеты</h1>
+@@DETAILS@@
+<p>Фото остаются в браузере и никуда не отправляются.</p>
+<label>Папка основных фото <input id="main-photos" type="file" webkitdirectory multiple></label>
+<label>Отдельная папка дополнительных фото <input id="extra-photos" type="file" webkitdirectory multiple></label>
+<label>Количество дополнительных фото <input id="count" type="number" min="1" max="5" value="@@COUNT@@"></label>
+<button id="pick" type="button">Выбрать фото случайно</button>
+<p id="status" role="status"></p>
+<div id="photos"></div>
+<script>
+const mainInput = document.getElementById("main-photos");
+const extraInput = document.getElementById("extra-photos");
+const countInput = document.getElementById("count");
+const status = document.getElementById("status");
+const photos = document.getElementById("photos");
+const previewUrls = [];
+
+function photoKey(file) {
+    return JSON.stringify([file.name, file.size, file.lastModified]);
+}
+
+function photoPool(input) {
+    const pool = new Map();
+    for (const file of input.files) {
+        if (file.size > 0 && /\.(jpe?g|png|webp|gif|avif)$/i.test(file.name)) {
+            pool.set(photoKey(file), file);
+        }
+    }
+    return pool;
+}
+
+function clearPreview() {
+    photos.replaceChildren();
+    for (const url of previewUrls.splice(0)) URL.revokeObjectURL(url);
+    status.textContent = "";
+}
+
+for (const input of [mainInput, extraInput, countInput]) {
+    input.addEventListener("input", clearPreview);
+}
+
+document.getElementById("pick").addEventListener("click", () => {
+    clearPreview();
+    const count = countInput.valueAsNumber;
+    if (!Number.isInteger(count) || count < 1 || count > 5) {
+        status.textContent = "Введи целое число от 1 до 5.";
+        return;
+    }
+
+    const mainPool = [...photoPool(mainInput).values()];
+    const extraPool = photoPool(extraInput);
+    if (!mainPool.length || extraPool.size < count) {
+        status.textContent = `Нужно хотя бы одно основное и ${count} отдельных дополнительных фото.`;
+        return;
+    }
+    const candidates = extraPool.size === count
+        ? mainPool.filter(file => !extraPool.has(photoKey(file)))
+        : mainPool;
+    if (!candidates.length) {
+        status.textContent = "Не хватает разных фото. Выбери отдельные папки.";
+        return;
+    }
+
+    const main = candidates[Math.floor(Math.random() * candidates.length)];
+    extraPool.delete(photoKey(main));
+    const remaining = [...extraPool.values()];
+    const selected = [main];
+    while (selected.length <= count) {
+        const index = Math.floor(Math.random() * remaining.length);
+        selected.push(remaining.splice(index, 1)[0]);
+    }
+
+    for (const [index, file] of selected.entries()) {
+        const figure = document.createElement("figure");
+        const image = document.createElement("img");
+        const caption = document.createElement("figcaption");
+        const label = index === 0 ? "Основное" : `Доп. ${index}`;
+        const url = URL.createObjectURL(file);
+        previewUrls.push(url);
+        image.alt = label;
+        image.src = url;
+        caption.textContent = `${label}: ${file.name}`;
+        figure.append(image, caption);
+        photos.append(figure);
+    }
+    status.textContent = `Выбрано фото: ${selected.length}.`;
+});
+</script>
+</html>
+"""
+    details = "\n".join(f"<p>{escape(text)}</p>" for text in profile_details)
+    page = template.replace("@@COUNT@@", str(extra_count)).replace("@@DETAILS@@", details)
+    with tempfile.NamedTemporaryFile(
+        mode="w", prefix="profile-preview-", suffix=".html", encoding="utf-8", delete=False
+    ) as preview:
+        preview.write(page)
+    path = Path(preview.name)
+    print(f"Офлайн-предпросмотр: {path}")
+    if not open_browser(path.as_uri()):
+        print("Открой этот файл в браузере вручную.")
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--demo-profile"]:
+    raise SystemExit(_run_local_profile_demo(sys.argv[2:]))
+
+
 from flask import Flask, jsonify, render_template_string, request, redirect, send_from_directory
 from jinja2.utils import htmlsafe_json_dumps
 from curl_cffi import requests as cffi_requests
