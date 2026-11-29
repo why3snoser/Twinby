@@ -26,6 +26,7 @@ import sys
 import threading
 from datetime import datetime, timezone
 from functools import wraps
+from hmac import compare_digest
 from pathlib import Path
 
 
@@ -1322,9 +1323,15 @@ def _remove_identical_account_rows() -> None:
 _remove_identical_account_rows()
 
 
-def _mark_messaged(chat_id: str, by: str, text: str) -> None:
+def _mark_messaged(chat_id: str, by: str, text: str, *, sent: dict | None = None) -> None:
+    entry = {"text": text, "ts": datetime.now(timezone.utc).isoformat(), "by": by}
+    if sent:
+        entry["sent"] = sent
     with _messaged_chats_lock:
-        MESSAGED_CHATS[chat_id] = {"text": text, "ts": datetime.now(timezone.utc).isoformat(), "by": by}
+        previous = MESSAGED_CHATS.get(chat_id)
+        if not sent and isinstance(previous, dict) and previous.get("sent"):
+            return
+        MESSAGED_CHATS[chat_id] = entry
         _save_messaged_chats(MESSAGED_CHATS)
 
 
@@ -1889,6 +1896,51 @@ pre { max-height: 380px; padding: 14px; overflow: auto; border: 1px solid var(--
 .account-flag:has(input:checked) { color: var(--success); }
 .account-flag input { flex: none; width: 24px; height: 24px; margin: 0; accent-color: var(--success); }
 .account-flags .err { margin: 0; font-size: 13px; }
+.account-modal-tabs { display: flex; gap: 8px; margin-block: 12px 16px; }
+.account-modal-tabs [aria-pressed="true"], .chat-contact[aria-pressed="true"] {
+  border-color: var(--quiet); background: var(--active); color: var(--ink);
+}
+.modal-box.modal-box--chats { width: min(100%, 880px); }
+.account-chat-grid {
+  display: grid; grid-template-columns: minmax(180px, 1fr) minmax(0, 2fr);
+  min-height: min(360px, 48dvh); border: 1px solid var(--line); border-radius: 14px;
+  overflow: hidden; background: var(--field);
+}
+.account-chat-list, .account-chat-thread { min-width: 0; padding: 12px; }
+.account-chat-list { border-inline-end: 1px solid var(--line); }
+.account-chat-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+.account-chat-name { flex: 1 1 100px; min-width: 0; overflow-wrap: anywhere; }
+.account-chat-scroll { max-height: min(440px, 46dvh); overflow: auto; overscroll-behavior: contain; }
+.chat-contact {
+  display: block; width: 100%; margin-bottom: 5px; padding: 8px 10px; text-align: start;
+  border: 1px solid transparent; border-radius: 9px; background: var(--surface); color: var(--ink);
+  cursor: pointer; overflow-wrap: anywhere;
+}
+.chat-contact small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); }
+.account-chat-messages { display: flex; flex-direction: column; gap: 8px; padding: 2px 4px 2px 0; overflow-anchor: none; }
+.chat-message {
+  align-self: flex-start; max-width: 85%; padding: 8px 11px; border-radius: 12px 12px 12px 4px;
+  background: var(--surface); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px;
+}
+.chat-message[data-direction="outgoing"] {
+  align-self: flex-end; border-radius: 12px 12px 4px 12px; background: #254039;
+}
+:root[data-theme="light"] .chat-message[data-direction="outgoing"] { background: #dcefe7; }
+.chat-message time { display: block; margin-top: 4px; font-size: 11px; color: var(--muted); }
+.account-chat-key { margin-bottom: 12px; }
+.account-chat-key input { margin-block: 4px 8px; }
+.account-chat-key input[type="password"] {
+  width: 100%; max-width: 320px; min-height: 36px; padding: 6px 10px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--field); color: var(--ink);
+}
+.chat-list-back { display: none; }
+@media (max-width: 640px) {
+  .account-chat-grid { display: block; }
+  .account-chat-list { border-inline-end: 0; }
+  .account-chat-grid[data-open] .account-chat-list,
+  .account-chat-grid:not([data-open]) .account-chat-thread { display: none; }
+  .chat-list-back { display: inline-block; }
+}
 
 @supports ((-webkit-backdrop-filter: blur(16px)) or (backdrop-filter: blur(16px))) {
   .app-sidebar { background: var(--rail-glass); -webkit-backdrop-filter: blur(22px); backdrop-filter: blur(22px); }
@@ -2076,16 +2128,25 @@ function onboardingStatusText(onboarded, error){
   return 'Не пройден'+(error?' · '+onboardingErrorText(error):'');
 }
 
+let accountModalRequest = 0;
 function openAccountModal(label){
+  const requestId = ++accountModalRequest;
   fetch('/api/accounts').then(r=>r.json()).then(all=>{
+    if (requestId !== accountModalRequest) return;
     const a=all[label];
     if(!a){alert('Аккаунт не найден');return;}
     const box=document.getElementById('acctModalBox');
     stopRedoPoll(box);
+    box._chatRequests?.abort();
+    box.classList.remove('modal-box--chats');
     box.dataset.accountLabel=label;
     box.innerHTML=''
       +'<button type="button" class="modal-close" id="acctModalCloseBtn" aria-label="Закрыть">&times;</button>'
       +'<h3 id="acctModalTitle">'+esc_(a.name||a.preset||'Аккаунт')+'</h3>'
+      +'<div class="account-modal-tabs" role="group" aria-label="Разделы анкеты">'
+      +'<button type="button" class="copy-btn" data-profile-tab aria-controls="accountProfilePanel" aria-pressed="true">Анкета</button>'
+      +'<button type="button" class="copy-btn" data-chats-tab aria-controls="accountChatsPanel" aria-pressed="false">Чаты</button></div>'
+      +'<section id="accountProfilePanel" aria-label="Анкета">'
       +'<div class="mrow"><b>Лайков:</b> <span data-account-stat="likes_done">'+esc_(a.likes_done||'0')+'</span>'
       +' &nbsp; <b>Дизлайков:</b> <span data-account-stat="dislikes_done">'+esc_(a.dislikes_done||'0')+'</span>'
       +' &nbsp; <b>Отправлено сообщений:</b> <span data-account-stat="messages_sent">'+esc_(a.messages_sent||'0')+'</span></div>'
@@ -2106,9 +2167,11 @@ function openAccountModal(label){
       +'<div class="account-flags">'
       +'<label class="account-flag"><span>Верификация пройдена</span><input type="checkbox" name="verified"></label>'
       +'<label class="account-flag"><span>Подписка (премиум)</span><input type="checkbox" name="premium"></label>'
-      +'<p class="err" role="status" hidden></p></div>';
+      +'<p class="err" role="status" hidden></p></div></section>'
+      +'<section id="accountChatsPanel" aria-label="Чаты" hidden></section>';
     const closeButton=document.getElementById('acctModalCloseBtn');
     closeButton.addEventListener('click', closeAccountModal);
+    mountAccountChats(box, label);
     const checkButton=box.querySelector('[data-check-onboarding]');
     checkButton?.addEventListener('click', ()=>checkAccountOnboarding(label, checkButton));
     const redoButton=box.querySelector('[data-redo-onboarding]');
@@ -2143,8 +2206,11 @@ function stopRedoPoll(box){
 }
 
 function closeAccountModal(){
+  accountModalRequest++;
   const box=document.getElementById('acctModalBox');
   stopRedoPoll(box);
+  box._chatRequests?.abort();
+  box.querySelector('#accountChatsPanel')?.replaceChildren();
   document.getElementById('acctModal').style.display='none';
   delete box.dataset.accountLabel;
   accountModalTrigger?.focus();
@@ -2153,6 +2219,222 @@ function closeAccountModal(){
 document.addEventListener('keydown', event => {
   if(event.key==='Escape' && document.getElementById('acctModal').style.display==='flex') closeAccountModal();
 });
+
+let accountChatsKey = '';
+const accountChatDate = new Intl.DateTimeFormat('ru-RU', {dateStyle:'short', timeStyle:'short'});
+
+function mountAccountChats(box, label) {
+  const panel = box.querySelector('#accountChatsPanel');
+  const profile = box.querySelector('#accountProfilePanel');
+  const tabs = [box.querySelector('[data-profile-tab]'), box.querySelector('[data-chats-tab]')];
+  const controller = new AbortController();
+  box._chatRequests = controller;
+  let initialized = false;
+  let selection = null;
+  let listPage = 1;
+  let listSaved = false;
+  let listPending = false;
+  let contactIds = new Set();
+
+  panel.innerHTML = '<form class="account-chat-key" hidden>'
+    +'<label class="l" for="accountChatKey">Ключ доступа к чатам</label>'
+    +'<input id="accountChatKey" type="password" autocomplete="off" required> '
+    +'<button class="copy-btn" type="submit">Открыть</button></form>'
+    +'<div class="account-chat-grid">'
+    +'<div class="account-chat-list"><div class="account-chat-bar">'
+    +'<strong class="account-chat-name">Чаты</strong><button class="copy-btn" type="button" data-refresh-list>Обновить</button></div>'
+    +'<p class="hint" data-list-status role="status" hidden></p>'
+    +'<div class="account-chat-scroll" data-contacts></div>'
+    +'<button class="copy-btn" type="button" data-more-chats hidden>Ещё чаты</button></div>'
+    +'<div class="account-chat-thread"><div class="account-chat-bar">'
+    +'<button class="copy-btn chat-list-back" type="button">К чатам</button>'
+    +'<strong class="account-chat-name" data-thread-title>Выбери чат</strong>'
+    +'<button class="copy-btn" type="button" data-refresh-thread hidden>Обновить</button></div>'
+    +'<p class="hint" data-thread-status role="status" hidden></p>'
+    +'<button class="copy-btn" type="button" data-older-messages hidden>Ранние сообщения</button>'
+    +'<div class="account-chat-scroll account-chat-messages" aria-label="Переписка" tabindex="0"></div></div></div>';
+  const grid = panel.querySelector('.account-chat-grid');
+  const keyForm = panel.querySelector('form');
+  const contacts = panel.querySelector('[data-contacts]');
+  const listStatus = panel.querySelector('[data-list-status]');
+  const threadStatus = panel.querySelector('[data-thread-status]');
+  const threadTitle = panel.querySelector('[data-thread-title]');
+  const history = panel.querySelector('.account-chat-messages');
+  const moreChats = panel.querySelector('[data-more-chats]');
+  const olderMessages = panel.querySelector('[data-older-messages]');
+  const refreshList = panel.querySelector('[data-refresh-list]');
+  const refreshThread = panel.querySelector('[data-refresh-thread]');
+  let retryAfterUnlock = null;
+
+  function setStatus(element, text) {
+    element.textContent = text;
+    element.hidden = !text;
+  }
+
+  function showTab(showChats) {
+    tabs[0].setAttribute('aria-pressed', String(!showChats));
+    tabs[1].setAttribute('aria-pressed', String(showChats));
+    profile.hidden = showChats;
+    panel.hidden = !showChats;
+    box.classList.toggle('modal-box--chats', showChats);
+    if (showChats && !initialized) {
+      initialized = true;
+      loadChats(1);
+    }
+  }
+
+  async function chatPage(params, retry) {
+    const headers = accountChatsKey ? {'X-Twinby-Chats-Key':accountChatsKey} : {};
+    const query = new URLSearchParams({label, ...params});
+    const response = await fetch('/api/accounts/chats?' + query, {
+      headers, cache:'no-store', signal:controller.signal
+    });
+    const data = await response.json();
+    if (data.unlock_required) {
+      accountChatsKey = '';
+      retryAfterUnlock = retry;
+      keyForm.hidden = false;
+      if (!panel.hidden) keyForm.querySelector('input').focus();
+    }
+    if (!response.ok) throw new Error(data.error || 'Не удалось загрузить чаты.');
+    return data;
+  }
+
+  function contactName(chat) {
+    return (chat.name || 'Чат ' + chat.id) + (chat.age ? ', ' + chat.age : '');
+  }
+
+  function messageText(message) {
+    return message.text || (message.attachment ? 'Вложение' : 'Сообщение без текста');
+  }
+
+  async function loadChats(page) {
+    if (listPending || controller.signal.aborted) return;
+    listPending = true;
+    moreChats.disabled = refreshList.disabled = true;
+    setStatus(listStatus, 'Загрузка чатов…');
+    try {
+      const data = await chatPage({page, saved:page > 1 && listSaved ? '1' : '0'}, () => loadChats(page));
+      if (page === 1) {
+        contacts.replaceChildren();
+        contactIds = new Set();
+      }
+      for (const chat of data.chats) {
+        if (contactIds.has(chat.id)) continue;
+        contactIds.add(chat.id);
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'chat-contact';
+        button.dataset.chatId = chat.id;
+        button.setAttribute('aria-pressed', String(selection?.id === chat.id));
+        const title = document.createElement('strong');
+        title.textContent = contactName(chat);
+        button.append(title);
+        if (chat.last_message) {
+          const preview = document.createElement('small');
+          const last = chat.last_message;
+          preview.textContent = (last.direction === 'outgoing' ? 'Ты: ' : '') + messageText(last);
+          button.append(preview);
+        }
+        button.addEventListener('click', () => openChat(chat));
+        contacts.append(button);
+      }
+      listPage = page;
+      listSaved = data.source === 'saved';
+      moreChats.hidden = !data.has_more;
+      setStatus(listStatus, listSaved
+        ? [data.notice, 'Показаны сохранённые отправки.'].filter(Boolean).join(' ')
+        : contactIds.size ? '' : 'Здесь пока нет чатов.');
+    } catch (error) {
+      if (error.name !== 'AbortError') setStatus(listStatus, error.message);
+    } finally {
+      listPending = false;
+      moreChats.disabled = refreshList.disabled = false;
+    }
+  }
+
+  function openChat(chat) {
+    const button = Array.from(contacts.children).find(row => row.dataset.chatId === chat.id);
+    selection = {id:chat.id, page:1, pending:false, messageIds:new Set()};
+    for (const row of contacts.children) row.setAttribute('aria-pressed', String(row === button));
+    grid.dataset.open = '';
+    threadTitle.textContent = contactName(chat);
+    refreshThread.hidden = false;
+    olderMessages.hidden = true;
+    history.replaceChildren();
+    history.focus();
+    loadMessages(selection, 1);
+  }
+
+  async function loadMessages(thread, page) {
+    if (!thread || thread.pending || controller.signal.aborted) return;
+    thread.pending = true;
+    olderMessages.disabled = refreshThread.disabled = true;
+    setStatus(threadStatus, 'Загрузка сообщений…');
+    try {
+      const data = await chatPage({chat_id:thread.id, page}, () => {
+        if (selection === thread) loadMessages(thread, page);
+      });
+      if (selection !== thread) return;
+      if (page === 1) thread.messageIds.clear();
+      const messages = data.messages.slice().sort((a,b) => (Date.parse(a.timestamp) || 0) - (Date.parse(b.timestamp) || 0));
+      const bubbles = document.createDocumentFragment();
+      for (const message of messages) {
+        if (message.id && thread.messageIds.has(message.id)) continue;
+        if (message.id) thread.messageIds.add(message.id);
+        const bubble = document.createElement('div');
+        bubble.className = 'chat-message';
+        bubble.dataset.direction = message.direction;
+        bubble.textContent = messageText(message);
+        const timestamp = Date.parse(message.timestamp);
+        if (Number.isFinite(timestamp)) {
+          const time = document.createElement('time');
+          time.dateTime = message.timestamp;
+          time.textContent = accountChatDate.format(timestamp);
+          bubble.append(time);
+        }
+        bubbles.append(bubble);
+      }
+      if (page === 1) {
+        history.replaceChildren(bubbles);
+        history.scrollTop = history.scrollHeight;
+      } else {
+        const oldHeight = history.scrollHeight;
+        history.prepend(bubbles);
+        history.scrollTop += history.scrollHeight - oldHeight;
+      }
+      thread.page = page;
+      olderMessages.hidden = !data.has_more;
+      setStatus(threadStatus, data.source === 'saved'
+        ? [data.notice, 'Показано сохранённое сообщение.'].filter(Boolean).join(' ')
+        : history.childElementCount ? '' : 'В чате пока нет сообщений.');
+    } catch (error) {
+      if (selection === thread && error.name !== 'AbortError') setStatus(threadStatus, error.message);
+    } finally {
+      thread.pending = false;
+      if (selection === thread) olderMessages.disabled = refreshThread.disabled = false;
+    }
+  }
+
+  tabs[0].addEventListener('click', () => showTab(false));
+  tabs[1].addEventListener('click', () => showTab(true));
+  refreshList.addEventListener('click', () => loadChats(1));
+  moreChats.addEventListener('click', () => loadChats(listPage + 1));
+  refreshThread.addEventListener('click', () => loadMessages(selection, 1));
+  olderMessages.addEventListener('click', () => loadMessages(selection, selection.page + 1));
+  panel.querySelector('.chat-list-back').addEventListener('click', () => {
+    delete grid.dataset.open;
+    contacts.querySelector('[aria-pressed="true"]')?.focus();
+  });
+  keyForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const input = keyForm.querySelector('input');
+    accountChatsKey = input.value.trim();
+    input.value = '';
+    keyForm.hidden = true;
+    retryAfterUnlock?.();
+  });
+}
 
 async function checkAccountOnboarding(label, button){
   const box=button.closest('.modal-box');
@@ -5426,6 +5708,154 @@ def _chat_page_results(result: object) -> list[dict]:
     return results
 
 
+_CHAT_VIEW_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_CHAT_LIST_PAGE_SIZE = 20
+_CHAT_HISTORY_PAGE_SIZE = 40
+
+
+def _chat_view_person(interlocutor: object) -> dict:
+    if not isinstance(interlocutor, dict):
+        return {"name": "", "age": None}
+    name = interlocutor.get("name")
+    age = interlocutor.get("age")
+    return {"name": name.strip() if isinstance(name, str) else "",
+            "age": age if type(age) is int and age > 0 else None}
+
+
+def _chat_view_time(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return timestamp.astimezone(timezone.utc).isoformat() if timestamp.tzinfo is not None else None
+
+
+def _chat_view_message(raw: dict, user_id: str) -> dict:
+    owner_id = str(raw.get("ownerId") or "")
+    text = raw.get("text")
+    timestamp = next((parsed for field in ("createdAt", "sentAt", "date", "timestamp")
+                      if (parsed := _chat_view_time(raw.get(field)))), None)
+    direction = "unknown"
+    if owner_id and user_id:
+        direction = "outgoing" if owner_id == user_id else "incoming"
+    return {"id": str(raw.get("id") or ""), "text": text if isinstance(text, str) else "",
+            "timestamp": timestamp, "direction": direction, "attachment": bool(raw.get("attaches"))}
+
+
+def _chat_view_summary(chat: dict, user_id: str) -> dict:
+    last = chat.get("lastMessage")
+    return {"id": str(chat.get("id") or ""), **_chat_view_person(chat.get("interlocutor")),
+            "last_message": _chat_view_message(last, user_id) if isinstance(last, dict) else None}
+
+
+def _saved_chat_view(chat_id: str, entry: object, label: str, user_id: str) -> dict | None:
+    if not isinstance(entry, dict) or entry.get("by") != label:
+        return None
+    text = entry.get("text")
+    if not isinstance(text, str) or not text.strip() or text in _existing_reply_notes:
+        return None
+    sent = entry.get("sent") or {}
+    if not isinstance(sent, dict) or (sent.get("user_id") and sent["user_id"] != user_id):
+        return None
+    message = {"id": sent.get("message_id", ""), "text": text, "direction": "outgoing",
+               "timestamp": _chat_view_time(entry.get("ts")), "attachment": False}
+    return {"id": chat_id, **_chat_view_person(sent.get("person")), "last_message": message}
+
+
+def _saved_chat_page(label: str, user_id: str, chat_id: str, page: int) -> dict:
+    if chat_id:
+        with _messaged_chats_lock:
+            saved = _saved_chat_view(chat_id, MESSAGED_CHATS.get(chat_id), label, user_id)
+        return {"messages": [saved["last_message"]] if saved and page == 1 else [], "has_more": False}
+    with _messaged_chats_lock:
+        chats = [view for key, entry in MESSAGED_CHATS.items()
+                 if _CHAT_VIEW_ID.fullmatch(key) and (view := _saved_chat_view(key, entry, label, user_id))]
+    chats.sort(key=lambda view: view["last_message"]["timestamp"] or "", reverse=True)
+    start = (page - 1) * _CHAT_LIST_PAGE_SIZE
+    end = start + _CHAT_LIST_PAGE_SIZE
+    return {"chats": chats[start:end], "has_more": len(chats) > end}
+
+
+def _account_chats_json(status=200, **data):
+    response = jsonify(data)
+    response.cache_control.no_store = True
+    return response, status
+
+
+@app.route("/api/accounts/chats", methods=["GET"])
+def api_account_chats():
+    key = os.environ.get("TWINBY_CHATS_KEY", "").strip()
+    if key:
+        supplied = request.headers.get("X-Twinby-Chats-Key", "")
+        if not compare_digest(key.encode("utf-8"), supplied.encode("utf-8")):
+            return _account_chats_json(401, unlock_required=True, error="Введи ключ доступа к чатам.")
+    elif ON_NORTHFLANK or request.remote_addr not in {"127.0.0.1", "::1"}:
+        return _account_chats_json(503, error="Для просмотра чатов задай TWINBY_CHATS_KEY в настройках сервиса.")
+
+    label = request.args.get("label", "")
+    chat_id = request.args.get("chat_id", "")
+    page = request.args.get("page", "1")
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", page) or (chat_id and not _CHAT_VIEW_ID.fullmatch(chat_id)):
+        return _account_chats_json(400, error="Некорректный чат или номер страницы.")
+    page = int(page)
+    with ACCOUNTS_LOCK:
+        account = ACCOUNTS.get(label)
+        if account is None:
+            return _account_chats_json(404, error="Анкета не найдена.")
+        jwt, proxy = account.get("jwt"), account.get("proxy") or ""
+        user_id = str(account.get("user_id") or "")
+
+    if request.args.get("saved") == "1":
+        return _account_chats_json(source="saved", **_saved_chat_page(label, user_id, chat_id, page))
+
+    if jwt:
+        url = CHAT_MESSAGES_PATH_TMPL.format(chat_id=chat_id) if chat_id else CHATS_LIST_PATH
+        size = _CHAT_HISTORY_PAGE_SIZE if chat_id else _CHAT_LIST_PAGE_SIZE
+        try:
+            client = _make_web_client(jwt, False, lambda _: None, proxy=proxy)
+            try:
+                result = client.call("GET", f"{url}?size={size}&page={page}")
+            finally:
+                client.http.close()
+            rows = _chat_page_results(result)
+            count = result.get("count")
+            if "next" in result:
+                has_more = bool(result["next"])
+            elif type(count) is int:
+                has_more = page * size < count
+            else:
+                has_more = len(rows) >= size
+            if chat_id:
+                messages = [_chat_view_message(row, user_id) for row in rows]
+                if messages or has_more or page != 1:
+                    return _account_chats_json(source="twinby", messages=messages, has_more=has_more)
+                saved = _saved_chat_page(label, user_id, chat_id, page)
+                if saved["messages"]:
+                    return _account_chats_json(source="saved", **saved)
+                return _account_chats_json(source="twinby", messages=[], has_more=False)
+            chats = [_chat_view_summary(row, user_id) for row in rows]
+            chats = [chat for chat in chats if _CHAT_VIEW_ID.fullmatch(chat["id"])]
+            if not chats and not has_more and page == 1:
+                saved = _saved_chat_page(label, user_id, chat_id, page)
+                if saved["chats"]:
+                    return _account_chats_json(source="saved", **saved)
+            return _account_chats_json(source="twinby", chats=chats, has_more=has_more)
+        except _WebClientResponseError as exc:
+            reason = f"Twinby вернул HTTP {exc.status_code}."
+        except (httpx.RequestError, httpx.InvalidURL, OSError, ValueError, RuntimeError):
+            reason = "Не удалось загрузить данные из Twinby."
+    else:
+        reason = "Для анкеты не сохранён JWT."
+
+    if page == 1:
+        saved = _saved_chat_page(label, user_id, chat_id, page)
+        if saved.get("messages") or saved.get("chats"):
+            return _account_chats_json(source="saved", notice=reason, **saved)
+    return _account_chats_json(502, error=reason)
+
+
 def _chat_list_all_pages(c, stop_event: threading.Event, max_pages: int = 10) -> list[dict]:
     """Проходит /api/chats/list/ по всем страницам (через поле next), до
     max_pages на всякий случай, чтобы не крутиться вечно при баге пагинации."""
@@ -5568,7 +5998,8 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: "th
                         if not text:
                             continue
                         operation = f"отправка в чат {chat_id}"
-                        c.call("POST", path, json={"id": str(uuid.uuid4()), "text": text, "attaches": []})
+                        message_id = str(uuid.uuid4())
+                        c.call("POST", path, json={"id": message_id, "text": text, "attaches": []})
                     except _WebClientResponseError as exc:
                         if exc.status_code not in (404, 410):
                             raise
@@ -5576,10 +6007,12 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: "th
                         tee(f"{operation}: чат недоступен ({exc.status_code})")
                         continue
 
+                    _mark_messaged(chat_id, label, text, sent={
+                        "message_id": message_id, "user_id": my_id, "person": _chat_view_person(interlocutor),
+                    })
                     sent += 1
                     _increment_account_stat(label, acc, "messages_sent", tee)
                     tee(f"MSG #{sent} -> {name or '?'}: {text!r}")
-                    _mark_messaged(chat_id, label, text)
                     if stop_event.wait(random.uniform(delay_min, delay_max)):
                         break
             except (_WebClientResponseError, httpx.RequestError, ValueError, OSError) as exc:
