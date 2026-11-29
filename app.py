@@ -1850,6 +1850,28 @@ button:disabled { opacity: .5; cursor: default; }
 .swipe-card img { max-width: min(100%, 200px); max-height: 260px; border-radius: 12px; }
 .swipe-card .meta { color: var(--muted); font-size: 13px; }
 pre { max-height: 380px; padding: 14px; overflow: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--field); color: var(--ink); font: 13px/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.preset-log {
+  --log-like-ink: #a9d7ff;
+  --log-broadcast-ink: #ffda83;
+  --log-broadcast-bg: #382b17;
+}
+:root[data-theme="light"] .preset-log {
+  --log-like-ink: #24558a;
+  --log-broadcast-ink: #714500;
+  --log-broadcast-bg: #fff0c2;
+}
+.preset-log:not(:empty) {
+  margin-top: 12px; padding: 8px; max-height: 300px; overflow-y: auto;
+  background: var(--field); border-radius: 6px; font-size: 13px;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.preset-log-row { padding: 2px 8px; border-inline-start: 3px solid transparent; }
+.preset-log-row[data-kind="like"] { color: var(--log-like-ink); }
+.preset-log-row[data-kind="broadcast"] {
+  margin-block: 2px; padding-block: 4px; border-radius: 4px;
+  color: var(--log-broadcast-ink); background: var(--log-broadcast-bg); border-inline-start-color: currentColor;
+}
+.preset-log-row > strong { font-size: .85em; letter-spacing: .025em; }
 .log-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .log-table td, .log-table th { padding: 8px; border-bottom: 1px solid var(--line); text-align: left; overflow-wrap: anywhere; }
 .modal-overlay { position: fixed; z-index: 40; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(0, 0, 0, .5); }
@@ -3885,7 +3907,7 @@ PAGE_PRESETS = r"""
 
 <div id="presetsList"></div>
 <div id="presetDetail" style="display:none"></div>
-<div id="presetLog" style="margin-top:12px"></div>
+<div id="presetLog" class="preset-log"></div>
 
 <script>
 let PRESETS={};
@@ -4166,19 +4188,28 @@ function quickAddAccounts(){
     .finally(()=>{accountImportPending=false;});
 }
 
-function logMsg(msg){
-  appendPresetLog([msg]);
+function logMsg(msg, kind){
+  appendPresetLog([msg], kind);
 }
 
-function appendPresetLog(lines){
+function appendPresetLog(lines, kind){
   if (!lines.length) return;
   const el = document.getElementById('presetLog');
-  const hasLines = el.hasChildNodes();
-  if (!hasLines) {
-    el.style.cssText='margin-top:12px;padding:8px;background:var(--field);border-radius:6px;font-size:13px;white-space:pre-wrap;max-height:300px;overflow-y:auto';
-  }
   const atBottom = el.scrollHeight - el.clientHeight - el.scrollTop <= 1;
-  el.append((hasLines ? '\n' : '') + lines.join('\n'));
+  const entries = document.createDocumentFragment();
+  for (const line of lines) {
+    const row = document.createElement('div');
+    row.className = 'preset-log-row';
+    if (kind) {
+      row.dataset.kind = kind;
+      const label = document.createElement('strong');
+      label.textContent = kind === 'broadcast' ? 'РАССЫЛКА' : 'ЛАЙКИ';
+      row.append(label, ' ');
+    }
+    row.append(line);
+    entries.append(row);
+  }
+  el.append(entries);
   if (atBottom) el.scrollTop = el.scrollHeight;
 }
 
@@ -4241,7 +4272,7 @@ async function pollPresetJob(monitor, kind){
     state.running = data.running || (kind === 'like' && data.has_more);
     state.accounts = data.accounts;
     state.unavailable = false;
-    appendPresetLog(data.log);
+    appendPresetLog(data.log, kind);
     renderPresetJob(kind, state);
     if (data.has_more) delay = 0;
   } catch {
@@ -4284,7 +4315,7 @@ async function requestPresetJob(kind, action){
       renderPresetJob(kind, state);
     }
   } catch (error) {
-    logMsg(error.message);
+    logMsg(error.message, kind);
   } finally {
     if (button?.tagName === 'BUTTON') button.disabled = false;
   }
