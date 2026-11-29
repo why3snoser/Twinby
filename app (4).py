@@ -1056,6 +1056,18 @@ input:focus,select:focus,textarea:focus{outline:2px solid #bb9cff55;border-color
 button.go{background:linear-gradient(110deg,#c0a3ff,#e6a5bf);color:#201a2b;border-radius:10px;padding:11px 17px}
 button.go:hover{filter:brightness(1.08)}.copy-btn{border-color:#4a4258;border-radius:8px;padding:7px 11px}
 .hint{color:#a29bad}.err{color:#ff9fad}.ok{color:#a8e5ce}
+.preset-log:not(:empty) {
+  margin-top: 12px; padding: 8px; max-height: 300px; overflow-y: auto;
+  background: #1a1a1a; border-radius: 6px; font-size: 13px;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.preset-log-row { padding: 2px 8px; border-inline-start: 3px solid transparent; }
+.preset-log-row[data-kind="like"] { color: #a9d7ff; }
+.preset-log-row[data-kind="broadcast"] {
+  margin-block: 2px; padding-block: 4px; border-radius: 4px;
+  color: #ffda83; background: #382b17; border-inline-start-color: currentColor;
+}
+.preset-log-row > strong { font-size: .85em; letter-spacing: .025em; }
 @media(max-width:680px){body{padding:14px 12px 40px}.tabs{overflow-x:auto}.tabs a{white-space:nowrap;padding:10px 12px;font-size:13px}.row{flex-direction:column}.acct-card{gap:12px;align-items:flex-start}}
 /* swipe card */
 .swipe-card{background:#1a1a1a;border:1px solid #333;border-radius:10px;padding:16px;margin-top:12px;text-align:center}
@@ -2646,7 +2658,7 @@ PAGE_PRESETS = r"""
 
 <div id="presetsList"></div>
 <div id="presetDetail" style="display:none"></div>
-<div id="presetLog" style="margin-top:12px"></div>
+<div id="presetLog" class="preset-log"></div>
 
 <script>
 let PRESETS={};
@@ -2850,11 +2862,28 @@ function quickAddAccounts(){
   }).catch(e=>logMsg('Ошибка запроса: '+e));
 }
 
-function logMsg(msg){
-  const el=document.getElementById('presetLog');
-  el.style.cssText='padding:8px;background:#1a1a1a;border-radius:6px;font-size:13px;white-space:pre-wrap;max-height:300px;overflow-y:auto';
-  el.innerText+=(el.innerText?'\n':'')+msg;
-  el.scrollTop=el.scrollHeight;
+function logMsg(msg, kind){
+  appendPresetLog([msg], kind);
+}
+
+function appendPresetLog(lines, kind){
+  if (!lines.length) return;
+  const el = document.getElementById('presetLog');
+  const entries = document.createDocumentFragment();
+  for (const line of lines) {
+    const row = document.createElement('div');
+    row.className = 'preset-log-row';
+    if (kind) {
+      row.dataset.kind = kind;
+      const label = document.createElement('strong');
+      label.textContent = kind === 'broadcast' ? 'РАССЫЛКА' : 'ЛАЙКИ';
+      row.append(label, ' ');
+    }
+    row.append(line);
+    entries.append(row);
+  }
+  el.append(entries);
+  el.scrollTop = el.scrollHeight;
 }
 
 // --- Лайкать: параллельно по всем анкетам пресета, с поллингом статуса ---
@@ -2869,7 +2898,7 @@ function startPresetLike(){
   .then(r=>r.json()).then(d=>{
     if(!d.ok){alert(d.error||'Не удалось начать');return;}
     LIKE_LOG_SHOWN=0;
-    logMsg('--- '+OPEN_PRESET+': запускаю лайканье по всем анкетам пресета ---');
+    logMsg('--- '+OPEN_PRESET+': запускаю лайканье по всем анкетам пресета ---', 'like');
     startLikePolling(OPEN_PRESET);
     refreshLikeButtonState();
   });
@@ -2890,7 +2919,7 @@ function startLikePolling(preset){
 
 function pollPresetLike(preset){
   fetch('/api/preset-like/status?preset='+encodeURIComponent(preset)).then(r=>r.json()).then(d=>{
-    (d.log||[]).slice(LIKE_LOG_SHOWN).forEach(m=>logMsg(m));
+    appendPresetLog((d.log||[]).slice(LIKE_LOG_SHOWN), 'like');
     LIKE_LOG_SHOWN=(d.log||[]).length;
     const line=document.getElementById('likeStatusLine');
     if(line) line.innerText=d.running?'лайкает...':'остановлено';
@@ -2932,7 +2961,7 @@ function startPresetBroadcast(){
   .then(r=>r.json()).then(d=>{
     if(!d.ok){alert(d.error||'Не удалось начать');return;}
     BROADCAST_LOG_SHOWN=0;
-    logMsg('--- '+OPEN_PRESET+': запускаю рассылку по мэтчам без ответа ---');
+    logMsg('--- '+OPEN_PRESET+': запускаю рассылку по мэтчам без ответа ---', 'broadcast');
     startBroadcastPolling(OPEN_PRESET);
     refreshBroadcastButtonState();
   });
@@ -2953,7 +2982,7 @@ function startBroadcastPolling(preset){
 
 function pollPresetBroadcast(preset){
   fetch('/api/preset-broadcast/status?preset='+encodeURIComponent(preset)).then(r=>r.json()).then(d=>{
-    (d.log||[]).slice(BROADCAST_LOG_SHOWN).forEach(m=>logMsg(m));
+    appendPresetLog((d.log||[]).slice(BROADCAST_LOG_SHOWN), 'broadcast');
     BROADCAST_LOG_SHOWN=(d.log||[]).length;
     const line=document.getElementById('broadcastStatusLine');
     if(line) line.innerText=d.running?'рассылка работает...':'остановлено';

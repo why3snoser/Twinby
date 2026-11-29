@@ -26,6 +26,7 @@ import sys
 import threading
 from datetime import datetime, timezone
 from functools import wraps
+from hmac import compare_digest
 from pathlib import Path
 
 
@@ -1064,6 +1065,72 @@ if ON_NORTHFLANK:
 ACCOUNTS_LOCK = threading.RLock()
 ACCOUNT_STAT_FIELDS = ("likes_done", "dislikes_done", "messages_sent")
 ACCOUNT_IMPORT_LOCK = threading.Lock()
+ACCOUNT_MODERATION_BLOCKED = 3
+ACCOUNT_BLOCKED_MESSAGE = "Анкета заблокирована."
+ACCOUNT_MODERATION_CHECK_INTERVAL = 600
+ACCOUNT_MODERATION_CHECKS: dict[str, tuple[int, float]] = {}
+ACCOUNT_MODERATION_LOCKS = {}
+
+
+def _profile_moderation_status(profile: object) -> int | None:
+    status = profile.get("moderationStatus") if isinstance(profile, dict) else None
+    return status if type(status) is int and status in (0, 1, 2, ACCOUNT_MODERATION_BLOCKED) else None
+
+
+def _account_is_blocked(account: dict) -> bool:
+    return account.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED
+
+
+def _remember_account_blocked(label: str, account: dict) -> None:
+    with ACCOUNTS_LOCK:
+        if ACCOUNTS.get(label) is not account or _account_is_blocked(account):
+            return
+        account["moderation_status"] = ACCOUNT_MODERATION_BLOCKED
+        try:
+            _save_accounts(ACCOUNTS)
+        except OSError:
+            app.logger.exception("Не удалось сохранить блокировку анкеты.")
+
+
+def _record_account_moderation(label: str, account: dict, token: str, profile: object) -> None:
+    if _profile_moderation_status(profile) != ACCOUNT_MODERATION_BLOCKED:
+        return
+    with ACCOUNTS_LOCK:
+        known_id, profile_id = account.get("user_id"), profile.get("id")
+        if account.get("jwt") == token and (not known_id or not profile_id or str(known_id) == str(profile_id)):
+            _remember_account_blocked(label, account)
+
+
+def _check_account_blocked(label: str, account: dict) -> bool:
+    if _account_is_blocked(account):
+        return True
+    last = ACCOUNT_MODERATION_CHECKS.get(label)
+    if last and last[0] == id(account) and time.monotonic() < last[1]:
+        return False
+    with ACCOUNTS_LOCK:
+        lock = ACCOUNT_MODERATION_LOCKS.setdefault(label, threading.Lock())
+    with lock:
+        if _account_is_blocked(account):
+            return True
+        last = ACCOUNT_MODERATION_CHECKS.get(label)
+        if last and last[0] == id(account) and time.monotonic() < last[1]:
+            return False
+        token = account.get("jwt")
+        if ACCOUNTS.get(label) is not account or not token:
+            return False
+        try:
+            with httpx.Client(
+                base_url=tw.BASE, timeout=10, proxy=_normalize_proxy(account.get("proxy") or "") or None,
+                headers={"User-Agent": tw.UA, "Accept": "application/json",
+                         "Authorization": f"{tw.AUTH_SCHEME} {token}", **tw.ORIGIN_HEADERS},
+            ) as client:
+                response = client.get(tw.API["me"])
+                if response.is_success:
+                    _record_account_moderation(label, account, token, response.json())
+        except (httpx.RequestError, httpx.InvalidURL, OSError, ValueError, ImportError):
+            pass
+        ACCOUNT_MODERATION_CHECKS[label] = (id(account), time.monotonic() + ACCOUNT_MODERATION_CHECK_INTERVAL)
+        return _account_is_blocked(account)
 
 
 def _single_account_import(handler):
@@ -1079,10 +1146,10 @@ def _single_account_import(handler):
     return run
 
 
-def _find_saved_account(*, user_id="", vk_token="", vk_id=""):
+def _find_saved_account(*, user_id="", vk_token="", vk_id="", jwt=""):
     with ACCOUNTS_LOCK:
         accounts = ACCOUNTS.copy()
-        for field, value in (("user_id", user_id), ("vk_token", vk_token), ("vk_id", vk_id)):
+        for field, value in (("user_id", user_id), ("vk_token", vk_token), ("vk_id", vk_id), ("jwt", jwt)):
             wanted = str(value or "").strip()
             if wanted:
                 match = next(((label, account) for label, account in accounts.items()
@@ -1090,6 +1157,11 @@ def _find_saved_account(*, user_id="", vk_token="", vk_id=""):
                 if match is not None:
                     return match
     return None
+
+
+def _blocked_saved_jwt(token: str) -> bool:
+    match = _find_saved_account(jwt=token)
+    return bool(match and _account_is_blocked(match[1]))
 
 
 def _saved_account_result(match) -> dict:
@@ -1322,9 +1394,15 @@ def _remove_identical_account_rows() -> None:
 _remove_identical_account_rows()
 
 
-def _mark_messaged(chat_id: str, by: str, text: str) -> None:
+def _mark_messaged(chat_id: str, by: str, text: str, *, sent: dict | None = None) -> None:
+    entry = {"text": text, "ts": datetime.now(timezone.utc).isoformat(), "by": by}
+    if sent:
+        entry["sent"] = sent
     with _messaged_chats_lock:
-        MESSAGED_CHATS[chat_id] = {"text": text, "ts": datetime.now(timezone.utc).isoformat(), "by": by}
+        previous = MESSAGED_CHATS.get(chat_id)
+        if not sent and isinstance(previous, dict) and previous.get("sent"):
+            return
+        MESSAGED_CHATS[chat_id] = entry
         _save_messaged_chats(MESSAGED_CHATS)
 
 
@@ -1361,7 +1439,7 @@ def _register_vk_token(vk_token: str, proxy: str = "") -> dict:
             if not jwt_token:
                 return {"ok": False, "error": f"нет accessToken: {json.dumps(data, ensure_ascii=False)[:300]}"}
 
-            user_name, user_id = "", ""
+            user_name, user_id, moderation_status = "", "", None
             try:
                 me_resp = client.get(
                     f"{tw.BASE}{tw.API['me']}",
@@ -1372,13 +1450,14 @@ def _register_vk_token(vk_token: str, proxy: str = "") -> dict:
                     me = me_resp.json()
                     user_name = me.get("name", "")
                     user_id = str(me.get("id", ""))
+                    moderation_status = _profile_moderation_status(me)
             except Exception:
                 pass
     except Exception as e:
         return {"ok": False, "error": f"сетевая ошибка: {e}"}
 
     return {"ok": True, "jwt": jwt_token, "user_id": user_id, "name": user_name,
-            "refresh_token": data.get("refreshToken", "")}
+            "refresh_token": data.get("refreshToken", ""), "moderation_status": moderation_status}
 
 def _page(tab: str, content: str, log: str = None, error: str = None) -> str:
     """Wrap a server-rendered page in the shared navigation and appearance."""
@@ -1406,85 +1485,76 @@ PAGE_LAYOUT = """
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#18191b">
+<meta name="theme-color" content="#0e0d15">
 <title>{{PAGE_TITLE}} · Twinby Tool</title>
 <script>
 try {
   if (localStorage.getItem('twinby-theme') === 'light') {
     document.documentElement.dataset.theme = 'light';
-    document.querySelector('meta[name="theme-color"]').content = '#f5f5f6';
+    document.querySelector('meta[name="theme-color"]').content = '#f4f1f7';
   }
 } catch {}
 </script>
+<script defer src="/static/twinby-scene.js"></script>
 <style>
 :root {
   color-scheme: dark;
-  --canvas: #111214;
-  --wall: #333539;
-  --wall-light: #56595d;
-  --page: #18191b;
-  --rail: #242528;
-  --rail-glass: rgba(33, 34, 37, .67);
-  --dock: #28292c;
-  --dock-glass: rgba(43, 44, 47, .76);
-  --surface: #232426;
-  --field: #191a1c;
-  --hover: #303134;
-  --ink: #f3f3f4;
-  --muted: #b5b6bb;
-  --quiet: #a1a3a8;
-  --line: rgba(255, 255, 255, .115);
-  --rim: rgba(255, 255, 255, .25);
-  --shine: rgba(255, 255, 255, .13);
-  --active: rgba(255, 255, 255, .11);
-  --button-top: #f7f7f7;
-  --button-bottom: #d4d5d7;
-  --button-ink: #151618;
+  --canvas: #08070c;
+  --wall: #191426;
+  --wall-light: #302344;
+  --page: #0e0d15;
+  --rail: #12101a;
+  --rail-glass: rgba(20, 16, 28, .85);
+  --dock: #1d1828;
+  --dock-glass: rgba(26, 21, 37, .88);
+  --surface: #17141f;
+  --field: #100e18;
+  --hover: #251e33;
+  --ink: #f5eff7;
+  --muted: #beb3c9;
+  --quiet: #a99bb7;
+  --line: rgba(219, 193, 251, .15);
+  --rim: rgba(225, 208, 247, .28);
+  --shine: rgba(233, 213, 255, .08);
+  --active: rgba(197, 158, 243, .14);
+  --button-top: #f2e8ff;
+  --button-bottom: #d5b8f4;
+  --button-ink: #1e142b;
   --danger: #ffacac;
   --warn: #eccd8d;
   --success: #a6ceba;
-  --hero-base: #212225;
-  --hero-lit: #35373b;
-  --fold-ink: rgba(0, 0, 0, .68);
-  --fold-body: rgba(118, 120, 124, .36);
-  --fold-light: rgba(241, 242, 244, .64);
-  --frame-gap: clamp(14px, 2.4vw, 38px);
-  --radius: 28px;
-  --pane-pad: clamp(25px, 3.3vw, 54px);
+  --frame-gap: clamp(12px, 2vw, 30px);
+  --radius: 24px;
+  --pane-pad: clamp(24px, 3.1vw, 46px);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --canvas: #d5d6d8;
-  --wall: #b6b8bc;
-  --wall-light: #f3f3f4;
-  --page: #f5f5f6;
-  --rail: #e3e4e6;
-  --rail-glass: rgba(235, 236, 238, .65);
-  --dock: #e8e9eb;
-  --dock-glass: rgba(240, 240, 242, .79);
+  --canvas: #dfd8eb;
+  --wall: #c9bddb;
+  --wall-light: #f4eefb;
+  --page: #f4f1f7;
+  --rail: #eae4f0;
+  --rail-glass: rgba(239, 233, 246, .82);
+  --dock: #eae4f1;
+  --dock-glass: rgba(245, 239, 251, .89);
   --surface: #fff;
-  --field: #f5f5f6;
-  --hover: #e9e9eb;
-  --ink: #1c1d20;
-  --muted: #56585e;
-  --quiet: #62646b;
-  --line: rgba(22, 23, 26, .14);
+  --field: #f4f0f8;
+  --hover: #e8def1;
+  --ink: #241b2e;
+  --muted: #5a4b68;
+  --quiet: #685879;
+  --line: rgba(45, 26, 62, .15);
   --rim: rgba(255, 255, 255, .86);
   --shine: rgba(255, 255, 255, .67);
-  --active: rgba(255, 255, 255, .65);
-  --button-top: #38393c;
-  --button-bottom: #212225;
+  --active: rgba(157, 111, 194, .14);
+  --button-top: #593a75;
+  --button-bottom: #422857;
   --button-ink: #fff;
   --danger: #a02d35;
   --warn: #785816;
   --success: #306445;
-  --hero-base: #e4e5e7;
-  --hero-lit: #ccced1;
-  --fold-ink: rgba(82, 84, 89, .42);
-  --fold-body: rgba(252, 252, 253, .28);
-  --fold-light: rgba(255, 255, 255, .95);
 }
 
 * { box-sizing: border-box; }
@@ -1506,8 +1576,8 @@ body::before {
   z-index: -1;
   pointer-events: none;
   background:
-    radial-gradient(90% 150% at -22% 108%, transparent 49%, var(--wall) 58%, var(--wall-light) 60%, var(--wall) 61%, transparent 69%),
-    radial-gradient(90% 140% at 101% -58%, var(--wall-light), var(--wall) 51%, var(--canvas) 73%);
+    radial-gradient(ellipse at 15% 115%, var(--wall) 0%, transparent 65%),
+    radial-gradient(ellipse at 87% -20%, var(--wall-light) 0%, var(--wall) 28%, transparent 68%);
 }
 a { color: inherit; }
 button, input, select, textarea { font: inherit; }
@@ -1528,8 +1598,9 @@ button, select, input[type="checkbox"], input[type="radio"] { cursor: pointer; }
 
 .app-shell {
   display: grid;
-  grid-template-columns: clamp(196px, 16vw, 238px) minmax(0, 1fr);
+  grid-template-columns: clamp(192px, 16vw, 224px) minmax(0, 1fr);
   min-height: calc(100vh - var(--frame-gap) - var(--frame-gap));
+  max-width: 1680px;
   margin: 0 auto;
   border: 1px solid var(--line);
   border-top-color: var(--rim);
@@ -1570,10 +1641,10 @@ button, select, input[type="checkbox"], input[type="radio"] { cursor: pointer; }
   place-items: center;
   width: 37px;
   height: 37px;
-  border: 1px solid rgba(255, 255, 255, .35);
+  border: 1px solid #ad90cf;
   border-radius: 12px;
-  background: linear-gradient(148deg, #66686d 0%, #292a2e 47%, #191a1c 66%, #46474b);
-  box-shadow: inset 0 1px 1px rgba(255, 255, 255, .45), inset 0 -1px 2px rgba(0, 0, 0, .7), 0 2px 5px rgba(0, 0, 0, .24);
+  background: radial-gradient(ellipse at 28% 0%, #8666ac, #3e2a57 48%, #21172e 96%);
+  box-shadow: inset 0 1px 1px #ebceff55, 0 2px 10px #1e152a88;
   color: #fff;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-size: 20px;
@@ -1678,47 +1749,51 @@ button, select, input[type="checkbox"], input[type="radio"] { cursor: pointer; }
   overflow: hidden;
   display: flex;
   align-items: end;
-  min-height: clamp(122px, 11vw, 155px);
-  margin-bottom: 24px;
-  padding: 24px clamp(24px, 2.6vw, 40px);
-  border: 1px solid var(--line);
-  border-radius: 22px;
-  background: linear-gradient(106deg, var(--hero-base) 18%, var(--hero-lit));
-  box-shadow: inset 0 1px var(--shine);
+  min-height: clamp(226px, 23vw, 326px);
+  margin-bottom: 26px;
+  padding: clamp(26px, 4vw, 52px);
+  border: 1px solid #3e2e53;
+  border-radius: 20px;
+  color: #f9f1ff;
+  background:
+    radial-gradient(ellipse at 62% 47%, #392451 0%, #1a122c 30%, transparent 69%),
+    radial-gradient(ellipse at 109% 80%, #291a41, transparent 61%),
+    linear-gradient(#0b0914, #110c1b 45%, #090711);
+  box-shadow: inset 0 1px #dbc1fb1a, 0 12px 36px #07050b3d;
+}
+.page-heading::after {
+  content: "";
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, #090712c9, #0907124f 42%, transparent 76%),
+              linear-gradient(0deg, #09071274, transparent 64%);
 }
 .page-heading h1 {
   position: relative;
   z-index: 1;
   margin: 0;
-  font-size: clamp(32px, 3.3vw, 52px);
-  font-weight: 640;
-  letter-spacing: -.052em;
-  line-height: 1.08;
+  font-size: clamp(38px, 5.2vw, 76px);
+  font-weight: 760;
+  letter-spacing: -.065em;
+  line-height: 1.03;
+  text-shadow: 0 3px 30px #080610;
   overflow-wrap: anywhere;
+  animation: heading-enter .7s cubic-bezier(.19, .7, .22, 1) both;
 }
-.glass-fold {
+.hero-landscape {
   position: absolute;
   z-index: -1;
   pointer-events: none;
-  inset: 0 0 0 33%;
-  overflow: hidden;
-  -webkit-mask-image: linear-gradient(90deg, transparent, #000 28%);
-  mask-image: linear-gradient(90deg, transparent, #000 28%);
-}
-.glass-fold::before, .glass-fold::after {
-  content: "";
-  position: absolute;
+  inset: 0;
   width: 100%;
-  height: 280%;
-  right: -10%;
-  top: -222%;
-  border: 1px solid var(--fold-light);
-  border-radius: 50%;
-  transform: rotate(-24deg);
-  background: linear-gradient(177deg, transparent 53%, var(--fold-ink) 75%, var(--fold-body) 91%, var(--fold-light) 100%);
-  box-shadow: inset -3px -5px 12px rgba(255, 255, 255, .16), 2px 7px 13px var(--fold-ink);
+  height: 100%;
 }
-.glass-fold::after { top: -166%; right: -18%; width: 91%; z-index: -1; }
+@keyframes heading-enter { from { opacity: .12; transform: translateY(12px); } }
+@keyframes surface-enter { from { opacity: .25; transform: translateY(9px); } }
+@keyframes overlay-enter { from { background-color: transparent; } }
+.surface-enter { animation: surface-enter .48s cubic-bezier(.19, .7, .22, 1); }
 h2, h3, h4, legend { color: var(--ink); }
 h2, h3 { margin: 24px 0 10px; font-weight: 620; letter-spacing: -.03em; line-height: 1.25; }
 h3 { font-size: 19px; }
@@ -1794,7 +1869,7 @@ button.go, .copy-btn, .sug button {
   text-align: center;
   text-decoration: none;
   cursor: pointer;
-  transition: background-color .15s, filter .15s;
+  transition: background-color .2s, border-color .2s, filter .2s, translate .2s;
 }
 button.go {
   margin-top: 14px;
@@ -1818,7 +1893,7 @@ button:disabled { opacity: .5; cursor: default; }
 .chip input:checked + span { background: var(--ink); color: var(--button-ink); }
 .chip input:focus-visible + span { outline: 2px solid var(--ink); outline-offset: 2px; }
 .chip input:disabled + span { opacity: .48; cursor: default; }
-.acct-card { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin: 9px 0; padding: 16px 18px; }
+.acct-card { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin: 9px 0; padding: 16px 18px; transition: border-color .22s; }
 .acct-card > .info { min-width: 0; flex: 1 1 210px; }
 .acct-card[data-account-label] { cursor: pointer; }
 .account-title {
@@ -1835,6 +1910,15 @@ button:disabled { opacity: .5; cursor: default; }
 }
 .account-status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .account-status[data-enabled="true"] { color: var(--success); }
+.account-status--blocked { display: none; }
+[data-account-blocked="true"] .account-status--blocked {
+  display: inline-flex; color: var(--danger); font-weight: 650;
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  background: color-mix(in srgb, var(--danger) 11%, var(--field));
+}
+[data-account-blocked="true"] [data-account-flag],
+[data-account-blocked="true"] [data-account-profile-actions],
+[data-account-blocked="true"] .account-flag { display: none; }
 .acct-card .jwt {
   display: block; margin-top: 8px; color: var(--quiet); font: 12px/1.4 ui-monospace, monospace;
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
@@ -1850,10 +1934,32 @@ button:disabled { opacity: .5; cursor: default; }
 .swipe-card img { max-width: min(100%, 200px); max-height: 260px; border-radius: 12px; }
 .swipe-card .meta { color: var(--muted); font-size: 13px; }
 pre { max-height: 380px; padding: 14px; overflow: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--field); color: var(--ink); font: 13px/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.preset-log {
+  --log-like-ink: #a9d7ff;
+  --log-broadcast-ink: #ffda83;
+  --log-broadcast-bg: #382b17;
+}
+:root[data-theme="light"] .preset-log {
+  --log-like-ink: #24558a;
+  --log-broadcast-ink: #714500;
+  --log-broadcast-bg: #fff0c2;
+}
+.preset-log:not(:empty) {
+  margin-top: 12px; padding: 8px; max-height: 300px; overflow-y: auto;
+  background: var(--field); border-radius: 6px; font-size: 13px;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.preset-log-row { padding: 2px 8px; border-inline-start: 3px solid transparent; }
+.preset-log-row[data-kind="like"] { color: var(--log-like-ink); }
+.preset-log-row[data-kind="broadcast"] {
+  margin-block: 2px; padding-block: 4px; border-radius: 4px;
+  color: var(--log-broadcast-ink); background: var(--log-broadcast-bg); border-inline-start-color: currentColor;
+}
+.preset-log-row > strong { font-size: .85em; letter-spacing: .025em; }
 .log-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .log-table td, .log-table th { padding: 8px; border-bottom: 1px solid var(--line); text-align: left; overflow-wrap: anywhere; }
-.modal-overlay { position: fixed; z-index: 40; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(0, 0, 0, .5); }
-.modal-box { width: min(100%, 470px); max-height: calc(100% - 24px); overflow: auto; padding: 22px; border: 1px solid var(--rim); border-radius: 22px; background: var(--dock); color: var(--ink); box-shadow: 0 15px 60px rgba(0, 0, 0, .3); }
+.modal-overlay { position: fixed; z-index: 40; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(8, 5, 16, .64); animation: overlay-enter .25s ease; }
+.modal-box { width: min(100%, 470px); max-height: calc(100% - 24px); overflow: auto; padding: 22px; border: 1px solid var(--rim); border-radius: 22px; background: var(--dock); color: var(--ink); box-shadow: 0 15px 60px rgba(0, 0, 0, .3); animation: surface-enter .32s cubic-bezier(.19, .7, .22, 1); }
 .modal-box h3 { margin: 0 52px 14px 0; overflow-wrap: anywhere; }
 .modal-box .mrow { margin-top: 10px; font-size: 14px; }
 .modal-box .mono { font: 13px/1.5 ui-monospace, monospace; }
@@ -1867,6 +1973,51 @@ pre { max-height: 380px; padding: 14px; overflow: auto; border: 1px solid var(--
 .account-flag:has(input:checked) { color: var(--success); }
 .account-flag input { flex: none; width: 24px; height: 24px; margin: 0; accent-color: var(--success); }
 .account-flags .err { margin: 0; font-size: 13px; }
+.account-modal-tabs { display: flex; gap: 8px; margin-block: 12px 16px; }
+.account-modal-tabs [aria-pressed="true"], .chat-contact[aria-pressed="true"] {
+  border-color: var(--quiet); background: var(--active); color: var(--ink);
+}
+.modal-box.modal-box--chats { width: min(100%, 880px); }
+.account-chat-grid {
+  display: grid; grid-template-columns: minmax(180px, 1fr) minmax(0, 2fr);
+  min-height: min(360px, 48dvh); border: 1px solid var(--line); border-radius: 14px;
+  overflow: hidden; background: var(--field);
+}
+.account-chat-list, .account-chat-thread { min-width: 0; padding: 12px; }
+.account-chat-list { border-inline-end: 1px solid var(--line); }
+.account-chat-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+.account-chat-name { flex: 1 1 100px; min-width: 0; overflow-wrap: anywhere; }
+.account-chat-scroll { max-height: min(440px, 46dvh); overflow: auto; overscroll-behavior: contain; }
+.chat-contact {
+  display: block; width: 100%; margin-bottom: 5px; padding: 8px 10px; text-align: start;
+  border: 1px solid transparent; border-radius: 9px; background: var(--surface); color: var(--ink);
+  cursor: pointer; overflow-wrap: anywhere;
+}
+.chat-contact small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); }
+.account-chat-messages { display: flex; flex-direction: column; gap: 8px; padding: 2px 4px 2px 0; overflow-anchor: none; }
+.chat-message {
+  align-self: flex-start; max-width: 85%; padding: 8px 11px; border-radius: 12px 12px 12px 4px;
+  background: var(--surface); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px;
+}
+.chat-message[data-direction="outgoing"] {
+  align-self: flex-end; border-radius: 12px 12px 4px 12px; background: #254039;
+}
+:root[data-theme="light"] .chat-message[data-direction="outgoing"] { background: #dcefe7; }
+.chat-message time { display: block; margin-top: 4px; font-size: 11px; color: var(--muted); }
+.account-chat-key { margin-bottom: 12px; }
+.account-chat-key input { margin-block: 4px 8px; }
+.account-chat-key input[type="password"] {
+  width: 100%; max-width: 320px; min-height: 36px; padding: 6px 10px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--field); color: var(--ink);
+}
+.chat-list-back { display: none; }
+@media (max-width: 640px) {
+  .account-chat-grid { display: block; }
+  .account-chat-list { border-inline-end: 0; }
+  .account-chat-grid[data-open] .account-chat-list,
+  .account-chat-grid:not([data-open]) .account-chat-thread { display: none; }
+  .chat-list-back { display: inline-block; }
+}
 
 @supports ((-webkit-backdrop-filter: blur(16px)) or (backdrop-filter: blur(16px))) {
   .app-sidebar { background: var(--rail-glass); -webkit-backdrop-filter: blur(22px); backdrop-filter: blur(22px); }
@@ -1875,8 +2026,8 @@ pre { max-height: 380px; padding: 14px; overflow: auto; border: 1px solid var(--
 @media (hover: hover) {
   .tabs a:hover, .theme-toggle:hover { color: var(--ink); background-color: var(--active); }
   .copy-btn:hover, .sug button:hover, .chip span:hover { background-color: var(--hover); }
-  button.go:hover { filter: brightness(1.08); }
-  .acct-card[onclick]:hover { border-color: var(--quiet); }
+  button.go:not(:disabled):hover { filter: brightness(1.08); translate: 0 -1px; }
+  .acct-card[onclick]:hover { border-color: var(--quiet); background: var(--hover); }
   .account-flag:hover, .modal-close:hover { background: var(--hover); }
 }
 @media (max-width: 760px), (pointer: coarse) and (max-width: 1000px) and (max-height: 520px) {
@@ -1910,9 +2061,8 @@ pre { max-height: 380px; padding: 14px; overflow: auto; border: 1px solid var(--
     padding: 14px max(16px, env(safe-area-inset-right, 0px)) calc(100px + env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
     border-radius: 0;
   }
-  .page-heading { min-height: 108px; margin-bottom: 16px; padding: 18px 20px; border-radius: 19px; }
-  .page-heading h1 { font-size: clamp(29px, 7.5vw, 37px); }
-  .glass-fold { left: 39%; }
+  .page-heading { min-height: 190px; margin-bottom: 16px; padding: 21px 20px; border-radius: 17px; }
+  .page-heading h1 { font-size: clamp(32px, 9.2vw, 51px); }
   .page-heading + .hint { margin-bottom: 16px; }
   .form-panel { grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 13px; padding: 16px; }
   .form-panel > div:first-child { grid-column: 1 / -1; }
@@ -1940,7 +2090,7 @@ pre { max-height: 380px; padding: 14px; overflow: auto; border: 1px solid var(--
   .tabs { background: var(--dock); }
 }
 @media (orientation: landscape) and (pointer: coarse) and (max-width: 1000px) and (max-height: 520px) {
-  .page-heading { min-height: 74px; margin-bottom: 14px; padding-block: 12px; }
+  .page-heading { min-height: 118px; margin-bottom: 14px; padding-block: 16px; }
   .tabs a { flex-direction: row; gap: 7px; min-height: 44px; font-size: 12px; }
   .form-panel { grid-template-columns: minmax(0, 1fr) minmax(92px, 120px) auto; }
   .form-panel > div:first-child { grid-column: auto; }
@@ -1970,7 +2120,7 @@ pre { max-height: 380px; padding: 14px; overflow: auto; border: 1px solid var(--
     <div class="page-inner">
       <header class="page-heading">
         <h1>{{PAGE_TITLE}}</h1>
-        <span class="glass-fold" aria-hidden="true"></span>
+        <canvas class="hero-landscape" aria-hidden="true"></canvas>
       </header>
       {{CONTENT}}
       {{LOG}}
@@ -1989,7 +2139,7 @@ function updateThemeToggle() {
   const light = document.documentElement.dataset.theme === 'light';
   themeToggle.querySelector('.theme-label').textContent = light ? 'Тёмная тема' : 'Светлая тема';
   themeToggle.setAttribute('aria-label', light ? 'Включить тёмную тему' : 'Включить светлую тему');
-  document.querySelector('meta[name="theme-color"]').content = light ? '#f5f5f6' : '#18191b';
+  document.querySelector('meta[name="theme-color"]').content = light ? '#f4f1f7' : '#0e0d15';
 }
 themeToggle.addEventListener('click', () => {
   const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
@@ -2008,6 +2158,10 @@ let latestAccountStats = {};
 let accountStatsLoading = false;
 
 function renderLiveAccountStats() {
+  for (const card of document.querySelectorAll('[data-account-blocked][data-account-label]')) {
+    const blocked = latestAccountStats[card.dataset.accountLabel]?.blocked;
+    if (typeof blocked === 'boolean') card.dataset.accountBlocked = String(blocked);
+  }
   for (const stat of document.querySelectorAll('[data-account-stat]')) {
     const label = stat.closest('[data-account-label]')?.dataset.accountLabel;
     if (label === undefined || !Object.hasOwn(latestAccountStats, label)) continue;
@@ -2054,25 +2208,36 @@ function onboardingStatusText(onboarded, error){
   return 'Не пройден'+(error?' · '+onboardingErrorText(error):'');
 }
 
+let accountModalRequest = 0;
 function openAccountModal(label){
+  const requestId = ++accountModalRequest;
   fetch('/api/accounts').then(r=>r.json()).then(all=>{
+    if (requestId !== accountModalRequest) return;
     const a=all[label];
     if(!a){alert('Аккаунт не найден');return;}
     const box=document.getElementById('acctModalBox');
     stopRedoPoll(box);
+    box._chatRequests?.abort();
+    box.classList.remove('modal-box--chats');
     box.dataset.accountLabel=label;
+    box.dataset.accountBlocked=String(a.moderation_status===3);
     box.innerHTML=''
       +'<button type="button" class="modal-close" id="acctModalCloseBtn" aria-label="Закрыть">&times;</button>'
       +'<h3 id="acctModalTitle">'+esc_(a.name||a.preset||'Аккаунт')+'</h3>'
+      +'<div class="account-modal-tabs" role="group" aria-label="Разделы анкеты">'
+      +'<button type="button" class="copy-btn" data-profile-tab aria-controls="accountProfilePanel" aria-pressed="true">Анкета</button>'
+      +'<button type="button" class="copy-btn" data-chats-tab aria-controls="accountChatsPanel" aria-pressed="false">Чаты</button></div>'
+      +'<section id="accountProfilePanel" aria-label="Анкета">'
       +'<div class="mrow"><b>Лайков:</b> <span data-account-stat="likes_done">'+esc_(a.likes_done||'0')+'</span>'
       +' &nbsp; <b>Дизлайков:</b> <span data-account-stat="dislikes_done">'+esc_(a.dislikes_done||'0')+'</span>'
       +' &nbsp; <b>Отправлено сообщений:</b> <span data-account-stat="messages_sent">'+esc_(a.messages_sent||'0')+'</span></div>'
+      +'<span class="account-status account-status--blocked">Заблокирован</span>'
       +'<div class="mrow"><b>Пресет:</b> '+esc_(a.preset||'—')+' &nbsp; <b>Город:</b> '+esc_(a.city||'—')+'</div>'
       +'<div class="mrow"><b>Онбординг:</b> <span data-onboarding-status>'+esc_(onboardingStatusText(a.onboarded,a.onboard_error))+'</span>'
       +' &nbsp; <b>Видео:</b> '+(a.video_verified?'Подтверждено':'—')+'</div>'
-      +(a.jwt?'<div class="mrow">'
+      +(a.jwt && a.moderation_status!==3?'<div class="mrow" data-account-profile-actions>'
         +'<div class="actions-row">'
-        +(!a.onboarded?'<button type="button" class="copy-btn" data-check-onboarding>Проверить статус</button>':'')
+        +'<button type="button" class="copy-btn" data-check-onboarding>Проверить статус</button>'
         +'<button type="button" class="go" data-redo-onboarding style="margin-top:0">Перепройти онбординг</button>'
         +'</div>'
         +'<div class="hint" role="status" data-onboarding-result hidden></div>'
@@ -2084,9 +2249,11 @@ function openAccountModal(label){
       +'<div class="account-flags">'
       +'<label class="account-flag"><span>Верификация пройдена</span><input type="checkbox" name="verified"></label>'
       +'<label class="account-flag"><span>Подписка (премиум)</span><input type="checkbox" name="premium"></label>'
-      +'<p class="err" role="status" hidden></p></div>';
+      +'<p class="err" role="status" hidden></p></div></section>'
+      +'<section id="accountChatsPanel" aria-label="Чаты" hidden></section>';
     const closeButton=document.getElementById('acctModalCloseBtn');
     closeButton.addEventListener('click', closeAccountModal);
+    mountAccountChats(box, label);
     const checkButton=box.querySelector('[data-check-onboarding]');
     checkButton?.addEventListener('click', ()=>checkAccountOnboarding(label, checkButton));
     const redoButton=box.querySelector('[data-redo-onboarding]');
@@ -2121,8 +2288,11 @@ function stopRedoPoll(box){
 }
 
 function closeAccountModal(){
+  accountModalRequest++;
   const box=document.getElementById('acctModalBox');
   stopRedoPoll(box);
+  box._chatRequests?.abort();
+  box.querySelector('#accountChatsPanel')?.replaceChildren();
   document.getElementById('acctModal').style.display='none';
   delete box.dataset.accountLabel;
   accountModalTrigger?.focus();
@@ -2131,6 +2301,222 @@ function closeAccountModal(){
 document.addEventListener('keydown', event => {
   if(event.key==='Escape' && document.getElementById('acctModal').style.display==='flex') closeAccountModal();
 });
+
+let accountChatsKey = '';
+const accountChatDate = new Intl.DateTimeFormat('ru-RU', {dateStyle:'short', timeStyle:'short'});
+
+function mountAccountChats(box, label) {
+  const panel = box.querySelector('#accountChatsPanel');
+  const profile = box.querySelector('#accountProfilePanel');
+  const tabs = [box.querySelector('[data-profile-tab]'), box.querySelector('[data-chats-tab]')];
+  const controller = new AbortController();
+  box._chatRequests = controller;
+  let initialized = false;
+  let selection = null;
+  let listPage = 1;
+  let listSaved = false;
+  let listPending = false;
+  let contactIds = new Set();
+
+  panel.innerHTML = '<form class="account-chat-key" hidden>'
+    +'<label class="l" for="accountChatKey">Ключ доступа к чатам</label>'
+    +'<input id="accountChatKey" type="password" autocomplete="off" required> '
+    +'<button class="copy-btn" type="submit">Открыть</button></form>'
+    +'<div class="account-chat-grid">'
+    +'<div class="account-chat-list"><div class="account-chat-bar">'
+    +'<strong class="account-chat-name">Чаты</strong><button class="copy-btn" type="button" data-refresh-list>Обновить</button></div>'
+    +'<p class="hint" data-list-status role="status" hidden></p>'
+    +'<div class="account-chat-scroll" data-contacts></div>'
+    +'<button class="copy-btn" type="button" data-more-chats hidden>Ещё чаты</button></div>'
+    +'<div class="account-chat-thread"><div class="account-chat-bar">'
+    +'<button class="copy-btn chat-list-back" type="button">К чатам</button>'
+    +'<strong class="account-chat-name" data-thread-title>Выбери чат</strong>'
+    +'<button class="copy-btn" type="button" data-refresh-thread hidden>Обновить</button></div>'
+    +'<p class="hint" data-thread-status role="status" hidden></p>'
+    +'<button class="copy-btn" type="button" data-older-messages hidden>Ранние сообщения</button>'
+    +'<div class="account-chat-scroll account-chat-messages" aria-label="Переписка" tabindex="0"></div></div></div>';
+  const grid = panel.querySelector('.account-chat-grid');
+  const keyForm = panel.querySelector('form');
+  const contacts = panel.querySelector('[data-contacts]');
+  const listStatus = panel.querySelector('[data-list-status]');
+  const threadStatus = panel.querySelector('[data-thread-status]');
+  const threadTitle = panel.querySelector('[data-thread-title]');
+  const history = panel.querySelector('.account-chat-messages');
+  const moreChats = panel.querySelector('[data-more-chats]');
+  const olderMessages = panel.querySelector('[data-older-messages]');
+  const refreshList = panel.querySelector('[data-refresh-list]');
+  const refreshThread = panel.querySelector('[data-refresh-thread]');
+  let retryAfterUnlock = null;
+
+  function setStatus(element, text) {
+    element.textContent = text;
+    element.hidden = !text;
+  }
+
+  function showTab(showChats) {
+    tabs[0].setAttribute('aria-pressed', String(!showChats));
+    tabs[1].setAttribute('aria-pressed', String(showChats));
+    profile.hidden = showChats;
+    panel.hidden = !showChats;
+    box.classList.toggle('modal-box--chats', showChats);
+    if (showChats && !initialized) {
+      initialized = true;
+      loadChats(1);
+    }
+  }
+
+  async function chatPage(params, retry) {
+    const headers = accountChatsKey ? {'X-Twinby-Chats-Key':accountChatsKey} : {};
+    const query = new URLSearchParams({label, ...params});
+    const response = await fetch('/api/accounts/chats?' + query, {
+      headers, cache:'no-store', signal:controller.signal
+    });
+    const data = await response.json();
+    if (data.unlock_required) {
+      accountChatsKey = '';
+      retryAfterUnlock = retry;
+      keyForm.hidden = false;
+      if (!panel.hidden) keyForm.querySelector('input').focus();
+    }
+    if (!response.ok) throw new Error(data.error || 'Не удалось загрузить чаты.');
+    return data;
+  }
+
+  function contactName(chat) {
+    return (chat.name || 'Чат ' + chat.id) + (chat.age ? ', ' + chat.age : '');
+  }
+
+  function messageText(message) {
+    return message.text || (message.attachment ? 'Вложение' : 'Сообщение без текста');
+  }
+
+  async function loadChats(page) {
+    if (listPending || controller.signal.aborted) return;
+    listPending = true;
+    moreChats.disabled = refreshList.disabled = true;
+    setStatus(listStatus, 'Загрузка чатов…');
+    try {
+      const data = await chatPage({page, saved:page > 1 && listSaved ? '1' : '0'}, () => loadChats(page));
+      if (page === 1) {
+        contacts.replaceChildren();
+        contactIds = new Set();
+      }
+      for (const chat of data.chats) {
+        if (contactIds.has(chat.id)) continue;
+        contactIds.add(chat.id);
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'chat-contact';
+        button.dataset.chatId = chat.id;
+        button.setAttribute('aria-pressed', String(selection?.id === chat.id));
+        const title = document.createElement('strong');
+        title.textContent = contactName(chat);
+        button.append(title);
+        if (chat.last_message) {
+          const preview = document.createElement('small');
+          const last = chat.last_message;
+          preview.textContent = (last.direction === 'outgoing' ? 'Ты: ' : '') + messageText(last);
+          button.append(preview);
+        }
+        button.addEventListener('click', () => openChat(chat));
+        contacts.append(button);
+      }
+      listPage = page;
+      listSaved = data.source === 'saved';
+      moreChats.hidden = !data.has_more;
+      setStatus(listStatus, listSaved
+        ? [data.notice, 'Показаны сохранённые отправки.'].filter(Boolean).join(' ')
+        : contactIds.size ? '' : 'Здесь пока нет чатов.');
+    } catch (error) {
+      if (error.name !== 'AbortError') setStatus(listStatus, error.message);
+    } finally {
+      listPending = false;
+      moreChats.disabled = refreshList.disabled = false;
+    }
+  }
+
+  function openChat(chat) {
+    const button = Array.from(contacts.children).find(row => row.dataset.chatId === chat.id);
+    selection = {id:chat.id, page:1, pending:false, messageIds:new Set()};
+    for (const row of contacts.children) row.setAttribute('aria-pressed', String(row === button));
+    grid.dataset.open = '';
+    threadTitle.textContent = contactName(chat);
+    refreshThread.hidden = false;
+    olderMessages.hidden = true;
+    history.replaceChildren();
+    history.focus();
+    loadMessages(selection, 1);
+  }
+
+  async function loadMessages(thread, page) {
+    if (!thread || thread.pending || controller.signal.aborted) return;
+    thread.pending = true;
+    olderMessages.disabled = refreshThread.disabled = true;
+    setStatus(threadStatus, 'Загрузка сообщений…');
+    try {
+      const data = await chatPage({chat_id:thread.id, page}, () => {
+        if (selection === thread) loadMessages(thread, page);
+      });
+      if (selection !== thread) return;
+      if (page === 1) thread.messageIds.clear();
+      const messages = data.messages.slice().sort((a,b) => (Date.parse(a.timestamp) || 0) - (Date.parse(b.timestamp) || 0));
+      const bubbles = document.createDocumentFragment();
+      for (const message of messages) {
+        if (message.id && thread.messageIds.has(message.id)) continue;
+        if (message.id) thread.messageIds.add(message.id);
+        const bubble = document.createElement('div');
+        bubble.className = 'chat-message';
+        bubble.dataset.direction = message.direction;
+        bubble.textContent = messageText(message);
+        const timestamp = Date.parse(message.timestamp);
+        if (Number.isFinite(timestamp)) {
+          const time = document.createElement('time');
+          time.dateTime = message.timestamp;
+          time.textContent = accountChatDate.format(timestamp);
+          bubble.append(time);
+        }
+        bubbles.append(bubble);
+      }
+      if (page === 1) {
+        history.replaceChildren(bubbles);
+        history.scrollTop = history.scrollHeight;
+      } else {
+        const oldHeight = history.scrollHeight;
+        history.prepend(bubbles);
+        history.scrollTop += history.scrollHeight - oldHeight;
+      }
+      thread.page = page;
+      olderMessages.hidden = !data.has_more;
+      setStatus(threadStatus, data.source === 'saved'
+        ? [data.notice, 'Показано сохранённое сообщение.'].filter(Boolean).join(' ')
+        : history.childElementCount ? '' : 'В чате пока нет сообщений.');
+    } catch (error) {
+      if (selection === thread && error.name !== 'AbortError') setStatus(threadStatus, error.message);
+    } finally {
+      thread.pending = false;
+      if (selection === thread) olderMessages.disabled = refreshThread.disabled = false;
+    }
+  }
+
+  tabs[0].addEventListener('click', () => showTab(false));
+  tabs[1].addEventListener('click', () => showTab(true));
+  refreshList.addEventListener('click', () => loadChats(1));
+  moreChats.addEventListener('click', () => loadChats(listPage + 1));
+  refreshThread.addEventListener('click', () => loadMessages(selection, 1));
+  olderMessages.addEventListener('click', () => loadMessages(selection, selection.page + 1));
+  panel.querySelector('.chat-list-back').addEventListener('click', () => {
+    delete grid.dataset.open;
+    contacts.querySelector('[aria-pressed="true"]')?.focus();
+  });
+  keyForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const input = keyForm.querySelector('input');
+    accountChatsKey = input.value.trim();
+    input.value = '';
+    keyForm.hidden = true;
+    retryAfterUnlock?.();
+  });
+}
 
 async function checkAccountOnboarding(label, button){
   const box=button.closest('.modal-box');
@@ -2145,6 +2531,10 @@ async function checkAccountOnboarding(label, button){
       method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({label})
     });
     const data=await response.json();
+    if(data.blocked && box.dataset.accountLabel===label){
+      box.dataset.accountBlocked='true';
+      refreshAccountStats();
+    }
     if(!response.ok || !data.ok){
       result.textContent=data.error||failure;
       return;
@@ -2791,7 +3181,7 @@ PAGE_ACCOUNTS = """
 {% if accounts %}
 <h3 style="margin-top:24px">Зарегистрированные аккаунты ({{ accounts|length }})</h3>
 {% for label, acc in accounts.items() %}
-<div class="acct-card" data-account-label="{{ label }}" onclick="openAccountModal(this.dataset.accountLabel)">
+<div class="acct-card" data-account-label="{{ label }}" data-account-blocked="{{ 'true' if acc.moderation_status == 3 else 'false' }}" onclick="openAccountModal(this.dataset.accountLabel)">
   <div class="info">
     <button class="account-title" type="button" aria-haspopup="dialog"><span class="account-number">№ {{ loop.index }} · </span>{{ acc.name or acc.preset or 'Аккаунт' }}</button>
     <div class="account-summary">
@@ -2800,6 +3190,7 @@ PAGE_ACCOUNTS = """
       <span>Отправлено сообщений <strong data-account-stat="messages_sent">{{ acc.messages_sent or 0 }}</strong></span>
       {{ status('verified', 'Верификация', acc.verified) }}
       {{ status('premium', 'Премиум', acc.premium) }}
+      <span class="account-status account-status--blocked">Заблокирован</span>
     </div>
     {% if acc.jwt %}<span class="jwt">JWT: {{ acc.jwt|truncate(61, true, '…', 0) }}</span>{% endif %}
   </div>
@@ -3338,25 +3729,40 @@ def send_liveness(c, video_file, tee) -> None:
     tee(f"❌ Верификация НЕ пройдена после {max_attempts} попыток")
 
 
+class _WebClientResponseError(RuntimeError):
+    def __init__(self, method: str, path: str, response: httpx.Response) -> None:
+        self.status_code = response.status_code
+        super().__init__(f"{method} {path} -> {response.status_code}: {response.text[:300]}")
+
+
+class _AccountBlockedError(RuntimeError):
+    pass
+
+
 def _make_web_client(token: str, dry: bool, tee, proxy: str = ""):
     """Создаёт WebClient с логированием. proxy (если задан) — закреплённый за
     аккаунтом прокси (ip:port:user:pass или уже готовый http://...)."""
+    saved = _find_saved_account(jwt=token)
+    if saved and _account_is_blocked(saved[1]):
+        raise _AccountBlockedError(ACCOUNT_BLOCKED_MESSAGE)
+
     class WebClient(tw.Client):
         def call(self, method, path, **kw):
-            shown = path + ("?" + "&".join(f"{k}={v}" for k, v in kw["params"].items()) if kw.get("params") else "")
-            # Точечный опрос чатов (список/история/счётчик/мэтчи-без-переписки)
-            # не логируем — это фоновый polling, он забивал лог мусором и не
-            # нёс полезной информации по сравнению с самими LIKE/MSG-строками.
-            # Ошибки (>=400) всё равно всплывают ниже через RuntimeError.
-            is_noisy_poll = path.startswith("/api/chats/")
-            if not is_noisy_poll:
+            if saved and _account_is_blocked(saved[1]):
+                raise _AccountBlockedError(ACCOUNT_BLOCKED_MESSAGE)
+            # Задачи лайков и рассылки уже пишут результаты в журнал.
+            if not path.startswith("/api/chats/") and path not in (DATING_SEARCH_PATH, DATING_ACTION_PATH):
+                shown = path + ("?" + "&".join(f"{k}={v}" for k, v in kw["params"].items()) if kw.get("params") else "")
                 tee(f"{method} {shown}" + (" [dry-run]" if self.dry and method != "GET" else ""))
             if self.dry and method != "GET":
                 return {}
             r = self.http.request(method, path, **kw)
             if r.status_code >= 400:
-                raise RuntimeError(f"{method} {path} -> {r.status_code}: {r.text[:300]}")
-            return r.json() if r.content else {}
+                raise _WebClientResponseError(method, path, r)
+            result = r.json() if r.content else {}
+            if saved and method == "GET" and path == tw.API["me"]:
+                _record_account_moderation(*saved, token, result)
+            return result
 
     if "refreshToken" in token or '"' in token:
         raise RuntimeError("В поле токена попал лишний хвост (refreshToken). Вставь только первый JWT.")
@@ -3587,6 +3993,8 @@ def upload_photo():
     token = (request.form.get("token") or "").strip().strip('"\'')
     if not token:
         return jsonify({"error": "need token"})
+    if _blocked_saved_jwt(token):
+        return jsonify(error=ACCOUNT_BLOCKED_MESSAGE), 409
     order = int(request.form.get("order", 1))
     files = request.files.getlist("photos")
     if not files:
@@ -3631,6 +4039,8 @@ def delete_photo():
     photo_id = (data.get("photo_id") or "").strip()
     if not token or not photo_id:
         return jsonify({"error": "need token and photo_id"})
+    if _blocked_saved_jwt(token):
+        return jsonify(error=ACCOUNT_BLOCKED_MESSAGE), 409
     import httpx
     try:
         resp = httpx.delete(
@@ -3651,6 +4061,8 @@ def reorder_photo():
     new_order = request.form.get("order", "0")
     if not token or not photo_id:
         return jsonify({"error": "need token and photo_id"})
+    if _blocked_saved_jwt(token):
+        return jsonify(ok=False, message=ACCOUNT_BLOCKED_MESSAGE), 409
     import httpx
     try:
         kw = {"data": {"order": new_order, "type": "photo"}}
@@ -3683,6 +4095,9 @@ def my_photos():
     token = (data.get("token") or "").strip().strip('"\'')
     if not token:
         return jsonify({"error": "need token"})
+    saved = _find_saved_account(jwt=token)
+    if saved and _account_is_blocked(saved[1]):
+        return jsonify(error=ACCOUNT_BLOCKED_MESSAGE), 409
     import httpx
     try:
         resp = httpx.get(
@@ -3692,6 +4107,10 @@ def my_photos():
             timeout=15,
         )
         me = resp.json()
+        if resp.is_success and saved:
+            _record_account_moderation(*saved, token, me)
+        if resp.is_success and _profile_moderation_status(me) == ACCOUNT_MODERATION_BLOCKED:
+            return jsonify(error=ACCOUNT_BLOCKED_MESSAGE), 409
         avatar = me.get("avatar")
         photos = me.get("photos", [])
         result = []
@@ -3761,6 +4180,9 @@ def preset_register():
     vk_token = (data.get("vk_token") or "").strip()
     if not vk_token:
         return jsonify({"ok": False, "error": "Нет VK токена"})
+    saved = _find_saved_account(vk_token=vk_token)
+    if saved and _account_is_blocked(saved[1]):
+        return jsonify(ok=False, error=ACCOUNT_BLOCKED_MESSAGE), 409
 
     try:
         resp = httpx.post(
@@ -3780,6 +4202,7 @@ def preset_register():
         # Получим имя и ID
         user_name = ""
         user_id = ""
+        moderation_status = None
         try:
             me_resp = httpx.get(
                 f"{tw.BASE}{tw.API['me']}",
@@ -3791,8 +4214,15 @@ def preset_register():
                 me = me_resp.json()
                 user_name = me.get("name", "")
                 user_id = str(me.get("id", ""))
+                moderation_status = _profile_moderation_status(me)
         except Exception:
             pass
+
+        if moderation_status == ACCOUNT_MODERATION_BLOCKED:
+            saved = _find_saved_account(user_id=user_id, jwt=jwt_token)
+            if saved:
+                _remember_account_blocked(*saved)
+            return jsonify(ok=False, error=ACCOUNT_BLOCKED_MESSAGE), 409
 
         # Если переданы координаты — сразу ставим локацию
         lat_s = str(data.get("latitude", "")).strip()
@@ -3823,6 +4253,8 @@ def apply_preset():
     p = data.get("preset", {})
     if not token:
         return jsonify({"ok": False, "log": "Нет токена"})
+    if _blocked_saved_jwt(token):
+        return jsonify(ok=False, log=ACCOUNT_BLOCKED_MESSAGE), 409
 
     headers = {"User-Agent": tw.UA, "Authorization": f"JWT {token}",
                "Content-Type": "application/json", "Accept": "application/json"}
@@ -3883,7 +4315,7 @@ PAGE_PRESETS = r"""
 
 <div id="presetsList"></div>
 <div id="presetDetail" style="display:none"></div>
-<div id="presetLog" style="margin-top:12px"></div>
+<div id="presetLog" class="preset-log"></div>
 
 <script>
 let PRESETS={};
@@ -4049,8 +4481,9 @@ function renderPresetDetail(){
     +'<span class="hint" id="likeStatusLine"></span>'
     +'</div>';
 
-  html+='<div style="margin-top:16px"><label class="l">Сообщения для рассылки (по одному на строку — при мэтче без нашего ответа уйдёт случайное)</label>'
-    +'<textarea id="broadcastMessages" rows="4" style="width:100%" onchange="saveBroadcastMessages()">'+esc(pcfg.messages||'')+'</textarea></div>';
+  html+='<div style="margin-top:16px"><label class="l" for="broadcastMessages">Сообщения для рассылки (по одному на строку — при мэтче без нашего ответа уйдёт случайное)</label>'
+    +'<textarea id="broadcastMessages" aria-describedby="broadcastMessageHint" rows="4" style="width:100%" onchange="saveBroadcastMessages()">'+esc(pcfg.messages||'')+'</textarea>'
+    +'<div id="broadcastMessageHint" class="hint">Вставь <code>{name}</code>, чтобы подставить имя собеседника.</div></div>';
   html+='<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
     +'<div><label class="l">Пауза рассылки, сек (от)</label><input type="number" step="0.1" min="0" id="msgDelayMin" value="'+esc(pcfg.msg_delay_min||'0.5')+'" style="max-width:90px" onchange="saveDelaySetting(\'msg_delay_min\',\'msgDelayMin\')"></div>'
     +'<div><label class="l">до</label><input type="number" step="0.1" min="0" id="msgDelayMax" value="'+esc(pcfg.msg_delay_max||'1.5')+'" style="max-width:90px" onchange="saveDelaySetting(\'msg_delay_max\',\'msgDelayMax\')"></div>'
@@ -4068,7 +4501,8 @@ function renderPresetDetail(){
   for(const [index,[label,a]] of accs.entries()){
     const jwt=a.jwt||'';
     const preview=jwt.length>61?jwt.slice(0,60)+'…':jwt;
-    html+='<div class="acct-card" data-account-label="'+esc(label)+'"'+(a.dead?' style="opacity:.55"':'')
+    html+='<div class="acct-card" data-account-label="'+esc(label)+'" data-account-blocked="'+(a.moderation_status===3)+'"'
+      +(a.dead && a.moderation_status!==3?' style="opacity:.55"':'')
       +' onclick="openAccountModal(this.dataset.accountLabel)">'
       +'<div class="info"><button class="account-title" type="button" aria-haspopup="dialog">'
       +'<span class="account-number">№ '+(index+1)+' · </span>'
@@ -4079,6 +4513,7 @@ function renderPresetDetail(){
       +'<span>Отправлено сообщений <strong data-account-stat="messages_sent">'+esc(a.messages_sent||'0')+'</strong></span>'
       +renderAccountStatus('verified', 'Верификация', a.verified)
       +renderAccountStatus('premium', 'Премиум', a.premium)
+      +'<span class="account-status account-status--blocked">Заблокирован</span>'
       +'</div>'+(jwt?'<span class="jwt">JWT: '+esc(preview)+'</span>':'')+'</div>'
       +'<div class="account-actions" onclick="event.stopPropagation()">'
       +'<button class="copy-btn" type="button" data-copy="'+esc(jwt)+'" onclick="copyText(this)"'
@@ -4163,16 +4598,29 @@ function quickAddAccounts(){
     .finally(()=>{accountImportPending=false;});
 }
 
-function logMsg(msg){
-  appendPresetLog([msg]);
+function logMsg(msg, kind){
+  appendPresetLog([msg], kind);
 }
 
-function appendPresetLog(lines){
+function appendPresetLog(lines, kind){
   if (!lines.length) return;
   const el = document.getElementById('presetLog');
-  el.style.cssText='padding:8px;background:var(--field);border-radius:6px;font-size:13px;white-space:pre-wrap;max-height:300px;overflow-y:auto';
-  el.append((el.hasChildNodes() ? '\n' : '') + lines.join('\n'));
-  el.scrollTop = el.scrollHeight;
+  const atBottom = el.scrollHeight - el.clientHeight - el.scrollTop <= 1;
+  const entries = document.createDocumentFragment();
+  for (const line of lines) {
+    const row = document.createElement('div');
+    row.className = 'preset-log-row';
+    if (kind) {
+      row.dataset.kind = kind;
+      const label = document.createElement('strong');
+      label.textContent = kind === 'broadcast' ? 'РАССЫЛКА' : 'ЛАЙКИ';
+      row.append(label, ' ');
+    }
+    row.append(line);
+    entries.append(row);
+  }
+  el.append(entries);
+  if (atBottom) el.scrollTop = el.scrollHeight;
 }
 
 const presetJobLabels = {like: 'лайкает...', broadcast: 'рассылка работает...'};
@@ -4197,7 +4645,22 @@ function renderPresetJob(kind, state){
   const stopId = 'stop' + kind[0].toUpperCase() + kind.slice(1) + 'Btn';
   const line = document.getElementById(kind + 'StatusLine');
   if (!line) return;
-  line.textContent = state.running ? presetJobLabels[kind] : 'остановлено';
+  let status = state.running ? presetJobLabels[kind] : 'остановлено';
+  if (kind === 'broadcast') {
+    const accounts = Object.values(state.accounts || {});
+    if (state.running && accounts.length) {
+      const active = accounts.filter(account => account.state !== 'stopped');
+      const retrying = active.filter(account => account.state === 'retrying');
+      const lastPoll = accounts.map(account => account.last_poll_at).filter(Boolean).sort().pop();
+      status = 'работают ' + (active.length - retrying.length) + ' из ' + accounts.length;
+      if (retrying.length) status += ' · ждут повтора: ' + retrying.length;
+      if (lastPoll) status += ' · последний опрос: ' + new Date(lastPoll).toLocaleTimeString();
+    } else if (!state.running && accounts.length === 1 && accounts[0].stopped_reason) {
+      status += ' · ' + accounts[0].stopped_reason;
+    }
+    if (state.unavailable) status = 'статус рассылки недоступен';
+  }
+  line.textContent = status;
   document.getElementById(kind + 'Btn').style.display = state.running ? 'none' : '';
   document.getElementById(stopId).style.display = state.running ? '' : 'none';
 }
@@ -4208,18 +4671,25 @@ async function pollPresetJob(monitor, kind){
   let delay = 1000;
   try {
     const query = new URLSearchParams({preset:monitor.preset, job_id:state.id, after:state.cursor});
-    const response = await fetch('/api/preset-' + kind + '/status?' + query, {cache:'no-store'});
+    const response = await fetch('/api/preset-' + kind + '/status?' + query, {
+      cache:'no-store', signal:AbortSignal.timeout?.(10000)
+    });
     if (!response.ok) throw new Error();
     const data = await response.json();
     if (monitor !== presetJobMonitor || monitor.preset !== OPEN_PRESET) return;
     state.id = data.job_id;
     state.cursor = data.next_cursor;
-    state.running = data.running || data.has_more;
-    appendPresetLog(data.log);
+    state.running = data.running || (kind === 'like' && data.has_more);
+    state.accounts = data.accounts;
+    state.unavailable = false;
+    appendPresetLog(data.log, kind);
     renderPresetJob(kind, state);
     if (data.has_more) delay = 0;
   } catch {
-    // Retry with the same cursor after a failed request.
+    if (kind === 'broadcast' && monitor === presetJobMonitor && monitor.preset === OPEN_PRESET) {
+      state.unavailable = true;
+      renderPresetJob(kind, state);
+    }
   } finally {
     if (monitor === presetJobMonitor && monitor.preset === OPEN_PRESET) {
       setTimeout(() => pollPresetJob(monitor, kind), delay);
@@ -4250,10 +4720,12 @@ async function requestPresetJob(kind, action){
     if (action === 'start' && OPEN_PRESET === preset) {
       const state = presetJobMonitor.jobs[kind];
       state.running = true;
+      state.accounts = {};
+      state.unavailable = false;
       renderPresetJob(kind, state);
     }
   } catch (error) {
-    logMsg(error.message);
+    logMsg(error.message, kind);
   } finally {
     if (button?.tagName === 'BUTTON') button.disabled = false;
   }
@@ -4311,6 +4783,7 @@ def api_bulk_register():
         if registered >= count:
             break
         token = entry["token"]
+        r = None
         known = _find_saved_account(vk_token=token, vk_id=entry.get("id"))
         if known is None:
             proxy = _get_next_proxy()  # закрепляется за аккаунтом навсегда
@@ -4323,6 +4796,8 @@ def api_bulk_register():
                 continue
             known = _find_saved_account(user_id=r.get("user_id"))
         if known is not None:
+            if r and r.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED:
+                _remember_account_blocked(*known)
             result = _saved_account_result(known)
             entry.update(used=True, user_id=result["user_id"], name=result["name"], error=None)
             results.append(result)
@@ -4340,6 +4815,7 @@ def api_bulk_register():
             "vk_id": entry.get("id", ""),
             "vk_pass": entry.get("pass", ""),
             "jwt": r["jwt"],
+            "moderation_status": r.get("moderation_status"),
             "user_id": r.get("user_id", ""),
             "name": r.get("name", ""),
             "proxy": proxy,
@@ -4360,6 +4836,8 @@ def api_bulk_register():
         tee = lambda m: log_lines.append(m)
         onboard_ok, onboard_error, video_ok, city_name = True, "", False, None
         try:
+            if _account_is_blocked(ACCOUNTS[label]):
+                raise _AccountBlockedError(ACCOUNT_BLOCKED_MESSAGE)
             c = _make_web_client(r["jwt"], False, tee, proxy=proxy)
             account = ACCOUNTS[label]
             res = _run_full_onboarding(c, settings, tee, preset=label_prefix,
@@ -4422,6 +4900,7 @@ def api_accounts_quick_add():
     results = []
     added = 0
     for token in tokens:
+        r = None
         known = _find_saved_account(vk_token=token)
         if known is None:
             proxy = _get_next_proxy()  # закрепляется за аккаунтом навсегда, как и при обычной регистрации
@@ -4431,6 +4910,8 @@ def api_accounts_quick_add():
                 continue
             known = _find_saved_account(user_id=r.get("user_id"))
         if known is not None:
+            if r and r.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED:
+                _remember_account_blocked(*known)
             results.append(_saved_account_result(known))
             continue
         label = f"{preset}_{r.get('user_id') or uuid.uuid4().hex[:8]}"
@@ -4444,6 +4925,7 @@ def api_accounts_quick_add():
             "vk_id": "",
             "vk_pass": "",
             "jwt": r["jwt"],
+            "moderation_status": r.get("moderation_status"),
             "user_id": r.get("user_id", ""),
             "name": r.get("name", ""),
             "proxy": proxy,
@@ -4681,7 +5163,8 @@ def api_accounts_list():
 def api_accounts_stats():
     with ACCOUNTS_LOCK:
         stats = {
-            label: {key: acc.get(key) or 0 for key in ACCOUNT_STAT_FIELDS}
+            label: {**{key: acc.get(key) or 0 for key in ACCOUNT_STAT_FIELDS},
+                    "blocked": _account_is_blocked(acc)}
             for label, acc in ACCOUNTS.copy().items()
         }
     response = jsonify(stats)
@@ -4698,6 +5181,9 @@ def api_accounts_add():
     vk_token = (data.get("vk_token") or "").strip()
     if not label or not vk_token:
         return jsonify({"ok": False, "error": "need label and vk_token"})
+    saved = _find_saved_account(vk_token=vk_token)
+    if saved and _account_is_blocked(saved[1]):
+        return jsonify(ok=False, error=ACCOUNT_BLOCKED_MESSAGE), 409
     try:
         resp = httpx.post(
             f"{tw.BASE}{AUTH_VK_PATH}",
@@ -4712,7 +5198,7 @@ def api_accounts_add():
         jwt_token = rd.get("accessToken", "")
         if not jwt_token:
             return jsonify({"ok": False, "error": "Нет accessToken в ответе"})
-        user_name, user_id = "", ""
+        user_name, user_id, moderation_status = "", "", None
         try:
             me_resp = httpx.get(
                 f"{tw.BASE}{tw.API['me']}",
@@ -4724,10 +5210,11 @@ def api_accounts_add():
                 me = me_resp.json()
                 user_name = me.get("name", "")
                 user_id = str(me.get("id", ""))
+                moderation_status = _profile_moderation_status(me)
         except Exception:
             pass
         ACCOUNTS[label] = {"vk_token": vk_token, "jwt": jwt_token,
-                           "user_id": user_id, "name": user_name}
+                           "user_id": user_id, "name": user_name, "moderation_status": moderation_status}
         _save_accounts(ACCOUNTS)
         return jsonify({"ok": True, "jwt": jwt_token, "user_id": user_id, "name": user_name})
     except Exception as e:
@@ -4769,6 +5256,8 @@ def api_accounts_check_onboarding():
         account = ACCOUNTS.get(label)
         if account is None:
             return jsonify(ok=False, error="Аккаунт не найден."), 404
+        if _account_is_blocked(account):
+            return jsonify(ok=False, blocked=True, error=ACCOUNT_BLOCKED_MESSAGE), 409
         before = account.copy()
 
     token = before.get("jwt")
@@ -4797,8 +5286,7 @@ def api_accounts_check_onboarding():
         profile = response.json()
     except ValueError:
         profile = None
-    onboarded = profile.get("onboardingCompleted") if isinstance(profile, dict) else None
-    if not isinstance(onboarded, bool):
+    if not isinstance(profile, dict):
         return jsonify(ok=False, error="В ответе Twinby нет статуса онбординга."), 502
 
     saved_id, returned_id = before.get("user_id"), profile.get("id")
@@ -4811,6 +5299,12 @@ def api_accounts_check_onboarding():
             for key in ("jwt", "proxy", "user_id", "onboarded", "onboard_error")
         ):
             return jsonify(ok=False, error="Данные аккаунта изменились. Проверь статус снова."), 409
+        _record_account_moderation(label, account, token, profile)
+        if _account_is_blocked(account):
+            return jsonify(ok=False, blocked=True, error=ACCOUNT_BLOCKED_MESSAGE), 409
+        onboarded = profile.get("onboardingCompleted")
+        if not isinstance(onboarded, bool):
+            return jsonify(ok=False, error="В ответе Twinby нет статуса онбординга."), 502
         if account.get("onboarded") is not onboarded or account.get("onboard_error"):
             update = {"onboarded": onboarded, "onboard_error": ""}
             try:
@@ -4861,6 +5355,9 @@ def _redo_onboarding_worker(label: str, job: dict) -> None:
             preset = account.get("preset") or None
         if not isinstance(token, str) or not token:
             job["error"] = "У аккаунта нет JWT."
+            return
+        if _check_account_blocked(label, account):
+            job["error"] = ACCOUNT_BLOCKED_MESSAGE
             return
 
         proxy = _pick_replacement_proxy(current_proxy if isinstance(current_proxy, str) else "")
@@ -4985,6 +5482,8 @@ def api_accounts_redo_onboarding():
         account = ACCOUNTS.get(label)
         if account is None:
             return jsonify(ok=False, error="Аккаунт не найден."), 404
+        if _account_is_blocked(account):
+            return jsonify(ok=False, blocked=True, error=ACCOUNT_BLOCKED_MESSAGE), 409
         if not account.get("jwt"):
             return jsonify(ok=False, error="У аккаунта нет JWT."), 409
 
@@ -5016,6 +5515,22 @@ LIKE_COOLDOWN_SEC = 20 * 60
 
 LIKE_JOBS_LOCK = threading.Lock()
 LIKE_JOBS: dict[str, dict] = {}  # preset -> {"running","stop_event","log","accounts"}
+
+
+def _preset_job_accounts(preset: str) -> tuple[list[tuple[str, int]], list[str], list[str]]:
+    accounts = {label: acc for label, acc in ACCOUNTS.copy().items() if acc.get("preset") == preset}
+    # Карточки на /presets нумеруются в порядке ключей отсортированного JSON из /api/accounts.
+    numbers = {label: number for number, label in enumerate(sorted(accounts), start=1)}
+    active, dead, blocked = [], [], []
+    for label, acc in accounts.items():
+        number = numbers[label]
+        if _account_is_blocked(acc):
+            blocked.append(f"№{number}")
+        elif acc.get("dead"):
+            dead.append(f"№{number}")
+        elif acc.get("jwt"):
+            active.append((label, number))
+    return active, dead, blocked
 
 
 def _run_job(job: dict, lock, run, *args) -> None:
@@ -5092,6 +5607,8 @@ def _refresh_account_jwt(label: str, tee) -> bool:
     помечается "мёртвым" (_mark_account_dead), чтобы Лайкать/Рассылка больше
     не тратили на него время при следующих запусках."""
     acc = ACCOUNTS.get(label)
+    if acc and _account_is_blocked(acc):
+        return False
     if not acc or not acc.get("vk_token"):
         tee("обновить JWT нечем — нет сохранённого vk_token")
         return False
@@ -5101,6 +5618,12 @@ def _refresh_account_jwt(label: str, tee) -> bool:
         tee(f"не удалось обновить JWT повторным VK-обменом: {err}")
         if _is_auth_rejected_error(err):
             _mark_account_dead(label, err, tee)
+        return False
+    if r.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED:
+        _remember_account_blocked(label, acc)
+        tee(ACCOUNT_BLOCKED_MESSAGE)
+        return False
+    if _account_is_blocked(acc):
         return False
     acc["jwt"] = r["jwt"]
     _save_accounts(ACCOUNTS)
@@ -5132,6 +5655,8 @@ def _like_loop_for_account(label: str, stop_event: "threading.Event", tee,
     acc = ACCOUNTS.get(label)
     if not acc or not acc.get("jwt"):
         return {"liked": 0, "disliked": 0, "rounds": 0, "errors": 0, "stopped_reason": "нет JWT"}
+    if not stop_event.is_set() and _check_account_blocked(label, acc):
+        return {"liked": 0, "disliked": 0, "rounds": 0, "errors": 0, "stopped_reason": ACCOUNT_BLOCKED_MESSAGE}
     proxy = acc.get("proxy", "")
 
     def build_client():
@@ -5142,9 +5667,17 @@ def _like_loop_for_account(label: str, stop_event: "threading.Event", tee,
     stopped_reason = ""
     token_refresh_failed = False
     while rounds < LIKE_LIMIT_MAX_ROUNDS and not stop_event.is_set():
+        if _check_account_blocked(label, acc):
+            stopped_reason = ACCOUNT_BLOCKED_MESSAGE
+            break
+        if stop_event.is_set():
+            break
         rounds += 1
         try:
             result = c.call("GET", DATING_SEARCH_PATH)
+        except _AccountBlockedError:
+            stopped_reason = ACCOUNT_BLOCKED_MESSAGE
+            break
         except RuntimeError as e:
             msg = str(e)
             if _is_token_expired_error(msg) and not token_refresh_failed:
@@ -5153,7 +5686,7 @@ def _like_loop_for_account(label: str, stop_event: "threading.Event", tee,
                     rounds -= 1  # не считаем эту попытку раундом
                     continue
                 token_refresh_failed = True
-                stopped_reason = "токен истёк, обновить не удалось"
+                stopped_reason = ACCOUNT_BLOCKED_MESSAGE if _account_is_blocked(acc) else "токен истёк, обновить не удалось"
                 break
             if _is_limit_error(msg):
                 tee(f"лимит на загрузке ленты, жду {LIKE_COOLDOWN_SEC // 60} мин...")
@@ -5175,6 +5708,9 @@ def _like_loop_for_account(label: str, stop_event: "threading.Event", tee,
             action_type = 1 if _was_seen(uid) else 0
             try:
                 c.call("POST", DATING_ACTION_PATH, json={"user": uid, "type": action_type})
+            except _AccountBlockedError:
+                stopped_reason = ACCOUNT_BLOCKED_MESSAGE
+                break
             except RuntimeError as e:
                 msg = str(e)
                 if _is_token_expired_error(msg) and not token_refresh_failed:
@@ -5182,7 +5718,7 @@ def _like_loop_for_account(label: str, stop_event: "threading.Event", tee,
                         c = build_client()
                         break  # перезапустить раунд (свежая лента) с новым JWT
                     token_refresh_failed = True
-                    stopped_reason = "токен истёк, обновить не удалось"
+                    stopped_reason = ACCOUNT_BLOCKED_MESSAGE if _account_is_blocked(acc) else "токен истёк, обновить не удалось"
                     break
                 if _is_limit_error(msg):
                     tee(f"лимит лайков (сделано {liked}), жду {LIKE_COOLDOWN_SEC // 60} мин...")
@@ -5196,19 +5732,23 @@ def _like_loop_for_account(label: str, stop_event: "threading.Event", tee,
                     stopped_reason = "много обычных ошибок подряд"
                     break
                 continue
+            name = u.get("name") or "Без имени"
+            age = u.get("age")
+            person = f"{name}, {age}" if age else name
             if action_type == 0:
                 liked += 1
                 _increment_account_stat(label, acc, "likes_done", tee)
-                tee(f"LIKE #{liked}: {u.get('name', '')}, {u.get('age', '')} (id={uid})")
+                tee(f"LIKE #{liked}: {person}")
                 _mark_seen(uid, "like", label)
             else:
                 disliked += 1
                 _increment_account_stat(label, acc, "dislikes_done", tee)
-                tee(f"DISLIKE (уже встречался раньше, не дублируем лайк): id={uid}")
+                tee(f"Повтор (дизлайк): {person}")
                 _mark_seen(uid, "dislike", label)
             time.sleep(random.uniform(delay_min, delay_max))
         if stopped_reason:
             break
+    c.http.close()
     return {"liked": liked, "disliked": disliked, "rounds": rounds, "errors": errors,
             "stopped_reason": stopped_reason}
 
@@ -5217,20 +5757,21 @@ def _run_preset_like_job(preset: str) -> None:
     with LIKE_JOBS_LOCK:
         job = LIKE_JOBS[preset]
         stop_event = job["stop_event"]
-    all_preset = [(label, acc) for label, acc in ACCOUNTS.copy().items() if acc.get("preset") == preset]
-    dead = [label for label, acc in all_preset if acc.get("dead")]
-    accs = [label for label, acc in all_preset if acc.get("jwt") and not acc.get("dead")]
+    accs, dead, blocked = _preset_job_accounts(preset)
+    if blocked:
+        job["log"].append(f"[{preset}] Пропускаю заблокированные анкеты {', '.join(blocked)}.")
     if dead:
-        job["log"].append(f"Пропускаю {len(dead)} помеченных мёртвыми анкет(у): {', '.join(dead)}")
+        job["log"].append(f"[{preset}] Пропускаю помеченные мёртвыми анкеты {', '.join(dead)}.")
     if not accs:
-        job["log"].append("Нет анкет с JWT в этом пресете.")
+        job["log"].append("Нет доступных анкет с JWT в этом пресете.")
         return
     preset_cfg = _load_presets().get(preset) or {}
     delay_min, delay_max = _preset_delay(preset_cfg, "like_delay_min", "like_delay_max", 0.5, 1.5)
     job["log"].append(f"Старт: {len(accs)} анкет(ы), лайкаю параллельно (пауза {delay_min}-{delay_max} сек)...")
 
-    def worker(label):
-        tee = lambda m: job["log"].append(f"[{label}] {m}")
+    def worker(label, number):
+        prefix = f"[{preset}, анкета №{number}]"
+        tee = lambda m: job["log"].append(f"{prefix} {m}")
         try:
             res = _like_loop_for_account(label, stop_event, tee, delay_min=delay_min, delay_max=delay_max)
         except Exception as exc:
@@ -5240,7 +5781,7 @@ def _run_preset_like_job(preset: str) -> None:
             job["accounts"][label] = res
         tee(f"готово: лайков {res['liked']}, дизлайков {res['disliked']}, стоп: {res.get('stopped_reason') or '-'}")
 
-    threads = [threading.Thread(target=worker, args=(label,), daemon=True) for label in accs]
+    threads = [threading.Thread(target=worker, args=(label, number), daemon=True) for label, number in accs]
     for t in threads:
         t.start()
     for t in threads:
@@ -5261,12 +5802,14 @@ def api_preset_set_gender():
         return jsonify({"ok": False, "error": "preset обязателен"})
     if gender not in ("m", "f", "n"):
         return jsonify({"ok": False, "error": "gender должен быть m/f/n"})
-    accs = [(label, acc) for label, acc in ACCOUNTS.items()
-            if acc.get("preset") == preset and acc.get("jwt") and not acc.get("dead")]
+    accs = [(label, acc) for label, acc in ACCOUNTS.copy().items()
+            if acc.get("preset") == preset and acc.get("jwt") and not acc.get("dead") and not _account_is_blocked(acc)]
     if not accs:
         return jsonify({"ok": True, "ok_count": 0, "fail_count": 0, "errors": [], "note": "нет анкет с JWT в этом пресете"})
     ok_count, fail_count, errors = 0, 0, []
     for label, acc in accs:
+        if _account_is_blocked(acc):
+            continue
         try:
             r = httpx.patch(
                 f"{tw.BASE}/api/users/me/filter/",
@@ -5331,26 +5874,192 @@ def api_preset_like_status():
 # тот же _is_limit_error/_is_token_expired_error/_refresh_account_jwt. Если
 # окажется иначе — лог покажет точную ошибку с сервера.
 BROADCAST_POLL_SEC = 20  # пауза между проходами по списку чатов одного аккаунта
+BROADCAST_MAX_RETRY_SEC = 5 * 60
 
 BROADCAST_JOBS_LOCK = threading.Lock()
 BROADCAST_JOBS: dict[str, dict] = {}  # preset -> {"running","stop_event","log","accounts"}
 
 
-def _chat_list_all_pages(c, max_pages: int = 10) -> list[dict]:
+def _chat_page_results(result: object) -> list[dict]:
+    if not isinstance(result, dict):
+        raise ValueError("В ответе чатов ожидался объект JSON")
+    results = result.get("results")
+    if results is None:
+        return []
+    if not isinstance(results, list) or any(not isinstance(item, dict) for item in results):
+        raise ValueError("Неожиданный формат results в ответе чатов")
+    return results
+
+
+_CHAT_VIEW_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_CHAT_LIST_PAGE_SIZE = 20
+_CHAT_HISTORY_PAGE_SIZE = 40
+
+
+def _chat_view_person(interlocutor: object) -> dict:
+    if not isinstance(interlocutor, dict):
+        return {"name": "", "age": None}
+    name = interlocutor.get("name")
+    age = interlocutor.get("age")
+    return {"name": name.strip() if isinstance(name, str) else "",
+            "age": age if type(age) is int and age > 0 else None}
+
+
+def _chat_view_time(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return timestamp.astimezone(timezone.utc).isoformat() if timestamp.tzinfo is not None else None
+
+
+def _chat_view_message(raw: dict, user_id: str) -> dict:
+    owner_id = str(raw.get("ownerId") or "")
+    text = raw.get("text")
+    timestamp = next((parsed for field in ("createdAt", "sentAt", "date", "timestamp")
+                      if (parsed := _chat_view_time(raw.get(field)))), None)
+    direction = "unknown"
+    if owner_id and user_id:
+        direction = "outgoing" if owner_id == user_id else "incoming"
+    return {"id": str(raw.get("id") or ""), "text": text if isinstance(text, str) else "",
+            "timestamp": timestamp, "direction": direction, "attachment": bool(raw.get("attaches"))}
+
+
+def _chat_view_summary(chat: dict, user_id: str) -> dict:
+    last = chat.get("lastMessage")
+    return {"id": str(chat.get("id") or ""), **_chat_view_person(chat.get("interlocutor")),
+            "last_message": _chat_view_message(last, user_id) if isinstance(last, dict) else None}
+
+
+def _saved_chat_view(chat_id: str, entry: object, label: str, user_id: str) -> dict | None:
+    if not isinstance(entry, dict) or entry.get("by") != label:
+        return None
+    text = entry.get("text")
+    if not isinstance(text, str) or not text.strip() or text in _existing_reply_notes:
+        return None
+    sent = entry.get("sent") or {}
+    if not isinstance(sent, dict) or (sent.get("user_id") and sent["user_id"] != user_id):
+        return None
+    message = {"id": sent.get("message_id", ""), "text": text, "direction": "outgoing",
+               "timestamp": _chat_view_time(entry.get("ts")), "attachment": False}
+    return {"id": chat_id, **_chat_view_person(sent.get("person")), "last_message": message}
+
+
+def _saved_chat_page(label: str, user_id: str, chat_id: str, page: int) -> dict:
+    if chat_id:
+        with _messaged_chats_lock:
+            saved = _saved_chat_view(chat_id, MESSAGED_CHATS.get(chat_id), label, user_id)
+        return {"messages": [saved["last_message"]] if saved and page == 1 else [], "has_more": False}
+    with _messaged_chats_lock:
+        chats = [view for key, entry in MESSAGED_CHATS.items()
+                 if _CHAT_VIEW_ID.fullmatch(key) and (view := _saved_chat_view(key, entry, label, user_id))]
+    chats.sort(key=lambda view: view["last_message"]["timestamp"] or "", reverse=True)
+    start = (page - 1) * _CHAT_LIST_PAGE_SIZE
+    end = start + _CHAT_LIST_PAGE_SIZE
+    return {"chats": chats[start:end], "has_more": len(chats) > end}
+
+
+def _account_chats_json(status=200, **data):
+    response = jsonify(data)
+    response.cache_control.no_store = True
+    return response, status
+
+
+@app.route("/api/accounts/chats", methods=["GET"])
+def api_account_chats():
+    key = os.environ.get("TWINBY_CHATS_KEY", "").strip()
+    if key:
+        supplied = request.headers.get("X-Twinby-Chats-Key", "")
+        if not compare_digest(key.encode("utf-8"), supplied.encode("utf-8")):
+            return _account_chats_json(401, unlock_required=True, error="Введи ключ доступа к чатам.")
+    elif ON_NORTHFLANK or request.remote_addr not in {"127.0.0.1", "::1"}:
+        return _account_chats_json(503, error="Для просмотра чатов задай TWINBY_CHATS_KEY в настройках сервиса.")
+
+    label = request.args.get("label", "")
+    chat_id = request.args.get("chat_id", "")
+    page = request.args.get("page", "1")
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", page) or (chat_id and not _CHAT_VIEW_ID.fullmatch(chat_id)):
+        return _account_chats_json(400, error="Некорректный чат или номер страницы.")
+    page = int(page)
+    with ACCOUNTS_LOCK:
+        account = ACCOUNTS.get(label)
+        if account is None:
+            return _account_chats_json(404, error="Анкета не найдена.")
+        jwt, proxy = account.get("jwt"), account.get("proxy") or ""
+        user_id = str(account.get("user_id") or "")
+
+    if _account_is_blocked(account):
+        return _account_chats_json(source="saved", notice=ACCOUNT_BLOCKED_MESSAGE,
+                                   **_saved_chat_page(label, user_id, chat_id, page))
+    if request.args.get("saved") == "1":
+        return _account_chats_json(source="saved", **_saved_chat_page(label, user_id, chat_id, page))
+
+    if jwt:
+        url = CHAT_MESSAGES_PATH_TMPL.format(chat_id=chat_id) if chat_id else CHATS_LIST_PATH
+        size = _CHAT_HISTORY_PAGE_SIZE if chat_id else _CHAT_LIST_PAGE_SIZE
+        try:
+            client = _make_web_client(jwt, False, lambda _: None, proxy=proxy)
+            try:
+                result = client.call("GET", f"{url}?size={size}&page={page}")
+            finally:
+                client.http.close()
+            rows = _chat_page_results(result)
+            count = result.get("count")
+            if "next" in result:
+                has_more = bool(result["next"])
+            elif type(count) is int:
+                has_more = page * size < count
+            else:
+                has_more = len(rows) >= size
+            if chat_id:
+                messages = [_chat_view_message(row, user_id) for row in rows]
+                if messages or has_more or page != 1:
+                    return _account_chats_json(source="twinby", messages=messages, has_more=has_more)
+                saved = _saved_chat_page(label, user_id, chat_id, page)
+                if saved["messages"]:
+                    return _account_chats_json(source="saved", **saved)
+                return _account_chats_json(source="twinby", messages=[], has_more=False)
+            chats = [_chat_view_summary(row, user_id) for row in rows]
+            chats = [chat for chat in chats if _CHAT_VIEW_ID.fullmatch(chat["id"])]
+            if not chats and not has_more and page == 1:
+                saved = _saved_chat_page(label, user_id, chat_id, page)
+                if saved["chats"]:
+                    return _account_chats_json(source="saved", **saved)
+            return _account_chats_json(source="twinby", chats=chats, has_more=has_more)
+        except _AccountBlockedError:
+            return _account_chats_json(source="saved", notice=ACCOUNT_BLOCKED_MESSAGE,
+                                       **_saved_chat_page(label, user_id, chat_id, page))
+        except _WebClientResponseError as exc:
+            reason = f"Twinby вернул HTTP {exc.status_code}."
+        except (httpx.RequestError, httpx.InvalidURL, OSError, ValueError, RuntimeError):
+            reason = "Не удалось загрузить данные из Twinby."
+    else:
+        reason = "Для анкеты не сохранён JWT."
+
+    if page == 1:
+        saved = _saved_chat_page(label, user_id, chat_id, page)
+        if saved.get("messages") or saved.get("chats"):
+            return _account_chats_json(source="saved", notice=reason, **saved)
+    return _account_chats_json(502, error=reason)
+
+
+def _chat_list_all_pages(c, stop_event: threading.Event, max_pages: int = 10) -> list[dict]:
     """Проходит /api/chats/list/ по всем страницам (через поле next), до
     max_pages на всякий случай, чтобы не крутиться вечно при баге пагинации."""
     chats: list[dict] = []
     page = 1
-    while page <= max_pages:
+    while page <= max_pages and not stop_event.is_set():
         result = c.call("GET", f"{CHATS_LIST_PATH}?size=20&page={page}")
-        chats.extend(result.get("results") or [])
+        chats.extend(_chat_page_results(result))
         if not result.get("next"):
             break
         page += 1
     return chats
 
 
-def _empty_chats_all_pages(c, max_pages: int = 10) -> list[dict]:
+def _empty_chats_all_pages(c, stop_event: threading.Event, max_pages: int = 10) -> list[dict]:
     """Проходит EMPTY_CHATS_PATH (мэтчи без переписки — "New matches" в
     приложении) по страницам. В ответе нет lastMessage вообще (там его
     физически не бывает — чат ещё пустой), поэтому элементы отсюда приводим
@@ -5359,9 +6068,9 @@ def _empty_chats_all_pages(c, max_pages: int = 10) -> list[dict]:
     size = 20
     raw: list[dict] = []
     page = 1
-    while page <= max_pages:
+    while page <= max_pages and not stop_event.is_set():
         result = c.call("GET", f"{EMPTY_CHATS_PATH}?size={size}&page={page}")
-        batch = result.get("results") or []
+        batch = _chat_page_results(result)
         raw.extend(batch)
         has_next = result.get("next")
         if has_next is None:
@@ -5382,7 +6091,7 @@ def _empty_chats_all_pages(c, max_pages: int = 10) -> list[dict]:
     return normalized
 
 
-def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: "threading.Event", tee,
+def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: "threading.Event", tee, report,
                                  delay_min: float = 0.5, delay_max: float = 1.5) -> dict:
     """Непрерывно опрашивает список чатов аккаунта. Для каждого чата, где мы
     ещё НИ РАЗУ не писали (проверяется не только по lastMessage.ownerId —
@@ -5397,137 +6106,163 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: "th
     acc = ACCOUNTS.get(label)
     if not acc or not acc.get("jwt"):
         return {"sent": 0, "checked": 0, "errors": 0, "stopped_reason": "нет JWT"}
+    if not stop_event.is_set() and _check_account_blocked(label, acc):
+        return {"sent": 0, "checked": 0, "errors": 0, "stopped_reason": ACCOUNT_BLOCKED_MESSAGE}
     proxy = acc.get("proxy", "")
     my_id = str(acc.get("user_id") or "")
 
-    def build_client():
-        return _make_web_client(ACCOUNTS[label]["jwt"], False, tee, proxy=proxy)
-
-    c = build_client()
+    jwt = acc["jwt"]
+    c = _make_web_client(jwt, False, tee, proxy=proxy)
     sent = checked = errors = 0
-    stopped_reason = ""
-    token_refresh_failed = False
+    stopped_reason = "остановлено"
+    retry_delay = BROADCAST_POLL_SEC
+    refresh_attempted = False
+    resume_after = ""
 
-    while not stop_event.is_set():
-        try:
-            chats = _chat_list_all_pages(c)
-        except RuntimeError as e:
-            msg = str(e)
-            if _is_token_expired_error(msg) and not token_refresh_failed:
-                if _refresh_account_jwt(label, tee):
-                    c = build_client()
-                    continue
-                token_refresh_failed = True
-                stopped_reason = "токен истёк, обновить не удалось"
+    try:
+        while not stop_event.is_set():
+            if ACCOUNTS.get(label) is not acc or acc.get("dead") or not acc.get("jwt"):
+                stopped_reason = "аккаунт удалён или недоступен"
                 break
-            if _is_limit_error(msg):
-                tee(f"лимит на списке чатов, жду {LIKE_COOLDOWN_SEC // 60} мин...")
-                if _cooldown_wait(LIKE_COOLDOWN_SEC, stop_event):
-                    stopped_reason = "остановлено"
-                    break
-                continue
-            errors += 1
-            tee(f"ошибка получения списка чатов: {msg[:150]}")
-            if errors >= 5:
-                stopped_reason = "много обычных ошибок подряд"
+            if _check_account_blocked(label, acc):
+                stopped_reason = ACCOUNT_BLOCKED_MESSAGE
                 break
-            if _cooldown_wait(BROADCAST_POLL_SEC, stop_event):
-                stopped_reason = "остановлено"
-                break
-            continue
-
-        try:
-            empty_chats = _empty_chats_all_pages(c)
-        except RuntimeError as e:
-            msg = str(e)
-            if _is_token_expired_error(msg) and not token_refresh_failed:
-                if _refresh_account_jwt(label, tee):
-                    c = build_client()
-                    continue
-                token_refresh_failed = True
-                stopped_reason = "токен истёк, обновить не удалось"
-                break
-            # Мэтчи без переписки — вторичный источник, не валим из-за него
-            # весь цикл рассылки (основные chats уже получены выше).
-            empty_chats = []
-            tee(f"не удалось получить мэтчи без переписки: {msg[:150]}")
-
-        seen_ids = {str(chat.get("id") or "") for chat in chats}
-        new_matches = [ec for ec in empty_chats if str(ec.get("id") or "") not in seen_ids]
-        if new_matches:
-            tee(f"мэтчей без переписки (New matches), не входящих в chats/list: {len(new_matches)}")
-        chats = chats + new_matches
-
-        for chat in chats:
             if stop_event.is_set():
-                stopped_reason = "остановлено"
                 break
-            checked += 1
-            chat_id = str(chat.get("id") or "")
-            if not chat_id or _was_messaged(chat_id):
-                continue
-            last = chat.get("lastMessage") or {}
-            if last and str(last.get("ownerId") or "") == my_id:
-                # Последнее сообщение в чате уже от нас — считаем отвеченным,
-                # в полную историю за этим не лезем (быстрый, но надёжный путь).
-                _mark_messaged(chat_id, label, "(уже отвечали — lastMessage наш)")
-                continue
+
+            report(state="polling")
+            delay = BROADCAST_POLL_SEC
+            retry_reason = ""
+            operation = "список чатов"
+            chat_id = ""
             try:
-                hist = c.call("GET", f"{CHAT_MESSAGES_PATH_TMPL.format(chat_id=chat_id)}?page=1&size=40")
-            except RuntimeError as e:
-                msg = str(e)
-                if _is_token_expired_error(msg) and not token_refresh_failed:
-                    if _refresh_account_jwt(label, tee):
-                        c = build_client()
-                        continue
-                    token_refresh_failed = True
-                    stopped_reason = "токен истёк, обновить не удалось"
+                chats = _chat_list_all_pages(c, stop_event)
+                if stop_event.is_set():
                     break
-                errors += 1
-                tee(f"ошибка истории чата {chat_id}: {msg[:150]}")
-                continue
-            already_sent = any(str(m.get("ownerId") or "") == my_id for m in (hist.get("results") or []))
-            if already_sent:
-                _mark_messaged(chat_id, label, "(уже отвечали — найдено в истории)")
-                continue
-            if not messages:
-                continue
-            text = random.choice(messages)
-            try:
-                c.call("POST", CHAT_MESSAGES_PATH_TMPL.format(chat_id=chat_id),
-                       json={"id": str(uuid.uuid4()), "text": text, "attaches": []})
-            except RuntimeError as e:
-                msg = str(e)
-                if _is_token_expired_error(msg) and not token_refresh_failed:
-                    if _refresh_account_jwt(label, tee):
-                        c = build_client()
-                        continue
-                    token_refresh_failed = True
-                    stopped_reason = "токен истёк, обновить не удалось"
-                    break
-                if _is_limit_error(msg):
-                    tee(f"лимит отправки сообщений, жду {LIKE_COOLDOWN_SEC // 60} мин...")
-                    if _cooldown_wait(LIKE_COOLDOWN_SEC, stop_event):
-                        stopped_reason = "остановлено"
+                operation = "мэтчи без переписки"
+                try:
+                    empty_chats = _empty_chats_all_pages(c, stop_event)
+                except (_WebClientResponseError, httpx.RequestError, ValueError) as exc:
+                    if isinstance(exc, _WebClientResponseError) and exc.status_code in (401, 429):
+                        raise
+                    empty_chats = []
+                    retry_reason = f"{operation}: {type(exc).__name__}: {str(exc)[:150]}"
+
+                seen_ids = {str(chat.get("id") or "") for chat in chats}
+                new_matches = [chat for chat in empty_chats if str(chat.get("id") or "") not in seen_ids]
+                if new_matches:
+                    tee(f"мэтчей без переписки (New matches), не входящих в chats/list: {len(new_matches)}")
+
+                chats.extend(new_matches)
+                if resume_after:
+                    # После ошибки в одном чате начинаем следующий проход со следующего чата.
+                    for index, chat in enumerate(chats, start=1):
+                        if str(chat.get("id") or "") == resume_after:
+                            chats = chats[index:] + chats[:index]
+                            break
+                    resume_after = ""
+
+                for chat in chats:
+                    if stop_event.is_set():
                         break
-                    continue
-                errors += 1
-                tee(f"ошибка отправки в чат {chat_id}: {msg[:150]}")
-                if errors >= 5:
-                    stopped_reason = "много обычных ошибок подряд"
+                    checked += 1
+                    chat_id = str(chat.get("id") or "")
+                    if not chat_id or _was_messaged(chat_id):
+                        continue
+                    operation = f"проверка чата {chat_id}"
+                    last = chat.get("lastMessage") or {}
+                    if not isinstance(last, dict):
+                        raise ValueError("Неожиданный формат lastMessage")
+                    if last and str(last.get("ownerId") or "") == my_id:
+                        _mark_messaged(chat_id, label, "(уже отвечали — lastMessage наш)")
+                        continue
+
+                    path = CHAT_MESSAGES_PATH_TMPL.format(chat_id=chat_id)
+                    try:
+                        hist = _chat_page_results(c.call("GET", f"{path}?page=1&size=40"))
+                        if any(str(m.get("ownerId") or "") == my_id for m in hist):
+                            _mark_messaged(chat_id, label, "(уже отвечали — найдено в истории)")
+                            continue
+                        if stop_event.is_set():
+                            break
+                        if not messages:
+                            continue
+                        interlocutor = chat.get("interlocutor")
+                        name = interlocutor.get("name") if isinstance(interlocutor, dict) else ""
+                        name = name.strip() if isinstance(name, str) else ""
+                        text = random.choice(messages).replace("{name}", name).strip()
+                        if not text:
+                            continue
+                        operation = f"отправка в чат {chat_id}"
+                        message_id = str(uuid.uuid4())
+                        c.call("POST", path, json={"id": message_id, "text": text, "attaches": []})
+                    except _WebClientResponseError as exc:
+                        if exc.status_code not in (404, 410):
+                            raise
+                        errors += 1
+                        tee(f"{operation}: чат недоступен ({exc.status_code})")
+                        continue
+
+                    _mark_messaged(chat_id, label, text, sent={
+                        "message_id": message_id, "user_id": my_id, "person": _chat_view_person(interlocutor),
+                    })
+                    sent += 1
+                    _increment_account_stat(label, acc, "messages_sent", tee)
+                    tee(f"MSG #{sent} -> {name or '?'}: {text!r}")
+                    if stop_event.wait(random.uniform(delay_min, delay_max)):
+                        break
+            except _AccountBlockedError:
+                stopped_reason = ACCOUNT_BLOCKED_MESSAGE
+                break
+            except (_WebClientResponseError, httpx.RequestError, ValueError, OSError) as exc:
+                if stop_event.is_set():
                     break
-                continue
-            sent += 1
-            _increment_account_stat(label, acc, "messages_sent", tee)
-            who = (chat.get("interlocutor") or {}).get("name", "?")
-            tee(f"MSG #{sent} -> {who}: {text!r}")
-            _mark_messaged(chat_id, label, text)
-            time.sleep(random.uniform(delay_min, delay_max))
-        if stopped_reason:
-            break
-        if _cooldown_wait(BROADCAST_POLL_SEC, stop_event):
-            stopped_reason = "остановлено"
-            break
+                status = exc.status_code if isinstance(exc, _WebClientResponseError) else None
+                reason = f"{operation}: {type(exc).__name__}: {str(exc)[:150]}"
+                if status == 401:
+                    expired = _is_token_expired_error(str(exc))
+                    token_changed = acc["jwt"] != jwt
+                    if not refresh_attempted and (token_changed or (expired and _refresh_account_jwt(label, tee))):
+                        refresh_attempted = True
+                        jwt = acc["jwt"]
+                        replacement = _make_web_client(jwt, False, tee, proxy=proxy)
+                        c.http.close()
+                        c = replacement
+                        continue
+                    errors += 1
+                    stopped_reason = "токен истёк, обновить не удалось" if expired else reason
+                    if _account_is_blocked(acc):
+                        stopped_reason = ACCOUNT_BLOCKED_MESSAGE
+                    break
+                if status == 429:
+                    delay = LIKE_COOLDOWN_SEC
+                elif status is not None and 400 <= status < 500 and status != 408:
+                    errors += 1
+                    stopped_reason = reason
+                    break
+                elif chat_id:
+                    resume_after = chat_id
+                retry_reason = reason
+
+            if stop_event.is_set():
+                break
+            if retry_reason:
+                errors += 1
+                if delay == BROADCAST_POLL_SEC:
+                    delay = retry_delay
+                    retry_delay = min(retry_delay * 2, BROADCAST_MAX_RETRY_SEC)
+                tee(f"{retry_reason}. Следующий опрос через {delay} сек.")
+                report(state="retrying", sent=sent, checked=checked, errors=errors,
+                       last_error=retry_reason, retry_in=delay)
+            else:
+                retry_delay = BROADCAST_POLL_SEC
+                refresh_attempted = False
+                report(state="waiting", sent=sent, checked=checked, errors=errors,
+                       last_poll_at=datetime.now(timezone.utc).isoformat(),
+                       last_error="", retry_in=0)
+            stop_event.wait(delay)
+    finally:
+        c.http.close()
 
     return {"sent": sent, "checked": checked, "errors": errors, "stopped_reason": stopped_reason}
 
@@ -5536,34 +6271,54 @@ def _run_preset_broadcast_job(preset: str, messages: list[str]) -> None:
     with BROADCAST_JOBS_LOCK:
         job = BROADCAST_JOBS[preset]
         stop_event = job["stop_event"]
-    all_preset = [(label, acc) for label, acc in ACCOUNTS.copy().items() if acc.get("preset") == preset]
-    dead = [label for label, acc in all_preset if acc.get("dead")]
-    accs = [label for label, acc in all_preset if acc.get("jwt") and not acc.get("dead")]
+    accs, dead, blocked = _preset_job_accounts(preset)
+    if blocked:
+        job["log"].append(f"[{preset}] Пропускаю заблокированные анкеты {', '.join(blocked)}.")
     if dead:
-        job["log"].append(f"Пропускаю {len(dead)} помеченных мёртвыми анкет(у): {', '.join(dead)}")
+        job["log"].append(f"[{preset}] Пропускаю помеченные мёртвыми анкеты {', '.join(dead)}.")
     if not accs:
-        job["log"].append("Нет анкет с JWT в этом пресете.")
+        job["log"].append("Нет доступных анкет с JWT в этом пресете.")
         return
     preset_cfg = _load_presets().get(preset) or {}
     delay_min, delay_max = _preset_delay(preset_cfg, "msg_delay_min", "msg_delay_max", 0.5, 1.5)
     job["log"].append(f"Старт рассылки: {len(accs)} анкет(ы), сообщений в списке: {len(messages)}, пауза {delay_min}-{delay_max} сек.")
+    with BROADCAST_JOBS_LOCK:
+        job["accounts"].update({label: {"state": "polling", "sent": 0, "checked": 0, "errors": 0} for label, _ in accs})
 
-    def worker(label):
-        tee = lambda m: job["log"].append(f"[{label}] {m}")
+    def worker(label, number):
+        prefix = f"[{preset}, анкета №{number}]"
+        tee = lambda m: job["log"].append(f"{prefix} {m}")
+
+        def report(**changes):
+            with BROADCAST_JOBS_LOCK:
+                job["accounts"][label].update(changes)
+
         try:
-            res = _broadcast_loop_for_account(label, messages, stop_event, tee, delay_min=delay_min, delay_max=delay_max)
+            res = _broadcast_loop_for_account(label, messages, stop_event, tee, report,
+                                              delay_min=delay_min, delay_max=delay_max)
         except Exception as exc:
-            tee(f"Ошибка фоновой задачи: {exc}")
+            reason = f"{type(exc).__name__}: {exc}"
+            tee(f"Ошибка фоновой задачи: {reason}")
+            report(state="stopped", stopped_reason=reason, retry_in=0)
             return
-        with BROADCAST_JOBS_LOCK:
-            job["accounts"][label] = res
+        report(**res, state="stopped", retry_in=0)
         tee(f"готово: отправлено {res['sent']}, проверено чатов {res['checked']}, стоп: {res.get('stopped_reason') or '-'}")
 
-    threads = [threading.Thread(target=worker, args=(label,), daemon=True) for label in accs]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    threads = []
+    try:
+        for label, number in accs:
+            thread = threading.Thread(target=worker, args=(label, number), daemon=True)
+            thread.start()
+            threads.append(thread)
+    except Exception as exc:
+        stop_event.set()
+        with BROADCAST_JOBS_LOCK:
+            for label, _ in accs[len(threads):]:
+                job["accounts"][label].update(state="stopped", stopped_reason=f"Не удалось запустить поток: {exc}")
+        raise
+    finally:
+        for thread in threads:
+            thread.join()
 
     job["log"].append("Все анкеты пресета завершили рассылку (или были остановлены).")
 
@@ -5586,9 +6341,18 @@ def api_preset_broadcast_start():
         job = {"id": uuid.uuid4().hex, "running": True, "stop_event": threading.Event(),
                "log": [], "accounts": {}}
         BROADCAST_JOBS[preset] = job
-    th = threading.Thread(target=_run_job, args=(job, BROADCAST_JOBS_LOCK, _run_preset_broadcast_job, preset, messages),
-                          daemon=True)
-    th.start()
+    try:
+        thread = threading.Thread(
+            target=_run_job, args=(job, BROADCAST_JOBS_LOCK, _run_preset_broadcast_job, preset, messages),
+            daemon=True,
+        )
+        thread.start()
+    except (OSError, RuntimeError) as exc:
+        error = f"Не удалось запустить рассылку: {exc}"
+        with BROADCAST_JOBS_LOCK:
+            job["log"].append(error)
+            job["running"] = False
+        return jsonify(ok=False, error=error), 503
     return jsonify({"ok": True})
 
 
@@ -5616,6 +6380,9 @@ def api_profile():
     token = (data.get("token") or "").strip().strip('"\'')
     if not token:
         return jsonify({"ok": False, "error": "need token"})
+    saved = _find_saved_account(jwt=token)
+    if saved and _account_is_blocked(saved[1]):
+        return jsonify(ok=False, blocked=True, error=ACCOUNT_BLOCKED_MESSAGE), 409
     try:
         resp = httpx.get(
             f"{tw.BASE}{tw.API['me']}",
@@ -5625,7 +6392,10 @@ def api_profile():
         )
         if resp.status_code >= 400:
             return jsonify({"ok": False, "error": f"Статус {resp.status_code}"})
-        return jsonify({"ok": True, "profile": resp.json()})
+        profile = resp.json()
+        if resp.is_success and saved:
+            _record_account_moderation(*saved, token, profile)
+        return jsonify(ok=True, profile=profile)
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)})
 
