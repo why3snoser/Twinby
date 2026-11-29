@@ -1081,6 +1081,29 @@ def _account_is_blocked(account: dict) -> bool:
     return account.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED
 
 
+def _profile_name(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _account_display_name(account: dict, fallback: str = "Аккаунт") -> str:
+    name = _profile_name(account.get("profile_name"))
+    if name:
+        return name
+    if _account_is_blocked(account):
+        return "Имя анкеты не сохранено"
+    return account.get("name") or account.get("preset") or fallback
+
+
+def _save_account_profile_name(label: str, account: dict, name: str) -> bool:
+    with ACCOUNTS_LOCK:
+        if ACCOUNTS.get(label) is not account:
+            return False
+        if account.get("profile_name") != name:
+            _save_accounts({**ACCOUNTS, label: {**account, "profile_name": name}})
+            account["profile_name"] = name
+        return True
+
+
 def _remember_account_blocked(label: str, account: dict) -> None:
     with ACCOUNTS_LOCK:
         if ACCOUNTS.get(label) is not account or _account_is_blocked(account):
@@ -1092,13 +1115,28 @@ def _remember_account_blocked(label: str, account: dict) -> None:
             app.logger.exception("Не удалось сохранить блокировку анкеты.")
 
 
-def _record_account_moderation(label: str, account: dict, token: str, profile: object) -> None:
-    if _profile_moderation_status(profile) != ACCOUNT_MODERATION_BLOCKED:
+def _record_account_profile(label: str, account: dict, token: str | None, profile: object,
+                            previous_name: str | None) -> None:
+    if not isinstance(profile, dict):
         return
     with ACCOUNTS_LOCK:
+        if ACCOUNTS.get(label) is not account or account.get("jwt") != token or _account_is_blocked(account):
+            return
         known_id, profile_id = account.get("user_id"), profile.get("id")
-        if account.get("jwt") == token and (not known_id or not profile_id or str(known_id) == str(profile_id)):
-            _remember_account_blocked(label, account)
+        if known_id and profile_id and str(known_id) != str(profile_id):
+            return
+        name = _profile_name(profile.get("name"))
+        update = {}
+        if name and account.get("profile_name") == previous_name and name != previous_name:
+            update["profile_name"] = name
+        if _profile_moderation_status(profile) == ACCOUNT_MODERATION_BLOCKED:
+            update["moderation_status"] = ACCOUNT_MODERATION_BLOCKED
+        if update:
+            account.update(update)
+            try:
+                _save_accounts(ACCOUNTS)
+            except OSError:
+                app.logger.exception("Не удалось сохранить данные профиля Twinby.")
 
 
 def _check_account_blocked(label: str, account: dict) -> bool:
@@ -1118,6 +1156,7 @@ def _check_account_blocked(label: str, account: dict) -> bool:
         token = account.get("jwt")
         if ACCOUNTS.get(label) is not account or not token:
             return False
+        previous_name = account.get("profile_name")
         try:
             with httpx.Client(
                 base_url=tw.BASE, timeout=10, proxy=_normalize_proxy(account.get("proxy") or "") or None,
@@ -1126,7 +1165,7 @@ def _check_account_blocked(label: str, account: dict) -> bool:
             ) as client:
                 response = client.get(tw.API["me"])
                 if response.is_success:
-                    _record_account_moderation(label, account, token, response.json())
+                    _record_account_profile(label, account, token, response.json(), previous_name)
         except (httpx.RequestError, httpx.InvalidURL, OSError, ValueError, ImportError):
             pass
         ACCOUNT_MODERATION_CHECKS[label] = (id(account), time.monotonic() + ACCOUNT_MODERATION_CHECK_INTERVAL)
@@ -1166,7 +1205,7 @@ def _blocked_saved_jwt(token: str) -> bool:
 
 def _saved_account_result(match) -> dict:
     label, account = match
-    return {"ok": True, "existing": True, "label": label, "name": account.get("name", ""),
+    return {"ok": True, "existing": True, "label": label, "name": _account_display_name(account),
             "user_id": account.get("user_id", ""), "preset": account.get("preset", ""),
             "city": account.get("city", "")}
 
@@ -1919,6 +1958,8 @@ button:disabled { opacity: .5; cursor: default; }
 [data-account-blocked="true"] [data-account-flag],
 [data-account-blocked="true"] [data-account-profile-actions],
 [data-account-blocked="true"] .account-flag { display: none; }
+.account-profile-name { display: none; }
+[data-account-blocked="true"] .account-profile-name { display: block; }
 .acct-card .jwt {
   display: block; margin-top: 8px; color: var(--quiet); font: 12px/1.4 ui-monospace, monospace;
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
@@ -2159,8 +2200,11 @@ let accountStatsLoading = false;
 
 function renderLiveAccountStats() {
   for (const card of document.querySelectorAll('[data-account-blocked][data-account-label]')) {
-    const blocked = latestAccountStats[card.dataset.accountLabel]?.blocked;
-    if (typeof blocked === 'boolean') card.dataset.accountBlocked = String(blocked);
+    const stats = latestAccountStats[card.dataset.accountLabel];
+    if (!stats) continue;
+    if (typeof stats.blocked === 'boolean') card.dataset.accountBlocked = String(stats.blocked);
+    const name = card.querySelector('[data-account-name]');
+    if (name && stats.display_name && name.textContent !== stats.display_name) name.textContent = stats.display_name;
   }
   for (const stat of document.querySelectorAll('[data-account-stat]')) {
     const label = stat.closest('[data-account-label]')?.dataset.accountLabel;
@@ -2223,7 +2267,7 @@ function openAccountModal(label){
     box.dataset.accountBlocked=String(a.moderation_status===3);
     box.innerHTML=''
       +'<button type="button" class="modal-close" id="acctModalCloseBtn" aria-label="Закрыть">&times;</button>'
-      +'<h3 id="acctModalTitle">'+esc_(a.name||a.preset||'Аккаунт')+'</h3>'
+      +'<h3 id="acctModalTitle" data-account-name>'+esc_(a.display_name||a.name||a.preset||'Аккаунт')+'</h3>'
       +'<div class="account-modal-tabs" role="group" aria-label="Разделы анкеты">'
       +'<button type="button" class="copy-btn" data-profile-tab aria-controls="accountProfilePanel" aria-pressed="true">Анкета</button>'
       +'<button type="button" class="copy-btn" data-chats-tab aria-controls="accountChatsPanel" aria-pressed="false">Чаты</button></div>'
@@ -2232,6 +2276,11 @@ function openAccountModal(label){
       +' &nbsp; <b>Дизлайков:</b> <span data-account-stat="dislikes_done">'+esc_(a.dislikes_done||'0')+'</span>'
       +' &nbsp; <b>Отправлено сообщений:</b> <span data-account-stat="messages_sent">'+esc_(a.messages_sent||'0')+'</span></div>'
       +'<span class="account-status account-status--blocked">Заблокирован</span>'
+      +'<form class="mrow account-profile-name">'
+      +'<label class="l" for="archivedProfileName">Имя анкеты</label>'
+      +'<input id="archivedProfileName" name="profile_name" type="text" maxlength="120" required value="'+esc_(a.profile_name||'')+'">'
+      +'<div class="actions-row"><button type="submit" class="copy-btn">Сохранить имя</button>'
+      +'<span class="hint" role="status"></span></div></form>'
       +'<div class="mrow"><b>Пресет:</b> '+esc_(a.preset||'—')+' &nbsp; <b>Город:</b> '+esc_(a.city||'—')+'</div>'
       +'<div class="mrow"><b>Онбординг:</b> <span data-onboarding-status>'+esc_(onboardingStatusText(a.onboarded,a.onboard_error))+'</span>'
       +' &nbsp; <b>Видео:</b> '+(a.video_verified?'Подтверждено':'—')+'</div>'
@@ -2253,6 +2302,11 @@ function openAccountModal(label){
       +'<section id="accountChatsPanel" aria-label="Чаты" hidden></section>';
     const closeButton=document.getElementById('acctModalCloseBtn');
     closeButton.addEventListener('click', closeAccountModal);
+    const nameForm=box.querySelector('.account-profile-name');
+    nameForm.addEventListener('submit', event=>{
+      event.preventDefault();
+      saveArchivedProfileName(label, nameForm);
+    });
     mountAccountChats(box, label);
     const checkButton=box.querySelector('[data-check-onboarding]');
     checkButton?.addEventListener('click', ()=>checkAccountOnboarding(label, checkButton));
@@ -2280,6 +2334,31 @@ function openAccountModal(label){
 }
 
 let accountModalTrigger=null;
+async function saveArchivedProfileName(label, form){
+  const button=form.querySelector('button');
+  const input=form.elements.profile_name;
+  const result=form.querySelector('[role="status"]');
+  button.disabled=true;
+  result.textContent='';
+  try {
+    const response=await fetch('/api/accounts/profile-name',{
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({label,name:input.value})
+    });
+    const data=await response.json();
+    if(!response.ok || !data.ok) throw new Error(data.error || 'Не удалось сохранить имя.');
+    if (form.isConnected) {
+      input.value=data.name;
+      form.closest('.modal-box').querySelector('[data-account-name]').textContent=data.name;
+      result.textContent='Имя сохранено.';
+    }
+    refreshAccountStats();
+  } catch(error) {
+    result.textContent=error.message;
+  } finally {
+    button.disabled=false;
+  }
+}
+
 function stopRedoPoll(box){
   if(box&&box._redoTimer){
     clearInterval(box._redoTimer);
@@ -2590,7 +2669,7 @@ function applyRedoStatus(label, data){
   if(accounts && Object.hasOwn(accounts, label)){
     accounts[label].onboarded=!!data.onboarded;
     accounts[label].onboard_error=data.error||'';
-    if(data.name) accounts[label].name=data.name;
+    if(data.name) accounts[label].display_name=data.name;
     if(data.city) accounts[label].city=data.city;
     if(data.onboarded) accounts[label].video_verified=!!data.video_verified;
   }
@@ -2926,7 +3005,7 @@ PAGE_MAIN = r"""
   <label class="l" for="account_label">Аккаунт</label>
   <select id="account_label" name="account_label" required>
     <option value="">Выбери аккаунт</option>
-    {% for label, acc in accounts.items() %}<option value="{{ label|e }}">{{ acc.name or label }}{% if acc.user_id %} · {{ acc.user_id }}{% endif %}</option>{% endfor %}
+    {% for label, acc in accounts.items() %}<option value="{{ label|e }}">{{ account_display_name(acc, label) }}{% if acc.user_id %} · {{ acc.user_id }}{% endif %}</option>{% endfor %}
   </select>
   {% for key in ['name','birthday','gender','target_id','interview_id','about','height','city_id','city_name','religion_id','education','children','alcohol','smoking'] %}<input type="hidden" name="{{ key }}" value="{{ f[key] }}">{% endfor %}
   {% for value in f.language %}<input type="hidden" name="language" value="{{ value }}">{% endfor %}
@@ -3183,7 +3262,7 @@ PAGE_ACCOUNTS = """
 {% for label, acc in accounts.items() %}
 <div class="acct-card" data-account-label="{{ label }}" data-account-blocked="{{ 'true' if acc.moderation_status == 3 else 'false' }}" onclick="openAccountModal(this.dataset.accountLabel)">
   <div class="info">
-    <button class="account-title" type="button" aria-haspopup="dialog"><span class="account-number">№ {{ loop.index }} · </span>{{ acc.name or acc.preset or 'Аккаунт' }}</button>
+    <button class="account-title" type="button" aria-haspopup="dialog"><span class="account-number">№ {{ loop.index }} · </span><span data-account-name>{{ account_display_name(acc) }}</span></button>
     <div class="account-summary">
       <span>Лайки <strong data-account-stat="likes_done">{{ acc.likes_done or 0 }}</strong></span>
       <span>Дизлайки <strong data-account-stat="dislikes_done">{{ acc.dislikes_done or 0 }}</strong></span>
@@ -3756,12 +3835,23 @@ def _make_web_client(token: str, dry: bool, tee, proxy: str = ""):
                 tee(f"{method} {shown}" + (" [dry-run]" if self.dry and method != "GET" else ""))
             if self.dry and method != "GET":
                 return {}
+            profile_request = saved and path == tw.API["me"]
+            previous_name = saved[1].get("profile_name") if profile_request else None
             r = self.http.request(method, path, **kw)
             if r.status_code >= 400:
                 raise _WebClientResponseError(method, path, r)
             result = r.json() if r.content else {}
-            if saved and method == "GET" and path == tw.API["me"]:
-                _record_account_moderation(*saved, token, result)
+            if profile_request and r.is_success:
+                if method == "GET":
+                    _record_account_profile(*saved, token, result, previous_name)
+                elif method == "PATCH":
+                    payload = kw.get("json")
+                    name = _profile_name(payload.get("name")) if isinstance(payload, dict) else ""
+                    if name:
+                        returned_name = _profile_name(result.get("name")) if isinstance(result, dict) else ""
+                        with ACCOUNTS_LOCK:
+                            if saved[1].get("jwt") == token and not _account_is_blocked(saved[1]):
+                                _save_account_profile_name(*saved, returned_name or name)
             return result
 
     if "refreshToken" in token or '"' in token:
@@ -3788,7 +3878,7 @@ def _render(template_str: str, tab: str, log_buf, error=None, **extra):
         religions=RELIGIONS, singles=singles,
         languages=LANGUAGES, groups=INTEREST_GROUPS,
         hmin=HEIGHT_MIN, hmax=HEIGHT_MAX,
-        accounts=ACCOUNTS,
+        accounts=ACCOUNTS, account_display_name=_account_display_name,
         **extra
     )
     log_text = log_buf.getvalue() if log_buf else None
@@ -4098,6 +4188,7 @@ def my_photos():
     saved = _find_saved_account(jwt=token)
     if saved and _account_is_blocked(saved[1]):
         return jsonify(error=ACCOUNT_BLOCKED_MESSAGE), 409
+    previous_name = saved[1].get("profile_name") if saved else None
     import httpx
     try:
         resp = httpx.get(
@@ -4108,7 +4199,7 @@ def my_photos():
         )
         me = resp.json()
         if resp.is_success and saved:
-            _record_account_moderation(*saved, token, me)
+            _record_account_profile(*saved, token, me, previous_name)
         if resp.is_success and _profile_moderation_status(me) == ACCOUNT_MODERATION_BLOCKED:
             return jsonify(error=ACCOUNT_BLOCKED_MESSAGE), 409
         avatar = me.get("avatar")
@@ -4506,7 +4597,7 @@ function renderPresetDetail(){
       +' onclick="openAccountModal(this.dataset.accountLabel)">'
       +'<div class="info"><button class="account-title" type="button" aria-haspopup="dialog">'
       +'<span class="account-number">№ '+(index+1)+' · </span>'
-      +esc(a.name||a.preset||'Аккаунт')+'</button>'
+      +'<span data-account-name>'+esc(a.display_name||a.name||a.preset||'Аккаунт')+'</span></button>'
       +'<div class="account-summary">'
       +'<span>Лайки <strong data-account-stat="likes_done">'+esc(a.likes_done||'0')+'</strong></span>'
       +'<span>Дизлайки <strong data-account-stat="dislikes_done">'+esc(a.dislikes_done||'0')+'</strong></span>'
@@ -4857,7 +4948,7 @@ def api_bulk_register():
         if city_name:
             ACCOUNTS[label]["city"] = city_name
         results.append({
-            "ok": True, "label": label, "user_id": r.get("user_id"), "name": r.get("name"),
+            "ok": True, "label": label, "user_id": r.get("user_id"), "name": _account_display_name(ACCOUNTS[label]),
             "onboarded": onboard_ok, "onboard_error": onboard_error, "video_verified": video_ok,
             "city": city_name, "proxy": (proxy.split("@")[-1] if "@" in proxy else proxy),
             "log": log_lines,
@@ -4928,6 +5019,7 @@ def api_accounts_quick_add():
             "moderation_status": r.get("moderation_status"),
             "user_id": r.get("user_id", ""),
             "name": r.get("name", ""),
+            "profile_name": _profile_name(r.get("name")),
             "proxy": proxy,
             "preset": preset,
             "onboarded": True,
@@ -5156,7 +5248,9 @@ def inject_accounts_js(response):
 @app.route("/api/accounts", methods=["GET"])
 def api_accounts_list():
     """Список всех аккаунтов."""
-    return jsonify(ACCOUNTS)
+    with ACCOUNTS_LOCK:
+        accounts = {label: {**acc, "display_name": _account_display_name(acc)} for label, acc in ACCOUNTS.copy().items()}
+    return jsonify(accounts)
 
 
 @app.route("/api/accounts/stats", methods=["GET"])
@@ -5164,7 +5258,7 @@ def api_accounts_stats():
     with ACCOUNTS_LOCK:
         stats = {
             label: {**{key: acc.get(key) or 0 for key in ACCOUNT_STAT_FIELDS},
-                    "blocked": _account_is_blocked(acc)}
+                    "blocked": _account_is_blocked(acc), "display_name": _account_display_name(acc)}
             for label, acc in ACCOUNTS.copy().items()
         }
     response = jsonify(stats)
@@ -5214,7 +5308,8 @@ def api_accounts_add():
         except Exception:
             pass
         ACCOUNTS[label] = {"vk_token": vk_token, "jwt": jwt_token,
-                           "user_id": user_id, "name": user_name, "moderation_status": moderation_status}
+                           "user_id": user_id, "name": user_name, "profile_name": _profile_name(user_name),
+                           "moderation_status": moderation_status}
         _save_accounts(ACCOUNTS)
         return jsonify({"ok": True, "jwt": jwt_token, "user_id": user_id, "name": user_name})
     except Exception as e:
@@ -5227,6 +5322,26 @@ def api_accounts_remove(label):
         del ACCOUNTS[label]
         _save_accounts(ACCOUNTS)
     return jsonify({"ok": True})
+
+
+@app.route("/api/accounts/profile-name", methods=["POST"])
+def api_save_archived_profile_name():
+    data = request.get_json(silent=True)
+    label = data.get("label") if isinstance(data, dict) else None
+    name = _profile_name(data.get("name")) if isinstance(data, dict) else ""
+    if not isinstance(label, str) or not label or not name or len(name) > 120:
+        return jsonify(ok=False, error="Укажи имя анкеты длиной до 120 символов."), 400
+    with ACCOUNTS_LOCK:
+        account = ACCOUNTS.get(label)
+        if account is None:
+            return jsonify(ok=False, error="Аккаунт не найден."), 404
+        if not _account_is_blocked(account):
+            return jsonify(ok=False, error="Имя активной анкеты обновляется из Twinby."), 409
+        try:
+            _save_account_profile_name(label, account, name)
+        except OSError:
+            return jsonify(ok=False, error="Не удалось сохранить имя анкеты."), 500
+    return jsonify(ok=True, name=name)
 
 
 @app.route("/api/accounts/<label>/flags", methods=["POST"])
@@ -5299,7 +5414,7 @@ def api_accounts_check_onboarding():
             for key in ("jwt", "proxy", "user_id", "onboarded", "onboard_error")
         ):
             return jsonify(ok=False, error="Данные аккаунта изменились. Проверь статус снова."), 409
-        _record_account_moderation(label, account, token, profile)
+        _record_account_profile(label, account, token, profile, before.get("profile_name"))
         if _account_is_blocked(account):
             return jsonify(ok=False, blocked=True, error=ACCOUNT_BLOCKED_MESSAGE), 409
         onboarded = profile.get("onboardingCompleted")
@@ -5312,7 +5427,7 @@ def api_accounts_check_onboarding():
             except OSError:
                 return jsonify(ok=False, error="Не удалось сохранить статус аккаунта."), 500
             account.update(update)
-    return jsonify(ok=True, onboarded=onboarded)
+    return jsonify(ok=True, onboarded=onboarded, name=_account_display_name(account))
 
 
 REDO_JOBS_LOCK = threading.Lock()
@@ -5431,7 +5546,7 @@ def _redo_onboarding_worker(label: str, job: dict) -> None:
         job["city"] = city_name or ""
         with ACCOUNTS_LOCK:
             account = ACCOUNTS.get(label)
-            job["name"] = (account or {}).get("name") or ""
+            job["name"] = _account_display_name(account) if account else ""
     except Exception as exc:
         job["error"] = str(exc)
         try:
@@ -5612,6 +5727,7 @@ def _refresh_account_jwt(label: str, tee) -> bool:
     if not acc or not acc.get("vk_token"):
         tee("обновить JWT нечем — нет сохранённого vk_token")
         return False
+    previous_name, previous_token = acc.get("profile_name"), acc.get("jwt")
     r = _register_vk_token(acc["vk_token"], proxy=acc.get("proxy", ""))
     if not r.get("ok"):
         err = r.get("error") or ""
@@ -5619,11 +5735,11 @@ def _refresh_account_jwt(label: str, tee) -> bool:
         if _is_auth_rejected_error(err):
             _mark_account_dead(label, err, tee)
         return False
-    if r.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED:
-        _remember_account_blocked(label, acc)
+    _record_account_profile(label, acc, previous_token, {
+        "id": r.get("user_id"), "name": r.get("name"), "moderationStatus": r.get("moderation_status"),
+    }, previous_name)
+    if _account_is_blocked(acc) or r.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED:
         tee(ACCOUNT_BLOCKED_MESSAGE)
-        return False
-    if _account_is_blocked(acc):
         return False
     acc["jwt"] = r["jwt"]
     _save_accounts(ACCOUNTS)
@@ -6383,6 +6499,7 @@ def api_profile():
     saved = _find_saved_account(jwt=token)
     if saved and _account_is_blocked(saved[1]):
         return jsonify(ok=False, blocked=True, error=ACCOUNT_BLOCKED_MESSAGE), 409
+    previous_name = saved[1].get("profile_name") if saved else None
     try:
         resp = httpx.get(
             f"{tw.BASE}{tw.API['me']}",
@@ -6394,7 +6511,7 @@ def api_profile():
             return jsonify({"ok": False, "error": f"Статус {resp.status_code}"})
         profile = resp.json()
         if resp.is_success and saved:
-            _record_account_moderation(*saved, token, profile)
+            _record_account_profile(*saved, token, profile, previous_name)
         return jsonify(ok=True, profile=profile)
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)})
