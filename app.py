@@ -3349,13 +3349,9 @@ def _make_web_client(token: str, dry: bool, tee, proxy: str = ""):
     аккаунтом прокси (ip:port:user:pass или уже готовый http://...)."""
     class WebClient(tw.Client):
         def call(self, method, path, **kw):
-            shown = path + ("?" + "&".join(f"{k}={v}" for k, v in kw["params"].items()) if kw.get("params") else "")
-            # Точечный опрос чатов (список/история/счётчик/мэтчи-без-переписки)
-            # не логируем — это фоновый polling, он забивал лог мусором и не
-            # нёс полезной информации по сравнению с самими LIKE/MSG-строками.
-            # Ошибки HTTP всплывают ниже через _WebClientResponseError.
-            is_noisy_poll = path.startswith("/api/chats/")
-            if not is_noisy_poll:
+            # Задачи лайков и рассылки уже пишут результаты в журнал.
+            if not path.startswith("/api/chats/") and path not in (DATING_SEARCH_PATH, DATING_ACTION_PATH):
+                shown = path + ("?" + "&".join(f"{k}={v}" for k, v in kw["params"].items()) if kw.get("params") else "")
                 tee(f"{method} {shown}" + (" [dry-run]" if self.dry and method != "GET" else ""))
             if self.dry and method != "GET":
                 return {}
@@ -4177,9 +4173,13 @@ function logMsg(msg){
 function appendPresetLog(lines){
   if (!lines.length) return;
   const el = document.getElementById('presetLog');
-  el.style.cssText='padding:8px;background:var(--field);border-radius:6px;font-size:13px;white-space:pre-wrap;max-height:300px;overflow-y:auto';
-  el.append((el.hasChildNodes() ? '\n' : '') + lines.join('\n'));
-  el.scrollTop = el.scrollHeight;
+  const hasLines = el.hasChildNodes();
+  if (!hasLines) {
+    el.style.cssText='margin-top:12px;padding:8px;background:var(--field);border-radius:6px;font-size:13px;white-space:pre-wrap;max-height:300px;overflow-y:auto';
+  }
+  const atBottom = el.scrollHeight - el.clientHeight - el.scrollTop <= 1;
+  el.append((hasLines ? '\n' : '') + lines.join('\n'));
+  if (atBottom) el.scrollTop = el.scrollHeight;
 }
 
 const presetJobLabels = {like: 'лайкает...', broadcast: 'рассылка работает...'};
@@ -5049,6 +5049,20 @@ LIKE_JOBS_LOCK = threading.Lock()
 LIKE_JOBS: dict[str, dict] = {}  # preset -> {"running","stop_event","log","accounts"}
 
 
+def _preset_job_accounts(preset: str) -> tuple[list[tuple[str, int]], list[str]]:
+    accounts = {label: acc for label, acc in ACCOUNTS.copy().items() if acc.get("preset") == preset}
+    # Карточки на /presets нумеруются в порядке ключей отсортированного JSON из /api/accounts.
+    numbers = {label: number for number, label in enumerate(sorted(accounts), start=1)}
+    active, dead = [], []
+    for label, acc in accounts.items():
+        number = numbers[label]
+        if acc.get("dead"):
+            dead.append(f"№{number}")
+        elif acc.get("jwt"):
+            active.append((label, number))
+    return active, dead
+
+
 def _run_job(job: dict, lock, run, *args) -> None:
     try:
         run(*args)
@@ -5227,15 +5241,18 @@ def _like_loop_for_account(label: str, stop_event: "threading.Event", tee,
                     stopped_reason = "много обычных ошибок подряд"
                     break
                 continue
+            name = u.get("name") or "Без имени"
+            age = u.get("age")
+            person = f"{name}, {age}" if age else name
             if action_type == 0:
                 liked += 1
                 _increment_account_stat(label, acc, "likes_done", tee)
-                tee(f"LIKE #{liked}: {u.get('name', '')}, {u.get('age', '')} (id={uid})")
+                tee(f"LIKE #{liked}: {person}")
                 _mark_seen(uid, "like", label)
             else:
                 disliked += 1
                 _increment_account_stat(label, acc, "dislikes_done", tee)
-                tee(f"DISLIKE (уже встречался раньше, не дублируем лайк): id={uid}")
+                tee(f"Повтор (дизлайк): {person}")
                 _mark_seen(uid, "dislike", label)
             time.sleep(random.uniform(delay_min, delay_max))
         if stopped_reason:
@@ -5248,11 +5265,9 @@ def _run_preset_like_job(preset: str) -> None:
     with LIKE_JOBS_LOCK:
         job = LIKE_JOBS[preset]
         stop_event = job["stop_event"]
-    all_preset = [(label, acc) for label, acc in ACCOUNTS.copy().items() if acc.get("preset") == preset]
-    dead = [label for label, acc in all_preset if acc.get("dead")]
-    accs = [label for label, acc in all_preset if acc.get("jwt") and not acc.get("dead")]
+    accs, dead = _preset_job_accounts(preset)
     if dead:
-        job["log"].append(f"Пропускаю {len(dead)} помеченных мёртвыми анкет(у): {', '.join(dead)}")
+        job["log"].append(f"[{preset}] Пропускаю помеченные мёртвыми анкеты {', '.join(dead)}.")
     if not accs:
         job["log"].append("Нет анкет с JWT в этом пресете.")
         return
@@ -5260,8 +5275,9 @@ def _run_preset_like_job(preset: str) -> None:
     delay_min, delay_max = _preset_delay(preset_cfg, "like_delay_min", "like_delay_max", 0.5, 1.5)
     job["log"].append(f"Старт: {len(accs)} анкет(ы), лайкаю параллельно (пауза {delay_min}-{delay_max} сек)...")
 
-    def worker(label):
-        tee = lambda m: job["log"].append(f"[{label}] {m}")
+    def worker(label, number):
+        prefix = f"[{preset}, анкета №{number}]"
+        tee = lambda m: job["log"].append(f"{prefix} {m}")
         try:
             res = _like_loop_for_account(label, stop_event, tee, delay_min=delay_min, delay_max=delay_max)
         except Exception as exc:
@@ -5271,7 +5287,7 @@ def _run_preset_like_job(preset: str) -> None:
             job["accounts"][label] = res
         tee(f"готово: лайков {res['liked']}, дизлайков {res['disliked']}, стоп: {res.get('stopped_reason') or '-'}")
 
-    threads = [threading.Thread(target=worker, args=(label,), daemon=True) for label in accs]
+    threads = [threading.Thread(target=worker, args=(label, number), daemon=True) for label, number in accs]
     for t in threads:
         t.start()
     for t in threads:
@@ -5590,11 +5606,9 @@ def _run_preset_broadcast_job(preset: str, messages: list[str]) -> None:
     with BROADCAST_JOBS_LOCK:
         job = BROADCAST_JOBS[preset]
         stop_event = job["stop_event"]
-    all_preset = [(label, acc) for label, acc in ACCOUNTS.copy().items() if acc.get("preset") == preset]
-    dead = [label for label, acc in all_preset if acc.get("dead")]
-    accs = [label for label, acc in all_preset if acc.get("jwt") and not acc.get("dead")]
+    accs, dead = _preset_job_accounts(preset)
     if dead:
-        job["log"].append(f"Пропускаю {len(dead)} помеченных мёртвыми анкет(у): {', '.join(dead)}")
+        job["log"].append(f"[{preset}] Пропускаю помеченные мёртвыми анкеты {', '.join(dead)}.")
     if not accs:
         job["log"].append("Нет анкет с JWT в этом пресете.")
         return
@@ -5602,10 +5616,11 @@ def _run_preset_broadcast_job(preset: str, messages: list[str]) -> None:
     delay_min, delay_max = _preset_delay(preset_cfg, "msg_delay_min", "msg_delay_max", 0.5, 1.5)
     job["log"].append(f"Старт рассылки: {len(accs)} анкет(ы), сообщений в списке: {len(messages)}, пауза {delay_min}-{delay_max} сек.")
     with BROADCAST_JOBS_LOCK:
-        job["accounts"].update({label: {"state": "polling", "sent": 0, "checked": 0, "errors": 0} for label in accs})
+        job["accounts"].update({label: {"state": "polling", "sent": 0, "checked": 0, "errors": 0} for label, _ in accs})
 
-    def worker(label):
-        tee = lambda m: job["log"].append(f"[{label}] {m}")
+    def worker(label, number):
+        prefix = f"[{preset}, анкета №{number}]"
+        tee = lambda m: job["log"].append(f"{prefix} {m}")
 
         def report(**changes):
             with BROADCAST_JOBS_LOCK:
@@ -5624,14 +5639,14 @@ def _run_preset_broadcast_job(preset: str, messages: list[str]) -> None:
 
     threads = []
     try:
-        for label in accs:
-            thread = threading.Thread(target=worker, args=(label,), daemon=True)
+        for label, number in accs:
+            thread = threading.Thread(target=worker, args=(label, number), daemon=True)
             thread.start()
             threads.append(thread)
     except Exception as exc:
         stop_event.set()
         with BROADCAST_JOBS_LOCK:
-            for label in accs[len(threads):]:
+            for label, _ in accs[len(threads):]:
                 job["accounts"][label].update(state="stopped", stopped_reason=f"Не удалось запустить поток: {exc}")
         raise
     finally:
