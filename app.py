@@ -95,8 +95,10 @@ def _open_local_profile_preview(profile_details: tuple[str, ...], extra_count: i
 <title>Офлайн-предпросмотр анкеты</title>
 <style>
 body { font: 1rem system-ui, sans-serif; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; }
+fieldset { margin: 1rem 0; min-width: 0; }
 label { display: block; margin: 1rem 0; }
 input[type=file] { display: block; margin-top: .35rem; max-width: 100%; }
+#count { display: block; margin-top: .35rem; width: min(100%, 16rem); }
 #photos { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .8rem; }
 figure { margin: 0; min-width: 0; }
 img { width: 100%; height: 11rem; object-fit: contain; background: #f4f4f4; }
@@ -105,9 +107,13 @@ figcaption { overflow-wrap: anywhere; }
 <h1>Офлайн-предпросмотр анкеты</h1>
 @@DETAILS@@
 <p>Фото остаются в браузере и никуда не отправляются.</p>
-<label>Папка основных фото <input id="main-photos" type="file" webkitdirectory multiple></label>
-<label>Отдельная папка дополнительных фото <input id="extra-photos" type="file" webkitdirectory multiple></label>
-<label>Количество дополнительных фото <input id="count" type="number" min="1" max="5" value="@@COUNT@@"></label>
+<fieldset>
+    <legend>Настройки фото</legend>
+    <label>Папка основных фото <input id="main-photos" type="file" webkitdirectory multiple></label>
+    <label>Отдельная папка дополнительных фото <input id="extra-photos" type="file" webkitdirectory multiple></label>
+    <label for="count">Количество дополнительных фото <output id="count-value" for="count" aria-hidden="true">@@COUNT@@</output></label>
+    <input id="count" type="range" min="1" max="5" step="1" value="@@COUNT@@">
+</fieldset>
 <button id="pick" type="button">Выбрать фото случайно</button>
 <p id="status" role="status"></p>
 <div id="photos"></div>
@@ -115,6 +121,7 @@ figcaption { overflow-wrap: anywhere; }
 const mainInput = document.getElementById("main-photos");
 const extraInput = document.getElementById("extra-photos");
 const countInput = document.getElementById("count");
+const countValue = document.getElementById("count-value");
 const status = document.getElementById("status");
 const photos = document.getElementById("photos");
 const previewUrls = [];
@@ -139,15 +146,19 @@ function clearPreview() {
     status.textContent = "";
 }
 
-for (const input of [mainInput, extraInput, countInput]) {
+for (const input of [mainInput, extraInput]) {
     input.addEventListener("input", clearPreview);
 }
+countInput.addEventListener("input", () => {
+    countValue.value = countInput.value;
+    clearPreview();
+});
 
 document.getElementById("pick").addEventListener("click", () => {
     clearPreview();
     const count = countInput.valueAsNumber;
     if (!Number.isInteger(count) || count < 1 || count > 5) {
-        status.textContent = "Введи целое число от 1 до 5.";
+        status.textContent = "Выбери количество дополнительных фото от 1 до 5.";
         return;
     }
 
@@ -222,7 +233,7 @@ if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
 import twinby_onboard as tw
-from cities import RUSSIAN_CITIES, get_cities_json
+from cities import RUSSIAN_CITIES, get_cities_json, get_city_points
 
 def _has_persistent_mount(path: Path, mount_table: str) -> bool:
     mount_points = {}
@@ -1081,6 +1092,29 @@ def _account_is_blocked(account: dict) -> bool:
     return account.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED
 
 
+def _profile_name(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _account_display_name(account: dict, fallback: str = "Аккаунт") -> str:
+    name = _profile_name(account.get("profile_name"))
+    if name:
+        return name
+    if _account_is_blocked(account):
+        return "Имя анкеты не сохранено"
+    return account.get("name") or account.get("preset") or fallback
+
+
+def _save_account_profile_name(label: str, account: dict, name: str) -> bool:
+    with ACCOUNTS_LOCK:
+        if ACCOUNTS.get(label) is not account:
+            return False
+        if account.get("profile_name") != name:
+            _save_accounts({**ACCOUNTS, label: {**account, "profile_name": name}})
+            account["profile_name"] = name
+        return True
+
+
 def _remember_account_blocked(label: str, account: dict) -> None:
     with ACCOUNTS_LOCK:
         if ACCOUNTS.get(label) is not account or _account_is_blocked(account):
@@ -1092,13 +1126,28 @@ def _remember_account_blocked(label: str, account: dict) -> None:
             app.logger.exception("Не удалось сохранить блокировку анкеты.")
 
 
-def _record_account_moderation(label: str, account: dict, token: str, profile: object) -> None:
-    if _profile_moderation_status(profile) != ACCOUNT_MODERATION_BLOCKED:
+def _record_account_profile(label: str, account: dict, token: str | None, profile: object,
+                            previous_name: str | None) -> None:
+    if not isinstance(profile, dict):
         return
     with ACCOUNTS_LOCK:
+        if ACCOUNTS.get(label) is not account or account.get("jwt") != token or _account_is_blocked(account):
+            return
         known_id, profile_id = account.get("user_id"), profile.get("id")
-        if account.get("jwt") == token and (not known_id or not profile_id or str(known_id) == str(profile_id)):
-            _remember_account_blocked(label, account)
+        if known_id and profile_id and str(known_id) != str(profile_id):
+            return
+        name = _profile_name(profile.get("name"))
+        update = {}
+        if name and account.get("profile_name") == previous_name and name != previous_name:
+            update["profile_name"] = name
+        if _profile_moderation_status(profile) == ACCOUNT_MODERATION_BLOCKED:
+            update["moderation_status"] = ACCOUNT_MODERATION_BLOCKED
+        if update:
+            account.update(update)
+            try:
+                _save_accounts(ACCOUNTS)
+            except OSError:
+                app.logger.exception("Не удалось сохранить данные профиля Twinby.")
 
 
 def _check_account_blocked(label: str, account: dict) -> bool:
@@ -1118,6 +1167,7 @@ def _check_account_blocked(label: str, account: dict) -> bool:
         token = account.get("jwt")
         if ACCOUNTS.get(label) is not account or not token:
             return False
+        previous_name = account.get("profile_name")
         try:
             with httpx.Client(
                 base_url=tw.BASE, timeout=10, proxy=_normalize_proxy(account.get("proxy") or "") or None,
@@ -1126,7 +1176,7 @@ def _check_account_blocked(label: str, account: dict) -> bool:
             ) as client:
                 response = client.get(tw.API["me"])
                 if response.is_success:
-                    _record_account_moderation(label, account, token, response.json())
+                    _record_account_profile(label, account, token, response.json(), previous_name)
         except (httpx.RequestError, httpx.InvalidURL, OSError, ValueError, ImportError):
             pass
         ACCOUNT_MODERATION_CHECKS[label] = (id(account), time.monotonic() + ACCOUNT_MODERATION_CHECK_INTERVAL)
@@ -1166,7 +1216,7 @@ def _blocked_saved_jwt(token: str) -> bool:
 
 def _saved_account_result(match) -> dict:
     label, account = match
-    return {"ok": True, "existing": True, "label": label, "name": account.get("name", ""),
+    return {"ok": True, "existing": True, "label": label, "name": _account_display_name(account),
             "user_id": account.get("user_id", ""), "preset": account.get("preset", ""),
             "city": account.get("city", "")}
 
@@ -1919,6 +1969,8 @@ button:disabled { opacity: .5; cursor: default; }
 [data-account-blocked="true"] [data-account-flag],
 [data-account-blocked="true"] [data-account-profile-actions],
 [data-account-blocked="true"] .account-flag { display: none; }
+.account-profile-name { display: none; }
+[data-account-blocked="true"] .account-profile-name { display: block; }
 .acct-card .jwt {
   display: block; margin-top: 8px; color: var(--quiet); font: 12px/1.4 ui-monospace, monospace;
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
@@ -2150,6 +2202,15 @@ themeToggle.addEventListener('click', () => {
 updateThemeToggle();
 function esc_(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 
+function accountLocation(account) {
+  const point = account.city_point;
+  const city = esc_(account.city || '—');
+  if (!point || !Number.isFinite(point.lat) || !Number.isFinite(point.lon)) return city;
+  const coordinates = point.lon+','+point.lat;
+  const map = 'https://yandex.ru/maps/?'+new URLSearchParams({ll:coordinates, pt:coordinates+',pm2rdm', z:'15'});
+  return city+' · <a href="'+esc_(map)+'" target="_blank" rel="noopener noreferrer">'+esc_(point.name)+'</a>';
+}
+
 function accountStatusText(enabled) {
   return enabled ? 'Да' : 'Нет';
 }
@@ -2159,8 +2220,11 @@ let accountStatsLoading = false;
 
 function renderLiveAccountStats() {
   for (const card of document.querySelectorAll('[data-account-blocked][data-account-label]')) {
-    const blocked = latestAccountStats[card.dataset.accountLabel]?.blocked;
-    if (typeof blocked === 'boolean') card.dataset.accountBlocked = String(blocked);
+    const stats = latestAccountStats[card.dataset.accountLabel];
+    if (!stats) continue;
+    if (typeof stats.blocked === 'boolean') card.dataset.accountBlocked = String(stats.blocked);
+    const name = card.querySelector('[data-account-name]');
+    if (name && stats.display_name && name.textContent !== stats.display_name) name.textContent = stats.display_name;
   }
   for (const stat of document.querySelectorAll('[data-account-stat]')) {
     const label = stat.closest('[data-account-label]')?.dataset.accountLabel;
@@ -2223,7 +2287,7 @@ function openAccountModal(label){
     box.dataset.accountBlocked=String(a.moderation_status===3);
     box.innerHTML=''
       +'<button type="button" class="modal-close" id="acctModalCloseBtn" aria-label="Закрыть">&times;</button>'
-      +'<h3 id="acctModalTitle">'+esc_(a.name||a.preset||'Аккаунт')+'</h3>'
+      +'<h3 id="acctModalTitle" data-account-name>'+esc_(a.display_name||a.name||a.preset||'Аккаунт')+'</h3>'
       +'<div class="account-modal-tabs" role="group" aria-label="Разделы анкеты">'
       +'<button type="button" class="copy-btn" data-profile-tab aria-controls="accountProfilePanel" aria-pressed="true">Анкета</button>'
       +'<button type="button" class="copy-btn" data-chats-tab aria-controls="accountChatsPanel" aria-pressed="false">Чаты</button></div>'
@@ -2232,7 +2296,19 @@ function openAccountModal(label){
       +' &nbsp; <b>Дизлайков:</b> <span data-account-stat="dislikes_done">'+esc_(a.dislikes_done||'0')+'</span>'
       +' &nbsp; <b>Отправлено сообщений:</b> <span data-account-stat="messages_sent">'+esc_(a.messages_sent||'0')+'</span></div>'
       +'<span class="account-status account-status--blocked">Заблокирован</span>'
-      +'<div class="mrow"><b>Пресет:</b> '+esc_(a.preset||'—')+' &nbsp; <b>Город:</b> '+esc_(a.city||'—')+'</div>'
+      +'<form class="mrow account-profile-name">'
+      +'<label class="l" for="archivedProfileName">Имя анкеты</label>'
+      +'<input id="archivedProfileName" name="profile_name" type="text" maxlength="120" required value="'+esc_(a.profile_name||'')+'">'
+      +'<div class="actions-row"><button type="submit" class="copy-btn">Сохранить имя</button>'
+      +'<span class="hint" role="status"></span></div></form>'
+      +'<div class="mrow"><b>Пресет:</b> '+esc_(a.preset||'—')+' &nbsp; <b>Город:</b> <span data-account-location>'+accountLocation(a)+'</span></div>'
+      +(a.jwt && a.moderation_status!==3?'<div class="mrow" data-location-controls data-account-profile-actions>'
+        +'<label class="l" for="accountCityPoint">Точка в городе</label>'
+        +'<select id="accountCityPoint" aria-describedby="accountLocationStatus" disabled></select>'
+        +'<div class="actions-row">'
+        +'<button type="button" class="copy-btn" data-change-point disabled>Сменить точку</button>'
+        +'<button type="button" class="copy-btn" data-change-city disabled>Сменить город</button>'
+        +'</div><div id="accountLocationStatus" class="hint" role="status"></div></div>':'')
       +'<div class="mrow"><b>Онбординг:</b> <span data-onboarding-status>'+esc_(onboardingStatusText(a.onboarded,a.onboard_error))+'</span>'
       +' &nbsp; <b>Видео:</b> '+(a.video_verified?'Подтверждено':'—')+'</div>'
       +(a.jwt && a.moderation_status!==3?'<div class="mrow" data-account-profile-actions>'
@@ -2253,7 +2329,13 @@ function openAccountModal(label){
       +'<section id="accountChatsPanel" aria-label="Чаты" hidden></section>';
     const closeButton=document.getElementById('acctModalCloseBtn');
     closeButton.addEventListener('click', closeAccountModal);
+    const nameForm=box.querySelector('.account-profile-name');
+    nameForm.addEventListener('submit', event=>{
+      event.preventDefault();
+      saveArchivedProfileName(label, nameForm);
+    });
     mountAccountChats(box, label);
+    box._reloadLocation = mountAccountLocation(box, label);
     const checkButton=box.querySelector('[data-check-onboarding]');
     checkButton?.addEventListener('click', ()=>checkAccountOnboarding(label, checkButton));
     const redoButton=box.querySelector('[data-redo-onboarding]');
@@ -2279,7 +2361,131 @@ function openAccountModal(label){
   });
 }
 
+function updateAccountLocation(label, location) {
+  for (const accounts of [window._ACCOUNTS, typeof ACCOUNTS_CACHE === 'undefined' ? null : ACCOUNTS_CACHE]) {
+    if (accounts && Object.hasOwn(accounts, label)) {
+      Object.assign(accounts[label], {city:location.city, city_point:location.city_point});
+    }
+  }
+  for (const card of document.querySelectorAll('.acct-card[data-account-label]')) {
+    if (card.dataset.accountLabel !== label) continue;
+    const display = card.querySelector('[data-account-location]');
+    if (display) {
+      display.hidden = !location.city;
+      display.innerHTML = accountLocation(location);
+    }
+  }
+}
+
+function mountAccountLocation(box, label) {
+  const controls = box.querySelector('[data-location-controls]');
+  if (!controls) return null;
+  const select = controls.querySelector('select');
+  const pointButton = controls.querySelector('[data-change-point]');
+  const cityButton = controls.querySelector('[data-change-city]');
+  const status = controls.querySelector('[role="status"]');
+  let location = null;
+  let busy = false;
+
+  const active = () => controls.isConnected && box.dataset.accountLabel === label;
+  function syncButtons() {
+    const hasChoice = Boolean(location?.points.some(point => !point.current));
+    select.disabled = busy || !hasChoice;
+    pointButton.disabled = busy || !hasChoice || !select.value;
+    cityButton.disabled = busy || !location;
+  }
+
+  function showLocation(data) {
+    updateAccountLocation(label, data);
+    if (!active()) return;
+    location = data;
+    const display = box.querySelector('[data-account-location]');
+    display.innerHTML = accountLocation(data);
+    select.replaceChildren(new Option(data.points.length ? 'Выбери другую точку' : 'Нет точек для этого города', ''));
+    const sorted = [...data.points].sort((a, b) => Number(a.occupied)-Number(b.occupied));
+    for (const point of sorted) {
+      const marks = [point.current && 'текущая', point.occupied && 'занята'].filter(Boolean);
+      const option = new Option(point.name + (marks.length ? ' · '+marks.join(', ') : ''), point.name);
+      option.disabled = point.current;
+      select.add(option);
+    }
+  }
+
+  async function loadLocation() {
+    if (!active() || busy) return;
+    busy = true;
+    status.textContent = 'Загружаю точки…';
+    syncButtons();
+    try {
+      const response = await fetch('/api/accounts/location?'+new URLSearchParams({label}), {cache:'no-store'});
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data.error || 'Не удалось загрузить точки.');
+      if (!active()) return;
+      showLocation(data);
+      status.textContent = '';
+    } catch (error) {
+      if (active()) status.textContent = error.message;
+    } finally {
+      busy = false;
+      if (active()) syncButtons();
+    }
+  }
+
+  async function changeLocation(action) {
+    if (!active() || busy || !location) return;
+    busy = true;
+    status.textContent = 'Обновляю локацию…';
+    syncButtons();
+    try {
+      const response = await fetch('/api/accounts/location', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({label, action, point:select.value, city:location.city, current_point:location.current_point})
+      });
+      const data = await response.json();
+      if (data.location) showLocation(data.location);
+      if (!response.ok || !data.ok) throw new Error(data.error || 'Не удалось обновить локацию.');
+      if (active()) status.textContent = action === 'city' ? 'Город обновлён.' : 'Точка обновлена.';
+    } catch (error) {
+      if (active()) status.textContent = error.message;
+    } finally {
+      busy = false;
+      if (active()) syncButtons();
+    }
+  }
+
+  select.addEventListener('change', syncButtons);
+  pointButton.addEventListener('click', () => changeLocation('point'));
+  cityButton.addEventListener('click', () => changeLocation('city'));
+  loadLocation();
+  return loadLocation;
+}
+
 let accountModalTrigger=null;
+async function saveArchivedProfileName(label, form){
+  const button=form.querySelector('button');
+  const input=form.elements.profile_name;
+  const result=form.querySelector('[role="status"]');
+  button.disabled=true;
+  result.textContent='';
+  try {
+    const response=await fetch('/api/accounts/profile-name',{
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({label,name:input.value})
+    });
+    const data=await response.json();
+    if(!response.ok || !data.ok) throw new Error(data.error || 'Не удалось сохранить имя.');
+    if (form.isConnected) {
+      input.value=data.name;
+      form.closest('.modal-box').querySelector('[data-account-name]').textContent=data.name;
+      result.textContent='Имя сохранено.';
+    }
+    refreshAccountStats();
+  } catch(error) {
+    result.textContent=error.message;
+  } finally {
+    button.disabled=false;
+  }
+}
+
 function stopRedoPoll(box){
   if(box&&box._redoTimer){
     clearInterval(box._redoTimer);
@@ -2590,8 +2796,13 @@ function applyRedoStatus(label, data){
   if(accounts && Object.hasOwn(accounts, label)){
     accounts[label].onboarded=!!data.onboarded;
     accounts[label].onboard_error=data.error||'';
-    if(data.name) accounts[label].name=data.name;
-    if(data.city) accounts[label].city=data.city;
+    if(data.name) accounts[label].display_name=data.name;
+    if(data.city) {
+      const location = {city:data.city, city_point:data.city_point || accounts[label].city_point};
+      updateAccountLocation(label, location);
+      box.querySelector('[data-account-location]').innerHTML=accountLocation(location);
+      box._reloadLocation?.();
+    }
     if(data.onboarded) accounts[label].video_verified=!!data.video_verified;
   }
 }
@@ -2926,7 +3137,7 @@ PAGE_MAIN = r"""
   <label class="l" for="account_label">Аккаунт</label>
   <select id="account_label" name="account_label" required>
     <option value="">Выбери аккаунт</option>
-    {% for label, acc in accounts.items() %}<option value="{{ label|e }}">{{ acc.name or label }}{% if acc.user_id %} · {{ acc.user_id }}{% endif %}</option>{% endfor %}
+    {% for label, acc in accounts.items() %}<option value="{{ label|e }}">{{ account_display_name(acc, label) }}{% if acc.user_id %} · {{ acc.user_id }}{% endif %}</option>{% endfor %}
   </select>
   {% for key in ['name','birthday','gender','target_id','interview_id','about','height','city_id','city_name','religion_id','education','children','alcohol','smoking'] %}<input type="hidden" name="{{ key }}" value="{{ f[key] }}">{% endfor %}
   {% for value in f.language %}<input type="hidden" name="language" value="{{ value }}">{% endfor %}
@@ -2980,8 +3191,7 @@ PAGE_SETTINGS = r"""
 
 <fieldset>
   <legend>Города</legend>
-  <p class="hint">Выбери города (можно сразу все 1М+ и т.п.) — при регистрации анкеты софт сам случайно
-    берёт ОДИН город из выбранных и ставит его как локацию анкеты.</p>
+  <p class="hint">При регистрации анкета получает выбранный город и случайную свободную точку в нём.</p>
   <div class="flex flex-wrap mb" style="gap:6px;display:flex;flex-wrap:wrap">
     <button type="button" class="copy-btn" onclick="filterCities(0)">Все</button>
     <button type="button" class="copy-btn" onclick="filterCities(100000)">100k+</button>
@@ -3026,7 +3236,8 @@ function renderCities(){
   box.innerHTML = vis.map(c=>{
     const on = SELECTED_CITIES.has(c.name);
     const pop = c.population>=1e6 ? (c.population/1e6).toFixed(1)+'M' : Math.round(c.population/1e3)+'k';
-    return '<label class="chip"><input type="checkbox" '+(on?'checked':'')+' onchange="toggleCity(\''+c.name.replace(/'/g,"\\'")+'\')"><span>'+c.name+' <span style="opacity:.5">'+pop+'</span></span></label>';
+    const pointLabel = c.point_count === 1 ? '1 точка' : c.point_count < 5 ? c.point_count+' точки' : c.point_count+' точек';
+    return '<label class="chip"><input type="checkbox" '+(on?'checked':'')+' onchange="toggleCity(\''+c.name.replace(/'/g,"\\'")+'\')"><span>'+c.name+' <span style="opacity:.7">'+pop+' · '+pointLabel+'</span></span></label>';
   }).join('');
   document.getElementById('cityStats').innerText = 'выбрано: '+SELECTED_CITIES.size+' / показано: '+vis.length;
 }
@@ -3183,7 +3394,7 @@ PAGE_ACCOUNTS = """
 {% for label, acc in accounts.items() %}
 <div class="acct-card" data-account-label="{{ label }}" data-account-blocked="{{ 'true' if acc.moderation_status == 3 else 'false' }}" onclick="openAccountModal(this.dataset.accountLabel)">
   <div class="info">
-    <button class="account-title" type="button" aria-haspopup="dialog"><span class="account-number">№ {{ loop.index }} · </span>{{ acc.name or acc.preset or 'Аккаунт' }}</button>
+    <button class="account-title" type="button" aria-haspopup="dialog"><span class="account-number">№ {{ loop.index }} · </span><span data-account-name>{{ account_display_name(acc) }}</span></button>
     <div class="account-summary">
       <span>Лайки <strong data-account-stat="likes_done">{{ acc.likes_done or 0 }}</strong></span>
       <span>Дизлайки <strong data-account-stat="dislikes_done">{{ acc.dislikes_done or 0 }}</strong></span>
@@ -3239,25 +3450,84 @@ _CITY_BY_NAME: dict = {name: {"name": name, "lat": lat, "lon": lon, "population"
                        for name, lat, lon, pop in RUSSIAN_CITIES}
 
 
-def _pick_city_for_preset(settings: dict, preset: str | None) -> dict | None:
-    """Случайный город из списка, выбранного в Настройках (вкладка «Города»),
-    БЕЗ повторов среди анкет уже зарегистрированных через тот же пресет
-    (`preset` = label_prefix). Если все выбранные города этого пресета уже
-    заняты (анкет больше, чем городов) — повтор неизбежен, тогда просто
-    случайный из всего выбранного списка. Возвращает {"name","lat","lon"}
-    или None, если список городов пуст/не задан."""
-    import random
-    names = settings.get("cities") or []
-    picked = [n for n in names if n in _CITY_BY_NAME]
-    if not picked:
+CITY_ASSIGNMENT_LOCK = threading.Lock()
+
+
+def _city_points(city: str) -> list[dict]:
+    if city not in _CITY_BY_NAME:
+        return []
+    return [dict(name=name, lat=lat, lon=lon) for name, lat, lon in get_city_points(city)]
+
+
+def _account_point_name(account: dict, city: str, points: list[dict]) -> str | None:
+    saved = account.get("city_point")
+    if isinstance(saved, dict):
+        coords = saved.get("lat"), saved.get("lon")
+    elif account.get("city") == city and city in _CITY_BY_NAME:
+        centre = _CITY_BY_NAME[city]
+        coords = centre["lat"], centre["lon"]
+    else:
         return None
-    if preset:
-        used = {acc.get("city") for acc in ACCOUNTS.values()
-                if acc.get("preset") == preset and acc.get("city")}
-        available = [n for n in picked if n not in used]
-        if available:
-            picked = available
-    return _CITY_BY_NAME[random.choice(picked)]
+    return next((point["name"] for point in points if (point["lat"], point["lon"]) == coords), None)
+
+
+def _pick_city_point(settings: dict, preset: str | None, account: dict) -> tuple[str, dict] | None:
+    import random
+
+    names = list(dict.fromkeys(name for name in (settings.get("cities") or [])
+                               if isinstance(name, str) and name in _CITY_BY_NAME))
+    if not names:
+        return None
+    points = {name: _city_points(name) for name in names}
+    saved_city = account.get("city")
+    saved_point = account.get("city_point")
+    if saved_point in points.get(saved_city, []):
+        return saved_city, saved_point
+
+    used_cities = set()
+    used_points = set()
+    for other in ACCOUNTS.copy().values():
+        if other is account or not preset or other.get("preset") != preset:
+            continue
+        city = other.get("city")
+        if city not in points:
+            continue
+        used_cities.add(city)
+        point_name = _account_point_name(other, city, points[city])
+        if point_name is not None:
+            used_points.add((city, point_name))
+
+    available = {city: [point for point in options if (city, point["name"]) not in used_points]
+                 for city, options in points.items()}
+    free_cities = [city for city in names if available[city]]
+    unused_cities = [city for city in free_cities if city not in used_cities]
+    city = random.choice(unused_cities or free_cities or names)
+    return city, random.choice(available[city] or points[city])
+
+
+def _write_account_location(client, label: str, account: dict, city: str, point: dict) -> None:
+    client.call("PATCH", tw.API["me"], json={
+        "location": f"POINT({point['lat']} {point['lon']})", "nameCity": city,
+    })
+    with ACCOUNTS_LOCK:
+        if ACCOUNTS.get(label) is not account:
+            raise RuntimeError("Анкета изменилась при назначении города.")
+        account.update(city=city, city_point=point)
+        _save_accounts(ACCOUNTS)
+
+
+def _set_onboarding_city(client, settings: dict, preset: str | None, label: str, tee) -> str | None:
+    with CITY_ASSIGNMENT_LOCK:
+        with ACCOUNTS_LOCK:
+            account = ACCOUNTS[label]
+            selected = _pick_city_point(settings, preset, account)
+        if selected is None:
+            return None
+
+        city, point = selected
+        _write_account_location(client, label, account, city, point)
+        tee(f"  город: {city}, точка: {point['name']}")
+        return city
 
 
 def _list_photo_pool() -> list[str]:
@@ -3405,7 +3675,7 @@ class _DictForm:
         return v if isinstance(v, list) else []
 
 
-def _run_full_onboarding(c, settings: dict, tee, preset: str | None = None, *, save_city=None) -> dict:
+def _run_full_onboarding(c, settings: dict, tee, *, preset: str, label: str, feed_filter: dict) -> dict:
     """Полная регистрация анкеты (как раньше делала вкладка «Онбординг»),
     но данные берутся из Settings (одинаковые для всех анкет пресета), фото —
     случайное из пула с ретраями, видео-верификация — тоже из пула, до 3
@@ -3432,20 +3702,14 @@ def _run_full_onboarding(c, settings: dict, tee, preset: str | None = None, *, s
     c.call("PATCH", tw.API["me"], json={"name": name, "language": "RU"})
     c.call("PATCH", tw.API["me"], json={"birthday": birthday_iso})
     c.call("PATCH", tw.API["me"], json={"onboardingStep": 1})
-    c.call("PATCH", tw.API["filter"], json=tw.FILTER_DEFAULT)
+    c.call("PATCH", tw.API["filter"], json={**tw.FILTER_DEFAULT, **feed_filter})
     c.call("PATCH", tw.API["me"], json={"gender": gender})
     c.call("PATCH", tw.API["me"], json={"onboardingStep": 2})
     c.call("PATCH", tw.API["me"], json={"onboardingStep": 3})
     c.call("PATCH", tw.API["me"], json={"targetId": target_id})
     c.call("PATCH", tw.API["me"], json={"onboardingStep": 4})
 
-    city = _pick_city_for_preset(settings, preset)
-    if city:
-        c.call("PATCH", tw.API["me"], json={"location": f"POINT({city['lat']} {city['lon']})",
-                                            "nameCity": city["name"]})
-        if save_city is not None:
-            save_city(city["name"])
-        tee(f"  город (случайно из выбранных в Настройках): {city['name']}")
+    city = _set_onboarding_city(c, settings, preset, label, tee)
 
     if not _try_random_photo(c, tee):
         return {"ok": False, "error": "Ни одно фото из пула не было принято сервером (или пул пуст)."}
@@ -3459,12 +3723,13 @@ def _run_full_onboarding(c, settings: dict, tee, preset: str | None = None, *, s
     c.call("POST", tw.API["answers"], json={"test": [{"question": q["id"], "answer": 4} for q in qs]})
     c.call("PATCH", tw.API["me"], json={"onboardingCompleted": True})
 
-    fill_profile(c, _DictForm(settings), tee)
+    profile_settings = {**settings, "city_id": ""} if city else settings
+    fill_profile(c, _DictForm(profile_settings), tee)
 
     video_ok = _try_random_video(c, tee, max_attempts=3)
     tee("  видео-верификация: " + ("пройдена" if video_ok else "не пройдена/пропущена (не критично)"))
 
-    return {"ok": True, "video_verified": video_ok, "city": city["name"] if city else None}
+    return {"ok": True, "video_verified": video_ok, "city": city}
 
 
 def fill_profile(c, form, tee) -> None:
@@ -3756,12 +4021,23 @@ def _make_web_client(token: str, dry: bool, tee, proxy: str = ""):
                 tee(f"{method} {shown}" + (" [dry-run]" if self.dry and method != "GET" else ""))
             if self.dry and method != "GET":
                 return {}
+            profile_request = saved and path == tw.API["me"]
+            previous_name = saved[1].get("profile_name") if profile_request else None
             r = self.http.request(method, path, **kw)
             if r.status_code >= 400:
                 raise _WebClientResponseError(method, path, r)
             result = r.json() if r.content else {}
-            if saved and method == "GET" and path == tw.API["me"]:
-                _record_account_moderation(*saved, token, result)
+            if profile_request and r.is_success:
+                if method == "GET":
+                    _record_account_profile(*saved, token, result, previous_name)
+                elif method == "PATCH":
+                    payload = kw.get("json")
+                    name = _profile_name(payload.get("name")) if isinstance(payload, dict) else ""
+                    if name:
+                        returned_name = _profile_name(result.get("name")) if isinstance(result, dict) else ""
+                        with ACCOUNTS_LOCK:
+                            if saved[1].get("jwt") == token and not _account_is_blocked(saved[1]):
+                                _save_account_profile_name(*saved, returned_name or name)
             return result
 
     if "refreshToken" in token or '"' in token:
@@ -3788,7 +4064,7 @@ def _render(template_str: str, tab: str, log_buf, error=None, **extra):
         religions=RELIGIONS, singles=singles,
         languages=LANGUAGES, groups=INTEREST_GROUPS,
         hmin=HEIGHT_MIN, hmax=HEIGHT_MAX,
-        accounts=ACCOUNTS,
+        accounts=ACCOUNTS, account_display_name=_account_display_name,
         **extra
     )
     log_text = log_buf.getvalue() if log_buf else None
@@ -4098,6 +4374,7 @@ def my_photos():
     saved = _find_saved_account(jwt=token)
     if saved and _account_is_blocked(saved[1]):
         return jsonify(error=ACCOUNT_BLOCKED_MESSAGE), 409
+    previous_name = saved[1].get("profile_name") if saved else None
     import httpx
     try:
         resp = httpx.get(
@@ -4108,7 +4385,7 @@ def my_photos():
         )
         me = resp.json()
         if resp.is_success and saved:
-            _record_account_moderation(*saved, token, me)
+            _record_account_profile(*saved, token, me, previous_name)
         if resp.is_success and _profile_moderation_status(me) == ACCOUNT_MODERATION_BLOCKED:
             return jsonify(error=ACCOUNT_BLOCKED_MESSAGE), 409
         avatar = me.get("avatar")
@@ -4161,6 +4438,30 @@ def _preset_delay(preset_cfg: dict, min_key: str, max_key: str,
         dmin, dmax = dmax, dmin
     return dmin, dmax
 
+FEED_FILTER_FIELDS = (
+    ("distance", 10, 100, "Радиус поиска"),
+    ("minAges", 18, 80, "Возраст от"),
+    ("maxAges", 18, 80, "Возраст до"),
+)
+
+
+def _preset_feed_filter(preset_cfg: dict) -> dict:
+    if "feed_filter" not in preset_cfg:
+        return {}
+    data = preset_cfg["feed_filter"]
+    if not isinstance(data, dict):
+        raise ValueError("Укажи радиус и обе границы возраста.")
+    values = {}
+    for key, minimum, maximum, label in FEED_FILTER_FIELDS:
+        value = data.get(key)
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise ValueError(f"{label} — целое число от {minimum} до {maximum}.")
+        values[key] = value
+    if values["minAges"] > values["maxAges"]:
+        raise ValueError("Возраст «от» должен быть не больше возраста «до».")
+    return values
+
+
 @app.route("/api/presets", methods=["GET"])
 def get_presets():
     return jsonify(_load_presets())
@@ -4168,6 +4469,13 @@ def get_presets():
 @app.route("/api/presets", methods=["POST"])
 def save_presets():
     data = request.get_json(force=True)
+    if not isinstance(data, dict) or any(not isinstance(config, dict) for config in data.values()):
+        return jsonify(ok=False, error="Некорректные настройки пресетов."), 400
+    for name, config in data.items():
+        try:
+            _preset_feed_filter(config)
+        except ValueError as exc:
+            return jsonify(ok=False, error=f"{name}: {exc}"), 400
     _save_presets(data)
     return jsonify({"ok": True})
 
@@ -4403,7 +4711,8 @@ function savePresets(cb){
     const response = await fetch('/api/presets', {
       method:'POST', headers:{'Content-Type':'application/json'}, body
     });
-    if (!response.ok || !(await response.json()).ok) throw new Error('Не удалось сохранить пресеты');
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.error || 'Не удалось сохранить пресеты');
   });
   pendingPresetSave.then(() => { if (cb) cb(); }, error => logMsg(error.message));
   return pendingPresetSave;
@@ -4462,6 +4771,13 @@ function renderPresetDetail(){
 
   const pcfg=PRESETS[OPEN_PRESET]||{};
   const genderVal=pcfg.gender_filter||'n';
+  const feed=pcfg.feed_filter||{};
+  html+='<form onsubmit="saveFeedFilter(event)" style="margin-top:14px;display:flex;gap:8px;align-items:end;flex-wrap:wrap">'
+    +'<div><label class="l" for="feedDistance">Радиус поиска, км</label><input type="number" id="feedDistance" min="10" max="100" required value="'+esc(feed.distance??99)+'" style="max-width:110px"></div>'
+    +'<div><label class="l" for="feedMinAge">Возраст от</label><input type="number" id="feedMinAge" min="18" max="80" required value="'+esc(feed.minAges??18)+'" style="max-width:90px"></div>'
+    +'<div><label class="l" for="feedMaxAge">Возраст до</label><input type="number" id="feedMaxAge" min="18" max="80" required value="'+esc(feed.maxAges??80)+'" style="max-width:90px"></div>'
+    +'<button type="submit" class="go" style="margin-top:0;height:38px">Сохранить фильтр</button>'
+    +'<span class="hint" id="feedFilterStatus" role="status"></span></form>';
   html+='<div style="margin-top:14px;display:flex;gap:8px;align-items:end;flex-wrap:wrap">'
     +'<div><label class="l">Кого лайкать</label><select id="genderFilterSelect" style="max-width:170px">'
     +'<option value="n"'+(genderVal==='n'?' selected':'')+'>Все (муж. и жен.)</option>'
@@ -4506,7 +4822,8 @@ function renderPresetDetail(){
       +' onclick="openAccountModal(this.dataset.accountLabel)">'
       +'<div class="info"><button class="account-title" type="button" aria-haspopup="dialog">'
       +'<span class="account-number">№ '+(index+1)+' · </span>'
-      +esc(a.name||a.preset||'Аккаунт')+'</button>'
+      +'<span data-account-name>'+esc(a.display_name||a.name||a.preset||'Аккаунт')+'</span></button>'
+      +'<div class="hint" data-account-location'+(a.city?'':' hidden')+' onclick="if(event.target.closest(\'a\'))event.stopPropagation()">'+accountLocation(a)+'</div>'
       +'<div class="account-summary">'
       +'<span>Лайки <strong data-account-stat="likes_done">'+esc(a.likes_done||'0')+'</strong></span>'
       +'<span>Дизлайки <strong data-account-stat="dislikes_done">'+esc(a.dislikes_done||'0')+'</strong></span>'
@@ -4543,6 +4860,35 @@ function saveDelaySetting(key,inputId){
   if(!PRESETS[OPEN_PRESET]) PRESETS[OPEN_PRESET]={};
   PRESETS[OPEN_PRESET][key]=document.getElementById(inputId).value;
   savePresets();
+}
+
+async function saveFeedFilter(event){
+  event.preventDefault();
+  const config = PRESETS[OPEN_PRESET];
+  const status = document.getElementById('feedFilterStatus');
+  const button = event.submitter;
+  const feed = {
+    distance:document.getElementById('feedDistance').valueAsNumber,
+    minAges:document.getElementById('feedMinAge').valueAsNumber,
+    maxAges:document.getElementById('feedMaxAge').valueAsNumber
+  };
+  if(feed.minAges>feed.maxAges){
+    status.textContent='Возраст «от» должен быть не больше возраста «до».';
+    return;
+  }
+  const previous = config.feed_filter;
+  config.feed_filter = feed;
+  button.disabled = true;
+  try {
+    await savePresets();
+    status.textContent='Сохранено. Применится при запуске ленты или регистрации.';
+  } catch(error) {
+    if(previous === undefined) delete config.feed_filter;
+    else config.feed_filter = previous;
+    status.textContent=error.message;
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function applyGenderFilter(){
@@ -4768,6 +5114,10 @@ def api_bulk_register():
 
     settings = dict(DEFAULTS)
     settings.update(_load_onboarding_settings())
+    try:
+        feed_filter = _preset_feed_filter(_load_presets().get(label_prefix) or {})
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
 
     import random as _random
     # ПОДТВЕРЖДЕНО багом (сессия 2026-11-23): раньше брался фиксированный
@@ -4839,9 +5189,8 @@ def api_bulk_register():
             if _account_is_blocked(ACCOUNTS[label]):
                 raise _AccountBlockedError(ACCOUNT_BLOCKED_MESSAGE)
             c = _make_web_client(r["jwt"], False, tee, proxy=proxy)
-            account = ACCOUNTS[label]
             res = _run_full_onboarding(c, settings, tee, preset=label_prefix,
-                                       save_city=lambda name: account.update(city=name))
+                                       label=label, feed_filter=feed_filter)
             onboard_ok = bool(res.get("ok"))
             onboard_error = res.get("error", "") if not onboard_ok else ""
             video_ok = bool(res.get("video_verified"))
@@ -4857,7 +5206,7 @@ def api_bulk_register():
         if city_name:
             ACCOUNTS[label]["city"] = city_name
         results.append({
-            "ok": True, "label": label, "user_id": r.get("user_id"), "name": r.get("name"),
+            "ok": True, "label": label, "user_id": r.get("user_id"), "name": _account_display_name(ACCOUNTS[label]),
             "onboarded": onboard_ok, "onboard_error": onboard_error, "video_verified": video_ok,
             "city": city_name, "proxy": (proxy.split("@")[-1] if "@" in proxy else proxy),
             "log": log_lines,
@@ -4928,6 +5277,7 @@ def api_accounts_quick_add():
             "moderation_status": r.get("moderation_status"),
             "user_id": r.get("user_id", ""),
             "name": r.get("name", ""),
+            "profile_name": _profile_name(r.get("name")),
             "proxy": proxy,
             "preset": preset,
             "onboarded": True,
@@ -5156,7 +5506,9 @@ def inject_accounts_js(response):
 @app.route("/api/accounts", methods=["GET"])
 def api_accounts_list():
     """Список всех аккаунтов."""
-    return jsonify(ACCOUNTS)
+    with ACCOUNTS_LOCK:
+        accounts = {label: {**acc, "display_name": _account_display_name(acc)} for label, acc in ACCOUNTS.copy().items()}
+    return jsonify(accounts)
 
 
 @app.route("/api/accounts/stats", methods=["GET"])
@@ -5164,7 +5516,7 @@ def api_accounts_stats():
     with ACCOUNTS_LOCK:
         stats = {
             label: {**{key: acc.get(key) or 0 for key in ACCOUNT_STAT_FIELDS},
-                    "blocked": _account_is_blocked(acc)}
+                    "blocked": _account_is_blocked(acc), "display_name": _account_display_name(acc)}
             for label, acc in ACCOUNTS.copy().items()
         }
     response = jsonify(stats)
@@ -5214,7 +5566,8 @@ def api_accounts_add():
         except Exception:
             pass
         ACCOUNTS[label] = {"vk_token": vk_token, "jwt": jwt_token,
-                           "user_id": user_id, "name": user_name, "moderation_status": moderation_status}
+                           "user_id": user_id, "name": user_name, "profile_name": _profile_name(user_name),
+                           "moderation_status": moderation_status}
         _save_accounts(ACCOUNTS)
         return jsonify({"ok": True, "jwt": jwt_token, "user_id": user_id, "name": user_name})
     except Exception as e:
@@ -5227,6 +5580,150 @@ def api_accounts_remove(label):
         del ACCOUNTS[label]
         _save_accounts(ACCOUNTS)
     return jsonify({"ok": True})
+
+
+@app.route("/api/accounts/profile-name", methods=["POST"])
+def api_save_archived_profile_name():
+    data = request.get_json(silent=True)
+    label = data.get("label") if isinstance(data, dict) else None
+    name = _profile_name(data.get("name")) if isinstance(data, dict) else ""
+    if not isinstance(label, str) or not label or not name or len(name) > 120:
+        return jsonify(ok=False, error="Укажи имя анкеты длиной до 120 символов."), 400
+    with ACCOUNTS_LOCK:
+        account = ACCOUNTS.get(label)
+        if account is None:
+            return jsonify(ok=False, error="Аккаунт не найден."), 404
+        if not _account_is_blocked(account):
+            return jsonify(ok=False, error="Имя активной анкеты обновляется из Twinby."), 409
+        try:
+            _save_account_profile_name(label, account, name)
+        except OSError:
+            return jsonify(ok=False, error="Не удалось сохранить имя анкеты."), 500
+    return jsonify(ok=True, name=name)
+
+
+def _read_account_city(account: dict) -> str:
+    city = account.get("city")
+    if isinstance(city, str) and city.strip():
+        return city.strip()
+    token = account.get("jwt")
+    if not isinstance(token, str) or not token:
+        return ""
+    client = _make_web_client(token, False, lambda _: None, proxy=account.get("proxy") or "")
+    try:
+        profile = client.call("GET", tw.API["me"])
+    finally:
+        client.http.close()
+    if not isinstance(profile, dict) or "nameCity" not in profile:
+        raise ValueError("Twinby не вернул город анкеты.")
+    known_id, returned_id = account.get("user_id"), profile.get("id")
+    if known_id and returned_id and str(known_id) != str(returned_id):
+        raise ValueError("Twinby вернул другую анкету.")
+    name = profile["nameCity"]
+    if name is None:
+        return ""
+    if not isinstance(name, str):
+        raise ValueError("Twinby вернул некорректный город анкеты.")
+    return name.strip()
+
+
+def _account_location_options(account: dict, city: str, peers: list[dict]) -> dict:
+    points = _city_points(city)
+    current = _account_point_name(account, city, points)
+    occupied = {_account_point_name(other, city, points) for other in peers if other.get("city") == city}
+    return {
+        "city": city,
+        "city_point": account.get("city_point"),
+        "current_point": current,
+        "points": [{**point, "current": point["name"] == current, "occupied": point["name"] in occupied}
+                   for point in points],
+    }
+
+
+@app.route("/api/accounts/location", methods=["GET", "POST"])
+def api_account_location():
+    import random
+
+    data = request.args if request.method == "GET" else request.get_json(silent=True)
+    if data is None or (request.method == "POST" and not isinstance(data, dict)):
+        return jsonify(ok=False, error="Некорректные данные локации."), 400
+    label = data.get("label")
+    if not isinstance(label, str) or not label:
+        return jsonify(ok=False, error="Укажи аккаунт."), 400
+
+    action = data.get("action")
+    if request.method == "POST" and action not in ("point", "city"):
+        return jsonify(ok=False, error="Выбери смену города или точки."), 400
+
+    with CITY_ASSIGNMENT_LOCK:
+        with ACCOUNTS_LOCK:
+            account = ACCOUNTS.get(label)
+            if account is None:
+                return jsonify(ok=False, error="Аккаунт не найден."), 404
+            if _account_is_blocked(account):
+                return jsonify(ok=False, error=ACCOUNT_BLOCKED_MESSAGE), 409
+            token = account.get("jwt")
+            if not isinstance(token, str) or not token:
+                return jsonify(ok=False, error="У аккаунта нет JWT."), 409
+            proxy = account.get("proxy") or ""
+            peers = [other.copy() for other in ACCOUNTS.copy().values()
+                     if other is not account and other.get("preset") == account.get("preset")]
+
+        try:
+            city = _read_account_city(account)
+            options = _account_location_options(account, city, peers)
+            if request.method == "GET":
+                return jsonify(ok=True, **options)
+            if data.get("city") != city or data.get("current_point") != options["current_point"]:
+                return jsonify(ok=False, error="Локация изменилась, выбери ещё раз.", location=options), 409
+
+            if action == "point":
+                point = next((point for point in _city_points(city) if point["name"] == data.get("point")), None)
+                if point is None or point["name"] == options["current_point"]:
+                    return jsonify(ok=False, error="Выбери другую точку текущего города."), 400
+            else:
+                selected = _load_onboarding_settings().get("cities") or []
+                eligible = {name for name in selected if isinstance(name, str) and name in _CITY_BY_NAME}
+                eligible.discard(city)
+                eligible.difference_update(other["city"] for other in peers if isinstance(other.get("city"), str))
+                for other in peers:
+                    if not eligible:
+                        break
+                    if other.get("city"):
+                        continue
+                    if _account_is_blocked(other):
+                        return jsonify(ok=False, error="Город одной из заблокированных анкет пресета неизвестен."), 409
+                    eligible.discard(_read_account_city(other))
+                if not eligible:
+                    return jsonify(ok=False, error="В настройках нет свободного города для этого пресета."), 409
+                city = min(eligible, key=lambda name: (-_CITY_BY_NAME[name]["population"], name))
+                point = random.choice(_city_points(city))
+
+            with ACCOUNTS_LOCK:
+                if ACCOUNTS.get(label) is not account or account.get("jwt") != token or (account.get("proxy") or "") != proxy:
+                    return jsonify(ok=False, error="Данные аккаунта изменились. Открой карточку ещё раз."), 409
+            client = _make_web_client(token, False, lambda _: None, proxy=proxy)
+            try:
+                _write_account_location(client, label, account, city, point)
+            finally:
+                client.http.close()
+        except _AccountBlockedError:
+            return jsonify(ok=False, error=ACCOUNT_BLOCKED_MESSAGE), 409
+        except _WebClientResponseError as exc:
+            return jsonify(ok=False, error=f"Twinby вернул HTTP {exc.status_code}."), 502
+        except httpx.TimeoutException:
+            return jsonify(ok=False, error="Истекло время ожидания ответа Twinby."), 504
+        except (httpx.RequestError, httpx.InvalidURL):
+            return jsonify(ok=False, error="Не удалось подключиться к Twinby. Проверь сеть и прокси."), 502
+        except ValueError:
+            return jsonify(ok=False, error="Не удалось прочитать локацию из ответа Twinby."), 502
+        except RuntimeError:
+            return jsonify(ok=False, error="Не удалось обновить локацию анкеты."), 409
+        except OSError:
+            current = _account_location_options(account, account.get("city") or "", peers)
+            return jsonify(ok=False, error="Не удалось записать локацию в accounts.json.", location=current), 500
+
+        return jsonify(ok=True, location=_account_location_options(account, city, peers))
 
 
 @app.route("/api/accounts/<label>/flags", methods=["POST"])
@@ -5299,7 +5796,7 @@ def api_accounts_check_onboarding():
             for key in ("jwt", "proxy", "user_id", "onboarded", "onboard_error")
         ):
             return jsonify(ok=False, error="Данные аккаунта изменились. Проверь статус снова."), 409
-        _record_account_moderation(label, account, token, profile)
+        _record_account_profile(label, account, token, profile, before.get("profile_name"))
         if _account_is_blocked(account):
             return jsonify(ok=False, blocked=True, error=ACCOUNT_BLOCKED_MESSAGE), 409
         onboarded = profile.get("onboardingCompleted")
@@ -5312,7 +5809,7 @@ def api_accounts_check_onboarding():
             except OSError:
                 return jsonify(ok=False, error="Не удалось сохранить статус аккаунта."), 500
             account.update(update)
-    return jsonify(ok=True, onboarded=onboarded)
+    return jsonify(ok=True, onboarded=onboarded, name=_account_display_name(account))
 
 
 REDO_JOBS_LOCK = threading.Lock()
@@ -5379,17 +5876,12 @@ def _redo_onboarding_worker(label: str, job: dict) -> None:
 
         settings.update(_load_onboarding_settings())
 
+        feed_filter = _preset_feed_filter(_load_presets().get(preset) or {})
+
         def run(jwt_token: str) -> dict:
             client = _make_web_client(jwt_token, False, tee, proxy=proxy)
-
-            def save_city(name, acc_label=label):
-                with ACCOUNTS_LOCK:
-                    acc = ACCOUNTS.get(acc_label)
-                    if acc is not None:
-                        acc["city"] = name
-                        _save_accounts(ACCOUNTS)
-
-            return _run_full_onboarding(client, settings, tee, preset=preset, save_city=save_city)
+            return _run_full_onboarding(client, settings, tee, preset=preset,
+                                        label=label, feed_filter=feed_filter)
 
         try:
             result = run(token)
@@ -5431,7 +5923,7 @@ def _redo_onboarding_worker(label: str, job: dict) -> None:
         job["city"] = city_name or ""
         with ACCOUNTS_LOCK:
             account = ACCOUNTS.get(label)
-            job["name"] = (account or {}).get("name") or ""
+            job["name"] = _account_display_name(account) if account else ""
     except Exception as exc:
         job["error"] = str(exc)
         try:
@@ -5456,6 +5948,7 @@ def _redo_job_payload(job: dict | None) -> dict:
         "error": job.get("error") or "",
         "proxy": job.get("proxy") or "",
         "city": job.get("city") or "",
+        "city_point": (ACCOUNTS.get(label) or {}).get("city_point"),
         "name": job.get("name") or "",
         "video_verified": bool(job.get("video_verified")),
     }
@@ -5512,6 +6005,7 @@ def api_accounts_redo_onboarding():
 # авто-резюмом после лимита (429) через ~20 минут, пока лента не опустеет. --
 LIKE_LIMIT_MAX_ROUNDS = 500  # защитный потолок, чтобы цикл не крутился вечно при багах
 LIKE_COOLDOWN_SEC = 20 * 60
+DUPLICATE_DISLIKE_MAX_DELAY_SEC = 0.2
 
 LIKE_JOBS_LOCK = threading.Lock()
 LIKE_JOBS: dict[str, dict] = {}  # preset -> {"running","stop_event","log","accounts"}
@@ -5612,6 +6106,7 @@ def _refresh_account_jwt(label: str, tee) -> bool:
     if not acc or not acc.get("vk_token"):
         tee("обновить JWT нечем — нет сохранённого vk_token")
         return False
+    previous_name, previous_token = acc.get("profile_name"), acc.get("jwt")
     r = _register_vk_token(acc["vk_token"], proxy=acc.get("proxy", ""))
     if not r.get("ok"):
         err = r.get("error") or ""
@@ -5619,11 +6114,11 @@ def _refresh_account_jwt(label: str, tee) -> bool:
         if _is_auth_rejected_error(err):
             _mark_account_dead(label, err, tee)
         return False
-    if r.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED:
-        _remember_account_blocked(label, acc)
+    _record_account_profile(label, acc, previous_token, {
+        "id": r.get("user_id"), "name": r.get("name"), "moderationStatus": r.get("moderation_status"),
+    }, previous_name)
+    if _account_is_blocked(acc) or r.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED:
         tee(ACCOUNT_BLOCKED_MESSAGE)
-        return False
-    if _account_is_blocked(acc):
         return False
     acc["jwt"] = r["jwt"]
     _save_accounts(ACCOUNTS)
@@ -5644,7 +6139,8 @@ def _cooldown_wait(seconds: int, stop_event: "threading.Event") -> bool:
 
 
 def _like_loop_for_account(label: str, stop_event: "threading.Event", tee,
-                            delay_min: float = 0.5, delay_max: float = 1.5) -> dict:
+                            delay_min: float = 0.5, delay_max: float = 1.5, *,
+                            feed_filter: dict | None = None) -> dict:
     """Лайкает ленту одного аккаунта, пока она не опустеет или не наберётся
     много обычных (не лимитных) ошибок подряд. На лимит (429) — ждёт ~20 минут
     и резюмит (одинаково для всех — премиум просто не должен словить лимит
@@ -5666,6 +6162,7 @@ def _like_loop_for_account(label: str, stop_event: "threading.Event", tee,
     liked = disliked = errors = rounds = 0
     stopped_reason = ""
     token_refresh_failed = False
+    filter_pending = bool(feed_filter)
     while rounds < LIKE_LIMIT_MAX_ROUNDS and not stop_event.is_set():
         if _check_account_blocked(label, acc):
             stopped_reason = ACCOUNT_BLOCKED_MESSAGE
@@ -5674,6 +6171,12 @@ def _like_loop_for_account(label: str, stop_event: "threading.Event", tee,
             break
         rounds += 1
         try:
+            if filter_pending:
+                c.call("PATCH", tw.API["filter"], json=feed_filter)
+                filter_pending = False
+                if stop_event.is_set():
+                    stopped_reason = "остановлено"
+                    break
             result = c.call("GET", DATING_SEARCH_PATH)
         except _AccountBlockedError:
             stopped_reason = ACCOUNT_BLOCKED_MESSAGE
@@ -5689,12 +6192,14 @@ def _like_loop_for_account(label: str, stop_event: "threading.Event", tee,
                 stopped_reason = ACCOUNT_BLOCKED_MESSAGE if _account_is_blocked(acc) else "токен истёк, обновить не удалось"
                 break
             if _is_limit_error(msg):
-                tee(f"лимит на загрузке ленты, жду {LIKE_COOLDOWN_SEC // 60} мин...")
+                operation = "настройке фильтра" if filter_pending else "загрузке ленты"
+                tee(f"лимит на {operation}, жду {LIKE_COOLDOWN_SEC // 60} мин...")
                 if _cooldown_wait(LIKE_COOLDOWN_SEC, stop_event):
                     stopped_reason = "остановлено"
                     break
                 continue
-            stopped_reason = f"ошибка ленты: {e}"
+            operation = "фильтра ленты" if filter_pending else "ленты"
+            stopped_reason = f"ошибка {operation}: {e}"
             break
         batch = _parse_feed(result)
         if not batch:
@@ -5727,15 +6232,18 @@ def _like_loop_for_account(label: str, stop_event: "threading.Event", tee,
                         break
                     continue
                 errors += 1
-                tee(f"ошибка действия (user={uid}): {msg[:150]}")
+                if action_type == 0:
+                    tee(f"ошибка действия (user={uid}): {msg[:150]}")
+                else:
+                    tee("Не удалось поставить дизлайк")
                 if errors >= 5:
                     stopped_reason = "много обычных ошибок подряд"
                     break
                 continue
-            name = u.get("name") or "Без имени"
-            age = u.get("age")
-            person = f"{name}, {age}" if age else name
             if action_type == 0:
+                name = u.get("name") or "Без имени"
+                age = u.get("age")
+                person = f"{name}, {age}" if age else name
                 liked += 1
                 _increment_account_stat(label, acc, "likes_done", tee)
                 tee(f"LIKE #{liked}: {person}")
@@ -5743,9 +6251,11 @@ def _like_loop_for_account(label: str, stop_event: "threading.Event", tee,
             else:
                 disliked += 1
                 _increment_account_stat(label, acc, "dislikes_done", tee)
-                tee(f"Повтор (дизлайк): {person}")
                 _mark_seen(uid, "dislike", label)
-            time.sleep(random.uniform(delay_min, delay_max))
+            action_delay = random.uniform(delay_min, delay_max)
+            if action_type == 1:
+                action_delay = min(action_delay, DUPLICATE_DISLIKE_MAX_DELAY_SEC)
+            time.sleep(action_delay)
         if stopped_reason:
             break
     c.http.close()
@@ -5766,6 +6276,7 @@ def _run_preset_like_job(preset: str) -> None:
         job["log"].append("Нет доступных анкет с JWT в этом пресете.")
         return
     preset_cfg = _load_presets().get(preset) or {}
+    feed_filter = _preset_feed_filter(preset_cfg)
     delay_min, delay_max = _preset_delay(preset_cfg, "like_delay_min", "like_delay_max", 0.5, 1.5)
     job["log"].append(f"Старт: {len(accs)} анкет(ы), лайкаю параллельно (пауза {delay_min}-{delay_max} сек)...")
 
@@ -5773,7 +6284,8 @@ def _run_preset_like_job(preset: str) -> None:
         prefix = f"[{preset}, анкета №{number}]"
         tee = lambda m: job["log"].append(f"{prefix} {m}")
         try:
-            res = _like_loop_for_account(label, stop_event, tee, delay_min=delay_min, delay_max=delay_max)
+            res = _like_loop_for_account(label, stop_event, tee, delay_min=delay_min, delay_max=delay_max,
+                                         feed_filter=feed_filter)
         except Exception as exc:
             tee(f"Ошибка фоновой задачи: {exc}")
             return
@@ -6383,6 +6895,7 @@ def api_profile():
     saved = _find_saved_account(jwt=token)
     if saved and _account_is_blocked(saved[1]):
         return jsonify(ok=False, blocked=True, error=ACCOUNT_BLOCKED_MESSAGE), 409
+    previous_name = saved[1].get("profile_name") if saved else None
     try:
         resp = httpx.get(
             f"{tw.BASE}{tw.API['me']}",
@@ -6394,7 +6907,7 @@ def api_profile():
             return jsonify({"ok": False, "error": f"Статус {resp.status_code}"})
         profile = resp.json()
         if resp.is_success and saved:
-            _record_account_moderation(*saved, token, profile)
+            _record_account_profile(*saved, token, profile, previous_name)
         return jsonify(ok=True, profile=profile)
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)})
