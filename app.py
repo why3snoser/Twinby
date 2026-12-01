@@ -3211,7 +3211,8 @@ document.addEventListener('DOMContentLoaded', loadCities);
     если сервер его не примет («Bad photo»), берёт следующее случайное, пока не найдёт подходящее.</p>
   <input type="file" id="photoPoolFiles" multiple accept="image/*">
   <button type="button" class="go" onclick="uploadPhotoPool()" style="margin-top:6px">Добавить фото в пул</button>
-  <div id="photoPoolLog" style="margin-top:6px;font-size:13px"></div>
+  <button type="button" class="go danger" id="photoPoolClear" onclick="clearPhotoPool()" style="margin-top:6px" disabled>Очистить пул фото</button>
+  <div id="photoPoolLog" role="status" style="margin-top:6px;font-size:13px"></div>
   <div id="photoPoolGrid" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"></div>
 </fieldset>
 
@@ -3227,18 +3228,47 @@ document.addEventListener('DOMContentLoaded', loadCities);
 </fieldset>
 
 <script>
+let photoPoolNames=[];
+let photoPoolClearing=false;
+let photoPoolListRequest=0;
+
+function renderPhotoPool(files){
+  photoPoolNames=files;
+  const grid=document.getElementById('photoPoolGrid');
+  grid.replaceChildren();
+  for(const name of files){
+    const tile=document.createElement('div');
+    tile.style.cssText='position:relative;width:70px;height:70px;border-radius:8px;overflow:hidden;border:1px solid var(--line)';
+    const image=document.createElement('img');
+    image.src='/photo-pool-file/'+encodeURIComponent(name);
+    image.alt=name;
+    image.style.cssText='width:100%;height:100%;object-fit:cover';
+    const remove=document.createElement('button');
+    remove.type='button';
+    remove.textContent='✕';
+    remove.setAttribute('aria-label','Удалить '+name);
+    remove.style.cssText='position:absolute;top:0;right:0;border:0;background:rgba(0,0,0,.7);color:var(--danger);cursor:pointer;padding:2px 5px;font-size:11px';
+    remove.addEventListener('click',()=>deletePhotoPoolFile(name));
+    tile.append(image,remove);
+    grid.appendChild(tile);
+  }
+  document.getElementById('photoPoolClear').disabled=photoPoolClearing || !files.length;
+}
+
 function loadPhotoPool(){
-  fetch('/api/photo-pool').then(r=>r.json()).then(d=>{
-    const grid=document.getElementById('photoPoolGrid'); grid.innerHTML='';
-    (d.files||[]).forEach(name=>{
-      const div=document.createElement('div');
-      div.style.cssText='position:relative;width:70px;height:70px;border-radius:8px;overflow:hidden;border:1px solid var(--line)';
-      div.innerHTML='<img src="/photo-pool-file/'+encodeURIComponent(name)+'" style="width:100%;height:100%;object-fit:cover">'
-        +'<div style="position:absolute;top:0;right:0;background:rgba(0,0,0,.7);color:var(--danger);cursor:pointer;padding:2px 5px;font-size:11px" onclick="deletePhotoPoolFile(\''+name.replace(/'/g,"\\'")+'\')">✕</div>';
-      grid.appendChild(div);
+  const requestNumber=++photoPoolListRequest;
+  return fetch('/api/photo-pool',{cache:'no-store'})
+    .then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
+    .then(d=>{
+      if(requestNumber!==photoPoolListRequest) return;
+      renderPhotoPool(d.files||[]);
+      document.getElementById('photoPoolLog').innerText='В пуле фото: '+photoPoolNames.length;
+    })
+    .catch(e=>{
+      if(requestNumber===photoPoolListRequest){
+        document.getElementById('photoPoolLog').innerText='Ошибка загрузки пула: '+e.message;
+      }
     });
-    document.getElementById('photoPoolLog').innerText='В пуле фото: '+(d.files||[]).length;
-  });
 }
 function uploadPhotoPool(){
   const files=document.getElementById('photoPoolFiles').files;
@@ -3258,6 +3288,37 @@ function uploadPhotoPool(){
 function deletePhotoPoolFile(name){
   if(!confirm('Удалить фото из пула?'))return;
   fetch('/settings/photo-pool/'+encodeURIComponent(name),{method:'DELETE'}).then(r=>r.json()).then(()=>loadPhotoPool());
+}
+
+async function clearPhotoPool(){
+  const files=photoPoolNames;
+  if(photoPoolClearing || !files.length || !confirm('Удалить все фото из пула? Количество: '+files.length+'.')) return;
+
+  const button=document.getElementById('photoPoolClear');
+  const log=document.getElementById('photoPoolLog');
+  photoPoolClearing=true;
+  button.disabled=true;
+  log.innerText='Очищаю пул фото...';
+
+  try{
+    const response=await fetch('/settings/photo-pool',{
+      method:'DELETE',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(files)
+    });
+    if(!response.ok) throw new Error('HTTP '+response.status);
+    const result=await response.json();
+    ++photoPoolListRequest;
+    renderPhotoPool(result.files);
+    const failed=result.failed ? '. Не удалось удалить: '+result.failed : '';
+    log.innerText='Удалено фото: '+result.deleted+failed+'. Осталось в пуле: '+result.files.length;
+  }catch(e){
+    await loadPhotoPool();
+    log.innerText='Ошибка очистки пула: '+e.message;
+  }finally{
+    photoPoolClearing=false;
+    button.disabled=!photoPoolNames.length;
+  }
 }
 
 function loadVideoPool(){
@@ -5409,6 +5470,29 @@ def settings_photo_pool_upload():
                 temp.unlink(missing_ok=True)
         added += 1
     return jsonify({"ok": True, "added": added, "skipped": skipped, "total": len(_list_photo_pool())})
+
+
+@app.route("/settings/photo-pool", methods=["DELETE"])
+def settings_photo_pool_clear():
+    confirmed_files = request.get_json(silent=True)
+    if not isinstance(confirmed_files, list) or any(not isinstance(name, str) for name in confirmed_files):
+        return jsonify({"error": "Ожидается список фото для удаления"}), 400
+
+    names = set(confirmed_files)
+    deleted, failed = 0, 0
+    for name in _list_photo_pool():
+        if name not in names:
+            continue
+        try:
+            (PHOTO_POOL_DIR / name).unlink()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            failed += 1
+        else:
+            deleted += 1
+
+    return jsonify({"deleted": deleted, "failed": failed, "files": _list_photo_pool()})
 
 
 @app.route("/settings/photo-pool/<path:filename>", methods=["DELETE"])
