@@ -823,10 +823,21 @@ def _load_proxy_pool() -> list[str]:
 
 
 def _save_proxy_pool(data: list[str]) -> None:
-    PROXY_POOL_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=PROXY_POOL_FILE.parent, delete=False
+        ) as file:
+            temp = Path(file.name)
+            file.write(json.dumps(data, ensure_ascii=False, indent=2))
+        os.replace(temp, PROXY_POOL_FILE)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 PROXY_POOL: list[str] = _load_proxy_pool()
+_proxy_pool_lock = threading.Lock()
 _proxy_rr_index = 0
 
 
@@ -850,15 +861,17 @@ def _normalize_proxy(raw: str) -> str:
 def _get_next_proxy() -> str:
     """Round-robin: следующий (нормализованный) прокси из пула, или '' если пуст."""
     global _proxy_rr_index
-    if not PROXY_POOL:
-        return ""
-    raw = PROXY_POOL[_proxy_rr_index % len(PROXY_POOL)]
-    _proxy_rr_index += 1
+    with _proxy_pool_lock:
+        if not PROXY_POOL:
+            return ""
+        raw = PROXY_POOL[_proxy_rr_index % len(PROXY_POOL)]
+        _proxy_rr_index += 1
     return _normalize_proxy(raw)
 
 
 def _proxy_pool_stats() -> dict:
-    return {"total": len(PROXY_POOL)}
+    with _proxy_pool_lock:
+        return {"total": len(PROXY_POOL)}
 
 
 def _proxy_for_jwt(jwt_token: str) -> str:
@@ -1405,16 +1418,20 @@ PAGE_SETTINGS = r"""
   </form>
 </fieldset>
 
-<fieldset>
+<fieldset id="proxy-pool">
   <legend>Прокси</legend>
   <p class="hint">Формат — одна строка: <b>ip:port:user:pass</b>. При регистрации анкеты софт берёт
     следующий прокси из пула по кругу и закрепляет его за аккаунтом навсегда — все дальнейшие
     действия (свайпы/лайки/профиль) идут через тот же прокси.</p>
   {% if proxy_added is not none %}<p class="ok">Добавлено новых прокси: {{ proxy_added }}.</p>{% endif %}
+  {% if proxy_cleared %}<p class="ok">Пул прокси очищен.</p>{% endif %}
   <p class="hint">В пуле прокси сейчас: {{ proxy_stats.total }}.</p>
   <form method="post" action="/settings/proxy-pool">
     <textarea name="proxies_bulk" placeholder="74.81.81.81:10000:user:pass&#10;74.81.81.81:10001:user:pass"></textarea>
     <button class="go" type="submit">Добавить прокси</button>
+  </form>
+  <form method="post" action="/settings/proxy-pool/clear" style="margin-top:10px" onsubmit="return confirm('Очистить весь пул прокси?');">
+    <button class="go danger" type="submit">Очистить пул прокси</button>
   </form>
 </fieldset>
 
@@ -3199,7 +3216,8 @@ def settings_page():
         return _render(PAGE_SETTINGS, "settings", None, f=f, saved=True, vk_added=None, vk_stats=_vk_pool_stats(),
                        proxy_added=None, proxy_stats=_proxy_pool_stats())
     return _render(PAGE_SETTINGS, "settings", None, f=f, saved=False, vk_added=None, vk_stats=_vk_pool_stats(),
-                   proxy_added=None, proxy_stats=_proxy_pool_stats())
+                   proxy_added=None, proxy_stats=_proxy_pool_stats(),
+                   proxy_cleared=request.args.get("proxy_cleared") == "1")
 
 
 @app.route("/api/cities", methods=["GET"])
@@ -3251,22 +3269,33 @@ def settings_vk_pool_add():
 def settings_proxy_pool_add():
     """Добавляет прокси (ip:port:user:pass построчно) в пул."""
     raw = request.form.get("proxies_bulk", "")
-    existing = set(PROXY_POOL)
-    added = 0
-    for line in raw.splitlines():
-        proxy = line.strip().strip('"\'')
-        if not proxy or proxy in existing:
-            continue
-        PROXY_POOL.append(proxy)
-        existing.add(proxy)
-        added += 1
-    if added:
-        _save_proxy_pool(PROXY_POOL)
+    new_proxies = []
+    with _proxy_pool_lock:
+        existing = set(PROXY_POOL)
+        for line in raw.splitlines():
+            proxy = line.strip().strip('"\'')
+            if not proxy or proxy in existing:
+                continue
+            new_proxies.append(proxy)
+            existing.add(proxy)
+        if new_proxies:
+            _save_proxy_pool(PROXY_POOL + new_proxies)
+            PROXY_POOL.extend(new_proxies)
 
     f = dict(DEFAULTS)
     f.update(_load_onboarding_settings())
     return _render(PAGE_SETTINGS, "settings", None, f=f, saved=False, vk_added=None, vk_stats=_vk_pool_stats(),
-                   proxy_added=added, proxy_stats=_proxy_pool_stats())
+                   proxy_added=len(new_proxies), proxy_stats=_proxy_pool_stats())
+
+
+@app.route("/settings/proxy-pool/clear", methods=["POST"])
+def settings_proxy_pool_clear():
+    global _proxy_rr_index
+    with _proxy_pool_lock:
+        _save_proxy_pool([])
+        PROXY_POOL.clear()
+        _proxy_rr_index = 0
+    return redirect("/settings?proxy_cleared=1#proxy-pool", code=303)
 
 
 @app.route("/api/photo-pool", methods=["GET"])
