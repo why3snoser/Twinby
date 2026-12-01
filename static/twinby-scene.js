@@ -4,6 +4,9 @@
   const host = document.getElementById('valley');
   if (!host) return;
 
+  const video = host.querySelector('.valley-video');
+  const vignette = document.getElementById('vignette');
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   const root = document.documentElement;
   let lastScroll = scrollY;
   let boost = 0;
@@ -16,11 +19,29 @@
     root.toggleAttribute('data-toolbar-solid', scroll > 32);
   }
 
+  function syncVideo() {
+    if (!video) return;
+    if (document.hidden || reducedMotion.matches || host.hasAttribute('data-valley-ready')) {
+      video.autoplay = false;
+      video.pause();
+    } else if (video.paused) {
+      video.play().catch(() => {});
+    }
+  }
+
+  function showVideo() {
+    host.removeAttribute('data-valley-ready');
+    vignette?.style.removeProperty('opacity');
+    syncVideo();
+  }
+
   addEventListener('scroll', onScroll, { passive: true });
+  document.addEventListener('visibilitychange', syncVideo);
+  reducedMotion.addEventListener('change', syncVideo);
   onScroll();
+  syncVideo();
   if (!window.THREE) return;
 
-  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   const small = innerWidth < 820 || matchMedia('(pointer: coarse)').matches;
   const canvas = document.createElement('canvas');
   const options = { alpha: true, antialias: false, stencil: true, powerPreference: 'high-performance' };
@@ -211,7 +232,6 @@
   const mouse = new THREE.Vector2(9, 9);
   const look = new THREE.Vector2();
   const ZERO = new THREE.Vector2();
-  const vignette = document.getElementById('vignette');
   let mouseTarget = 0;
   let liftOnHover = false;
   let liftOnFocus = false;
@@ -287,9 +307,23 @@
     camera.position.set(cx, cy, 0);
     camera.lookAt(ax + look.x * 2.2, cy - .9 - descent * 3 + look.y * 1.1, -25);
 
+    try {
+      renderer.render(scene, camera);
+    } catch {
+      showVideo();
+      return;
+    }
+
+    if (!host.hasAttribute('data-valley-ready')) {
+      const gl = renderer.getContext();
+      if (gl.isContextLost() || renderer.info.programs.some(program => !gl.getProgramParameter(program.program, gl.LINK_STATUS))) {
+        showVideo();
+        return;
+      }
+      host.setAttribute('data-valley-ready', '');
+      syncVideo();
+    }
     if (vignette) vignette.style.opacity = Math.min(.35 + speed * .05, 1).toFixed(3);
-    renderer.render(scene, camera);
-    host.toggleAttribute('data-valley-ready', true);
     if (!reduce) schedule();
   }
 
@@ -317,8 +351,8 @@
   renderer.domElement.addEventListener('webglcontextlost', event => {
     event.preventDefault();
     contextLost = true;
-    host.removeAttribute('data-valley-ready');
     stop();
+    showVideo();
   });
   renderer.domElement.addEventListener('webglcontextrestored', () => {
     contextLost = false;

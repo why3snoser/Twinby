@@ -1539,7 +1539,7 @@ PAGE_LAYOUT = """
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#05060a">
 <title>{{PAGE_TITLE}} · Twinby Tool</title>
-<link rel="stylesheet" href="/static/twinby-theme.css">
+<link rel="stylesheet" href="/static/twinby-theme.css?v=2">
 <script>
 try {
   if (localStorage.getItem('twinby-theme') === 'light') {
@@ -1549,7 +1549,7 @@ try {
 } catch {}
 </script>
 <script defer src="/static/vendor/three-r128.min.js"></script>
-<script defer src="/static/twinby-scene.js"></script>
+<script defer src="/static/twinby-scene.js?v=2"></script>
 <style>
 :root {
   color-scheme: dark;
@@ -1625,6 +1625,8 @@ button, select, input[type="checkbox"], input[type="radio"] { cursor: pointer; }
 .skip-link:focus { transform: none; }
 
 .app-shell {
+  display: flex;
+  flex-direction: column;
   min-height: 100vh;
 }
 .app-sidebar {
@@ -1751,12 +1753,24 @@ button, select, input[type="checkbox"], input[type="radio"] { cursor: pointer; }
 }
 
 .app-content {
+  --content-bottom: 44px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
   min-width: 0;
-  padding: 0 var(--site-gutter) 44px;
+  padding: 0 var(--site-gutter) var(--content-bottom);
   overflow-x: clip;
 }
 .app-content:focus { outline: 0; }
-.page-inner { max-width: 1320px; min-width: 0; margin-inline: auto; }
+.page-inner {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 1320px;
+  min-width: 0;
+  margin-inline: auto;
+}
 .page-heading {
   display: grid;
   place-items: center;
@@ -1769,6 +1783,7 @@ button, select, input[type="checkbox"], input[type="radio"] { cursor: pointer; }
   animation: heading-enter .7s var(--site-ease) backwards;
 }
 .page-body {
+  flex: 1;
   position: relative;
   display: flow-root;
   border-top: 1px solid var(--line);
@@ -1777,7 +1792,7 @@ button, select, input[type="checkbox"], input[type="radio"] { cursor: pointer; }
 :root:not([data-theme="light"]) .page-body::before {
   position: absolute;
   z-index: -1;
-  inset: -44px auto -44px 50%;
+  inset: -44px auto calc(-1 * var(--content-bottom)) 50%;
   width: 100vw;
   transform: translateX(-50%);
   content: "";
@@ -2050,7 +2065,8 @@ pre { max-height: 380px; padding: 14px; overflow: auto; border: 1px solid var(--
   }
   .tabs a { flex-direction: column; justify-content: center; gap: 4px; min-height: 49px; padding: 4px; font-size: 11px; line-height: 1.15; letter-spacing: 0; text-transform: none; }
   .app-content {
-    padding: 0 max(16px, env(safe-area-inset-right, 0px)) calc(100px + env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
+    --content-bottom: calc(100px + env(safe-area-inset-bottom, 0px));
+    padding: 0 max(16px, env(safe-area-inset-right, 0px)) var(--content-bottom) max(16px, env(safe-area-inset-left, 0px));
   }
   .page-heading { min-height: clamp(178px, 36svh, 310px); }
   .page-heading h1 { font-size: clamp(28px, 8vw, 59px); }
@@ -2087,7 +2103,10 @@ pre { max-height: 380px; padding: 14px; overflow: auto; border: 1px solid var(--
 </head>
 <body>
 <div class="site-backdrop" aria-hidden="true">
-  <div id="valley"></div>
+  <div id="valley">
+    <video class="valley-video" src="/static/valley-loop.mp4" poster="/static/valley-poster.webp"
+           autoplay loop muted playsinline preload="none"></video>
+  </div>
   <div id="vignette"></div>
 </div>
 <a class="skip-link" href="#content">К содержимому</a>

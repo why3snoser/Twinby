@@ -77,17 +77,15 @@ body { isolation: isolate; }
 #valley { transition: opacity .3s linear; }
 #valley canvas { display: none; width: 100%; height: 100%; }
 #valley[data-valley-ready] canvas { display: block; }
-#valley:not([data-valley-ready])::before {
+.valley-video {
   position: absolute;
-  inset: -24px;
-  content: "";
-  opacity: .45;
-  background:
-    radial-gradient(1px 1px at 19px 31px, var(--site-cream) 50%, transparent) 0 0 / 139px 107px,
-    radial-gradient(1px 1px at 53px 16px, var(--site-cream) 45%, transparent) 0 0 / 167px 113px,
-    radial-gradient(ellipse at 54% 90%, #596e6259, transparent 65%);
-  animation: sky-drift 12s ease-in-out infinite alternate;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
+#valley[data-valley-ready] .valley-video { display: none; }
 
 #vignette {
   opacity: .4;
@@ -117,12 +115,8 @@ body { isolation: isolate; }
     0 4px #a1a1a1, 0 5px #8a8a8a, 0 8px 18px #0009, 0 0 40px #05060a66;
 }
 
-@keyframes sky-drift {
-  from { transform: translate(-8px, 0); opacity: .38; }
-  to { transform: translate(8px, -14px); opacity: .59; }
-}
-
 @media (prefers-reduced-motion: reduce) {
   #valley { transition: none; }
-  #valley:not([data-valley-ready])::before { animation: none; }
+  #valley:not([data-valley-ready]) { background: center / cover no-repeat url("valley-poster.webp"); }
+  .valley-video { visibility: hidden; }
 }
