@@ -6422,6 +6422,8 @@ LIKE_FEED_RECHECK_MAX_SEC = 60
 LIKE_MAX_NO_PROGRESS_BATCHES = 10
 LIKE_NETWORK_RETRY_SEC = 5
 LIKE_NETWORK_RETRY_MAX_SEC = 120
+LIKE_CONFLICT_DEFER_SEC = 60
+LIKE_CONFLICTS_BEFORE_RELOAD = 3
 LIKE_SKIPPED_BATCH_PAUSE_SEC = 1
 LIKE_LOG_MAX_LINES = 3000
 
@@ -6608,6 +6610,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
     retry_delay = LIKE_NETWORK_RETRY_SEC
     last_poll_at = ""
     no_progress_batches: set[frozenset[str]] = set()
+    deferred_candidates: dict[str, float] = {}
+    conflict_streak = 0
 
     def publish(state, *, reason="", next_check_at=""):
         if report is not None:
@@ -6668,23 +6672,51 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
 
                 publish("liking")
                 liked_before, skipped_before = liked, skipped
+                deferred_in_batch = 0
                 operation = "отправка лайка"
+                now = time.monotonic()
+                deferred_candidates = {candidate_id: until for candidate_id, until in deferred_candidates.items()
+                                       if until > now}
                 try:
                     for candidate in batch:
                         if stop_event.is_set():
                             break
+                        candidate_id = candidate["id"]
+                        if deferred_candidates.get(candidate_id, 0) > time.monotonic():
+                            deferred_in_batch += 1
+                            continue
                         try:
-                            if not _like_unseen_user(c, candidate["id"], label):
+                            if not _like_unseen_user(c, candidate_id, label):
                                 skipped += 1
                                 continue
                         except _WebClientResponseError as exc:
-                            payload = _like_error_payload(exc) if exc.status_code == 403 else {}
+                            payload = _like_error_payload(exc) if exc.status_code in (400, 403) else {}
+                            if exc.status_code == 400 and any(
+                                isinstance(message, str) and message.strip().casefold() == "conflict"
+                                for message in (payload.get("Message"), payload.get("message"))
+                            ):
+                                errors += 1
+                                conflict_streak += 1
+                                deferred_candidates[candidate_id] = time.monotonic() + LIKE_CONFLICT_DEFER_SEC
+                                deferred_in_batch += 1
+                                headers = exc.response.headers
+                                request_id = (headers.get("X-Request-ID") or headers.get("Request-ID") or "").strip()
+                                request_note = (
+                                    f" · ID запроса {request_id}"
+                                    if re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_id) else ""
+                                )
+                                tee(f"HTTP 400 Conflict · кандидат {candidate_id!r}{request_note} · отложен на {LIKE_CONFLICT_DEFER_SEC} сек.")
+                                if conflict_streak >= LIKE_CONFLICTS_BEFORE_RELOAD:
+                                    break
+                                continue
+                            conflict_streak = 0
                             hidden_candidate = payload.get("reason") == "user is exist and (user is invisible or user is not active)"
                             if exc.status_code not in (404, 410) and not hidden_candidate:
                                 raise
                             errors += 1
-                            tee(f"Кандидат {candidate['id']} недоступен (HTTP {exc.status_code}).")
+                            tee(f"Кандидат {candidate_id} недоступен (HTTP {exc.status_code}).")
                             continue
+                        conflict_streak = 0
                         name = candidate.get("name") or "Без имени"
                         age = candidate.get("age")
                         person = f"{name}, {age}" if age else name
@@ -6695,13 +6727,15 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                         if stop_event.wait(random.uniform(delay_min, delay_max)):
                             break
                 finally:
-                    if skipped > skipped_before:
-                        tee(f"пачка {rounds} · лайков {liked - liked_before}, пропусков {skipped - skipped_before} из {len(batch)}")
+                    if skipped > skipped_before or deferred_in_batch:
+                        held_note = f" · отложено {deferred_in_batch}" if deferred_in_batch else ""
+                        tee(f"пачка {rounds} · лайков {liked - liked_before}, пропусков {skipped - skipped_before} из {len(batch)}{held_note}")
 
             except _AccountBlockedError:
                 stopped_reason = ACCOUNT_BLOCKED_MESSAGE
                 break
             except (_WebClientResponseError, httpx.RequestError) as exc:
+                conflict_streak = 0
                 status = exc.status_code if isinstance(exc, _WebClientResponseError) else None
                 if status == 401 and _is_token_expired_error(str(exc)):
                     if not refresh_attempted and c.run(_refresh_account_jwt, label, tee):
@@ -6738,10 +6772,18 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                     break
                 continue
 
-            retry_delay = LIKE_NETWORK_RETRY_SEC
-            refresh_attempted = False
             if stop_event.is_set():
                 break
+            if conflict_streak >= LIKE_CONFLICTS_BEFORE_RELOAD:
+                conflict_streak = 0
+                delay = retry_delay
+                retry_delay = min(retry_delay * 2, LIKE_NETWORK_RETRY_MAX_SEC)
+                if wait_for_check("retrying", "Несколько ответов HTTP 400 Conflict подряд", delay):
+                    break
+                continue
+
+            retry_delay = LIKE_NETWORK_RETRY_SEC
+            refresh_attempted = False
             if liked > liked_before:
                 feed_recheck = LIKE_FEED_RECHECK_SEC
                 no_progress_batches.clear()
@@ -6752,6 +6794,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
             no_progress_batches.add(candidate_ids)
             if repeated or len(no_progress_batches) >= LIKE_MAX_NO_PROGRESS_BATCHES:
                 reason = "Лента повторяется, новых кандидатов нет" if repeated else "Несколько пачек без новых кандидатов"
+                if deferred_in_batch:
+                    reason += " · есть временно отложенные кандидаты"
                 no_progress_batches.clear()
                 if wait_for_feed(reason):
                     break
