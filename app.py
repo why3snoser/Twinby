@@ -30,6 +30,7 @@ from functools import wraps
 from hmac import compare_digest
 from math import ceil
 from pathlib import Path
+from typing import Literal
 
 
 def _run_local_profile_demo(arguments: list[str]) -> None:
@@ -1442,15 +1443,17 @@ def _mark_seen(uid: str, action: str, by: str) -> None:
         _save_seen_users(SEEN_USERS)
 
 
-def _like_unseen_user(client, uid: str, label: str) -> bool:
+def _like_unseen_user(client, uid: str, label: str) -> Literal["liked", "seen", "in_flight"]:
     with _seen_users_lock:
-        if uid in SEEN_USERS or uid in _likes_in_flight:
-            return False
+        if uid in SEEN_USERS:
+            return "seen"
+        if uid in _likes_in_flight:
+            return "in_flight"
         _likes_in_flight.add(uid)
     try:
         client.call("POST", DATING_ACTION_PATH, json={"user": uid, "type": 0})
         _mark_seen(uid, "like", label)
-        return True
+        return "liked"
     finally:
         with _seen_users_lock:
             _likes_in_flight.discard(uid)
@@ -6671,8 +6674,9 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                     continue
 
                 publish("liking")
-                liked_before, skipped_before = liked, skipped
-                deferred_in_batch = 0
+                liked_before = liked
+                skip_reasons = {"seen": 0, "in_flight": 0}
+                deferred_in_batch = unavailable_in_batch = 0
                 operation = "отправка лайка"
                 now = time.monotonic()
                 deferred_candidates = {candidate_id: until for candidate_id, until in deferred_candidates.items()
@@ -6686,8 +6690,10 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                             deferred_in_batch += 1
                             continue
                         try:
-                            if not _like_unseen_user(c, candidate_id, label):
+                            outcome = _like_unseen_user(c, candidate_id, label)
+                            if outcome != "liked":
                                 skipped += 1
+                                skip_reasons[outcome] += 1
                                 continue
                         except _WebClientResponseError as exc:
                             payload = _like_error_payload(exc) if exc.status_code in (400, 403) else {}
@@ -6714,6 +6720,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                             if exc.status_code not in (404, 410) and not hidden_candidate:
                                 raise
                             errors += 1
+                            unavailable_in_batch += 1
                             tee(f"Кандидат {candidate_id} недоступен (HTTP {exc.status_code}).")
                             continue
                         conflict_streak = 0
@@ -6727,9 +6734,17 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                         if stop_event.wait(random.uniform(delay_min, delay_max)):
                             break
                 finally:
-                    if skipped > skipped_before or deferred_in_batch:
-                        held_note = f" · отложено {deferred_in_batch}" if deferred_in_batch else ""
-                        tee(f"пачка {rounds} · лайков {liked - liked_before}, пропусков {skipped - skipped_before} из {len(batch)}{held_note}")
+                    skipped_in_batch = sum(skip_reasons.values())
+                    details = []
+                    if skipped_in_batch:
+                        details.append(f"в общей истории {skip_reasons['seen']}, лайк в работе {skip_reasons['in_flight']}")
+                    if deferred_in_batch:
+                        details.append(f"отложено {deferred_in_batch}")
+                    if unavailable_in_batch:
+                        details.append(f"недоступно {unavailable_in_batch}")
+                    if details:
+                        tee(f"пачка {rounds} · лайков {liked - liked_before}, "
+                            f"пропусков {skipped_in_batch} из {len(batch)} · " + " · ".join(details))
 
             except _AccountBlockedError:
                 stopped_reason = ACCOUNT_BLOCKED_MESSAGE
@@ -6791,6 +6806,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
 
             candidate_ids = frozenset(candidate["id"] for candidate in batch)
             repeated = candidate_ids in no_progress_batches
+            if not repeated and skip_reasons["seen"] == len(batch):
+                repeated = candidate_ids.issubset(set().union(*no_progress_batches))
             no_progress_batches.add(candidate_ids)
             if repeated or len(no_progress_batches) >= LIKE_MAX_NO_PROGRESS_BATCHES:
                 reason = "Лента повторяется, новых кандидатов нет" if repeated else "Несколько пачек без новых кандидатов"
