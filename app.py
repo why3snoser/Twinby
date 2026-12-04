@@ -1443,10 +1443,16 @@ def _mark_seen(uid: str, action: str, by: str) -> None:
         _save_seen_users(SEEN_USERS)
 
 
-def _like_unseen_user(client, uid: str, label: str) -> Literal["liked", "seen", "in_flight"]:
+def _like_unseen_user(
+    client, uid: str, label: str,
+) -> Literal["liked", "seen_here", "seen_elsewhere", "seen_unknown", "in_flight"]:
     with _seen_users_lock:
         if uid in SEEN_USERS:
-            return "seen"
+            entry = SEEN_USERS[uid]
+            author = entry.get("by") if isinstance(entry, dict) else None
+            if not isinstance(author, str) or not author.strip():
+                return "seen_unknown"
+            return "seen_here" if author == label else "seen_elsewhere"
         if uid in _likes_in_flight:
             return "in_flight"
         _likes_in_flight.add(uid)
@@ -5358,8 +5364,13 @@ function renderPresetJob(kind, state){
       indicator.hidden = !activity;
       if (!activity) continue;
       const next = account.next_check_at ? ' до ' + new Date(account.next_check_at).toLocaleTimeString() : '';
+      const skipped = account.skipped || 0;
+      const uniqueSkipped = account.unique_skipped;
+      const skipStatus = Number.isInteger(uniqueSkipped)
+        ? ' · пропущено кандидатов ' + uniqueSkipped + ' · повторов ' + (skipped - uniqueSkipped)
+        : ' · пропусков с повторами ' + skipped;
       indicator.textContent = 'Лайки · ' + activity + next
-        + ' · за запуск ' + (account.liked || 0) + ' · пропусков ' + (account.skipped || 0);
+        + ' · за запуск ' + (account.liked || 0) + skipStatus;
       indicator.title = account.stopped_reason || account.reason || '';
     }
   }
@@ -6600,12 +6611,14 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
 
     acc = ACCOUNTS.get(label)
     if not acc or not acc.get("jwt"):
-        return {"liked": 0, "disliked": 0, "skipped": 0, "rounds": 0, "errors": 0, "stopped_reason": "нет JWT"}
+        return {"liked": 0, "disliked": 0, "skipped": 0, "unique_skipped": 0, "rounds": 0, "errors": 0,
+                "stopped_reason": "нет JWT"}
     preset = acc.get("preset")
     proxy = acc.get("proxy", "")
     c = _PresetClient(acc["jwt"], proxy, stop_event, tee)
 
     liked = skipped = errors = rounds = 0
+    skipped_candidate_ids: set[str] = set()
     stopped_reason = "остановлено"
     refresh_attempted = False
     filter_pending = bool(feed_filter)
@@ -6619,7 +6632,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
     def publish(state, *, reason="", next_check_at=""):
         if report is not None:
             report(state=state, reason=reason, next_check_at=next_check_at, last_poll_at=last_poll_at,
-                   liked=liked, skipped=skipped, rounds=rounds, errors=errors)
+                   liked=liked, skipped=skipped, unique_skipped=len(skipped_candidate_ids), rounds=rounds, errors=errors)
 
     def wait_for_check(state, reason, seconds):
         c.close()
@@ -6675,7 +6688,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
 
                 publish("liking")
                 liked_before = liked
-                skip_reasons = {"seen": 0, "in_flight": 0}
+                skip_reasons = {"seen_here": 0, "seen_elsewhere": 0, "seen_unknown": 0, "in_flight": 0}
                 deferred_in_batch = unavailable_in_batch = 0
                 operation = "отправка лайка"
                 now = time.monotonic()
@@ -6693,6 +6706,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                             outcome = _like_unseen_user(c, candidate_id, label)
                             if outcome != "liked":
                                 skipped += 1
+                                skipped_candidate_ids.add(candidate_id)
                                 skip_reasons[outcome] += 1
                                 continue
                         except _WebClientResponseError as exc:
@@ -6735,9 +6749,15 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                             break
                 finally:
                     skipped_in_batch = sum(skip_reasons.values())
+                    in_flight_in_batch = skip_reasons["in_flight"]
+                    seen_in_batch = skipped_in_batch - in_flight_in_batch
                     details = []
                     if skipped_in_batch:
-                        details.append(f"в общей истории {skip_reasons['seen']}, лайк в работе {skip_reasons['in_flight']}")
+                        details.append(
+                            f"в общей истории {seen_in_batch} (эта анкета {skip_reasons['seen_here']}, "
+                            f"другие анкеты {skip_reasons['seen_elsewhere']}, без автора {skip_reasons['seen_unknown']}), "
+                            f"лайк в работе {in_flight_in_batch}"
+                        )
                     if deferred_in_batch:
                         details.append(f"отложено {deferred_in_batch}")
                     if unavailable_in_batch:
@@ -6806,7 +6826,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
 
             candidate_ids = frozenset(candidate["id"] for candidate in batch)
             repeated = candidate_ids in no_progress_batches
-            if not repeated and skip_reasons["seen"] == len(batch):
+            if not repeated and seen_in_batch == len(batch):
                 repeated = candidate_ids.issubset(set().union(*no_progress_batches))
             no_progress_batches.add(candidate_ids)
             if repeated or len(no_progress_batches) >= LIKE_MAX_NO_PROGRESS_BATCHES:
@@ -6823,7 +6843,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
     finally:
         c.close()
 
-    return {"liked": liked, "disliked": 0, "skipped": skipped, "rounds": rounds, "errors": errors,
+    return {"liked": liked, "disliked": 0, "skipped": skipped, "unique_skipped": len(skipped_candidate_ids),
+            "rounds": rounds, "errors": errors,
             "stopped_reason": stopped_reason}
 
 
@@ -6844,7 +6865,9 @@ def _run_preset_like_job(preset: str) -> None:
     delay_min, delay_max = _preset_delay(preset_cfg, "like_delay_min", "like_delay_max", 0.5, 1.5)
     job["log"].append(f"Старт: {len(accs)} анкет(ы), лайкаю параллельно (пауза {delay_min}-{delay_max} сек)...")
     with LIKE_JOBS_LOCK:
-        job["accounts"] = {label: {"state": "polling", "liked": 0, "skipped": 0} for label, _ in accs}
+        job["accounts"] = {
+            label: {"state": "polling", "liked": 0, "skipped": 0, "unique_skipped": 0} for label, _ in accs
+        }
 
     def worker(label, number):
         prefix = f"[{preset}, анкета №{number}]"
@@ -6870,7 +6893,9 @@ def _run_preset_like_job(preset: str) -> None:
             tee(reason)
             return
         report(**res, state="stopped", next_check_at="")
-        tee(f"готово: лайков {res['liked']}, пропусков {res['skipped']}, стоп: {res['stopped_reason']}")
+        repeated_skips = res["skipped"] - res["unique_skipped"]
+        tee(f"готово: лайков {res['liked']}, пропущено кандидатов {res['unique_skipped']}, "
+            f"повторов {repeated_skips}, стоп: {res['stopped_reason']}")
 
     threads = []
     try:
