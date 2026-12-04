@@ -236,6 +236,7 @@ if str(PROJECT_DIR) not in sys.path:
 
 import twinby_onboard as tw
 from cities import RUSSIAN_CITIES, canonical_city_name, get_cities_json, get_city_points
+from preset_request_limiter import PresetRequestLimiter, PresetRequestStopped
 
 def _has_persistent_mount(path: Path, mount_table: str) -> bool:
     mount_points = {}
@@ -4134,7 +4135,7 @@ def send_liveness(c, video_file, tee) -> None:
 class _WebClientResponseError(RuntimeError):
     def __init__(self, method: str, path: str, response: httpx.Response) -> None:
         self.status_code = response.status_code
-        self.retry_after = response.headers.get("Retry-After", "")
+        self.response = response
         super().__init__(f"{method} {path} -> {response.status_code}: {response.text[:300]}")
 
 
@@ -4183,6 +4184,7 @@ def _make_web_client(token: str, dry: bool, tee, proxy: str = ""):
     c = WebClient(dry)
     norm_proxy = _normalize_proxy(proxy) if proxy else ""
     if norm_proxy:
+        c.http.close()
         c.http = httpx.Client(base_url=tw.BASE, timeout=30,
                                headers={"User-Agent": tw.UA,
                                         "Accept": "application/json, text/plain, */*",
@@ -4190,6 +4192,43 @@ def _make_web_client(token: str, dry: bool, tee, proxy: str = ""):
                                proxy=norm_proxy)
     c.auth(token)
     return c
+
+
+_preset_request_limiter = PresetRequestLimiter()
+
+
+class _PresetClient:
+    def __init__(self, token, proxy, stop_event, tee):
+        self._client = None
+        self._stop_event = stop_event
+        self._tee = tee
+        self.reconfigure(token, proxy)
+
+    def reconfigure(self, token, proxy):
+        self.close()
+        self._token = token
+        self._proxy = proxy
+        url = httpx.URL(_normalize_proxy(proxy)) if proxy else None
+        self._gateway = url.host if url is not None else ""
+        self.proxy_address = url.netloc.decode("ascii") if url is not None else ""
+
+    def run(self, request, *args, **kwargs):
+        return _preset_request_limiter.call(
+            self._stop_event, self._gateway, request, *args, count_success=False, **kwargs,
+        )
+
+    def call(self, method, path, **kwargs):
+        return _preset_request_limiter.call(self._stop_event, self._gateway, self._request, method, path, **kwargs)
+
+    def _request(self, method, path, **kwargs):
+        if self._client is None:
+            self._client = _make_web_client(self._token, False, self._tee, proxy=self._proxy)
+        return self._client.call(method, path, **kwargs)
+
+    def close(self):
+        if self._client is not None:
+            self._client.http.close()
+            self._client = None
 
 
 def _render(template_str: str, tab: str, log_buf, error=None, **extra):
@@ -6378,7 +6417,8 @@ def api_accounts_redo_onboarding():
 # с глобальной памятью уже встреченных анкет-кандидатов (SEEN_USERS) и
 # авто-резюмом после лимита (429) через ~20 минут, пока лента не опустеет. --
 LIKE_COOLDOWN_SEC = 20 * 60
-LIKE_FEED_RECHECK_SEC = 120
+LIKE_FEED_RECHECK_SEC = 10
+LIKE_FEED_RECHECK_MAX_SEC = 60
 LIKE_MAX_NO_PROGRESS_BATCHES = 10
 LIKE_NETWORK_RETRY_SEC = 5
 LIKE_NETWORK_RETRY_MAX_SEC = 120
@@ -6499,19 +6539,52 @@ def _refresh_account_jwt(label: str, tee) -> bool:
     return True
 
 
-def _like_retry_after(error: _WebClientResponseError) -> int:
-    value = error.retry_after.strip()
+def _like_error_payload(error: _WebClientResponseError) -> dict:
+    try:
+        payload = error.response.json()
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _like_limit_delay(error: _WebClientResponseError) -> int | None:
+    if error.status_code not in (403, 429):
+        return None
+    payload = _like_error_payload(error)
+
+    messages = (payload.get("Message"), payload.get("message"))
+    if error.status_code == 403 and not any(
+        isinstance(message, str) and message.strip().partition("\n")[0].strip().casefold() == "like limit"
+        for message in messages
+    ):
+        return None
+
+    now = datetime.now(timezone.utc)
+    delays = []
+    value = error.response.headers.get("Retry-After", "").strip()
     try:
         if value.isascii() and value.isdecimal():
-            return max(1, int(value))
-        if value:
+            delays.append(int(value))
+        elif value:
             retry_at = parsedate_to_datetime(value)
             if retry_at.tzinfo is None:
                 retry_at = retry_at.replace(tzinfo=timezone.utc)
-            return max(1, ceil((retry_at - datetime.now(timezone.utc)).total_seconds()))
+            delays.append(ceil((retry_at - now).total_seconds()))
     except (ValueError, TypeError, OverflowError):
         pass
-    return LIKE_COOLDOWN_SEC
+
+    remaining = payload.get("RemainingSeconds")
+    if type(remaining) is int and remaining >= 0:
+        delays.append(remaining)
+    for value in (payload.get("Available"), payload.get("Avaliable")):
+        if isinstance(value, str):
+            try:
+                retry_at = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+                if retry_at.tzinfo is not None:
+                    delays.append(ceil((retry_at - now).total_seconds()))
+            except (ValueError, OverflowError):
+                continue
+    return max(1, max(delays, default=LIKE_COOLDOWN_SEC))
 
 
 def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
@@ -6523,23 +6596,15 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
     acc = ACCOUNTS.get(label)
     if not acc or not acc.get("jwt"):
         return {"liked": 0, "disliked": 0, "skipped": 0, "rounds": 0, "errors": 0, "stopped_reason": "нет JWT"}
-    if not stop_event.is_set() and _check_account_blocked(label, acc):
-        return {"liked": 0, "disliked": 0, "skipped": 0, "rounds": 0, "errors": 0,
-                "stopped_reason": ACCOUNT_BLOCKED_MESSAGE}
     preset = acc.get("preset")
     proxy = acc.get("proxy", "")
-    c = _make_web_client(acc["jwt"], False, tee, proxy=proxy)
-
-    def rebuild_client():
-        nonlocal c
-        replacement = _make_web_client(acc["jwt"], False, tee, proxy=proxy)
-        c.http.close()
-        c = replacement
+    c = _PresetClient(acc["jwt"], proxy, stop_event, tee)
 
     liked = skipped = errors = rounds = 0
     stopped_reason = "остановлено"
     refresh_attempted = False
     filter_pending = bool(feed_filter)
+    feed_recheck = LIKE_FEED_RECHECK_SEC
     retry_delay = LIKE_NETWORK_RETRY_SEC
     last_poll_at = ""
     no_progress_batches: set[frozenset[str]] = set()
@@ -6550,6 +6615,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                    liked=liked, skipped=skipped, rounds=rounds, errors=errors)
 
     def wait_for_check(state, reason, seconds):
+        c.close()
         next_check = datetime.now(timezone.utc) + timedelta(seconds=seconds)
         publish(state, reason=reason, next_check_at=next_check.isoformat())
         tee(f"{reason}. Следующая проверка в {next_check:%H:%M:%S} UTC (через {seconds} сек.)")
@@ -6558,19 +6624,25 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
         tee("Возобновляю проверку ленты.")
         return False
 
+    def wait_for_feed(reason):
+        nonlocal feed_recheck
+        delay = feed_recheck
+        feed_recheck = min(feed_recheck * 2, LIKE_FEED_RECHECK_MAX_SEC)
+        return wait_for_check("waiting_feed", reason, delay)
+
     try:
         while not stop_event.is_set():
             if (ACCOUNTS.get(label) is not acc or acc.get("dead") or not acc.get("jwt")
                     or acc.get("preset") != preset):
                 stopped_reason = "аккаунт удалён или недоступен"
                 break
-            if _check_account_blocked(label, acc):
-                stopped_reason = ACCOUNT_BLOCKED_MESSAGE
-                break
             if acc.get("proxy", "") != proxy:
                 proxy = acc.get("proxy", "")
-                rebuild_client()
+                c.reconfigure(acc["jwt"], proxy)
                 tee("Прокси обновлён перед проверкой ленты.")
+            if c.run(_check_account_blocked, label, acc):
+                stopped_reason = ACCOUNT_BLOCKED_MESSAGE
+                break
 
             publish("polling")
             operation = "загрузка ленты"
@@ -6590,7 +6662,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                     retry_delay = LIKE_NETWORK_RETRY_SEC
                     refresh_attempted = False
                     no_progress_batches.clear()
-                    if wait_for_check("waiting_feed", "Лента пуста", LIKE_FEED_RECHECK_SEC):
+                    if wait_for_feed("Лента пуста"):
                         break
                     continue
 
@@ -6606,7 +6678,9 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                                 skipped += 1
                                 continue
                         except _WebClientResponseError as exc:
-                            if exc.status_code not in (404, 410):
+                            payload = _like_error_payload(exc) if exc.status_code == 403 else {}
+                            hidden_candidate = payload.get("reason") == "user is exist and (user is invisible or user is not active)"
+                            if exc.status_code not in (404, 410) and not hidden_candidate:
                                 raise
                             errors += 1
                             tee(f"Кандидат {candidate['id']} недоступен (HTTP {exc.status_code}).")
@@ -6630,26 +6704,36 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
             except (_WebClientResponseError, httpx.RequestError) as exc:
                 status = exc.status_code if isinstance(exc, _WebClientResponseError) else None
                 if status == 401 and _is_token_expired_error(str(exc)):
-                    if not refresh_attempted and _refresh_account_jwt(label, tee):
+                    if not refresh_attempted and c.run(_refresh_account_jwt, label, tee):
                         refresh_attempted = True
-                        rebuild_client()
+                        c.reconfigure(acc["jwt"], proxy)
                         continue
                     stopped_reason = ACCOUNT_BLOCKED_MESSAGE if _account_is_blocked(acc) else "токен истёк, обновить не удалось"
                     break
-                if status == 429:
+                delay = _like_limit_delay(exc) if isinstance(exc, _WebClientResponseError) else None
+                if delay is not None:
                     no_progress_batches.clear()
-                    delay = _like_retry_after(exc)
-                    reason = f"Лимит Twinby (HTTP 429), {operation}, лайков за запуск {liked}"
+                    reason = f"Лимит Twinby (HTTP {status}), {operation}, лайков за запуск {liked}"
                     if wait_for_check("waiting_limit", reason, delay):
                         break
                     continue
                 errors += 1
-                if status is not None and status != 408 and status < 500:
+                owner_timeout = False
+                if status == 400 and operation == "отправка лайка":
+                    payload = _like_error_payload(exc)
+                    message = payload.get("Message") or payload.get("message")
+                    owner_timeout = (
+                        isinstance(message, str)
+                        and message.startswith("Internal Server Error: failed to get owner profile:")
+                        and "context deadline exceeded" in message
+                    )
+                if status is not None and status != 408 and status < 500 and not owner_timeout:
                     stopped_reason = f"ошибка ({operation}): {exc}"
                     break
                 delay = retry_delay
                 retry_delay = min(retry_delay * 2, LIKE_NETWORK_RETRY_MAX_SEC)
-                reason = f"Сбой ({operation}): {type(exc).__name__}: {str(exc)[:150]}"
+                via = f", прокси {c.proxy_address}" if c.proxy_address and isinstance(exc, httpx.RequestError) else ""
+                reason = f"Сбой ({operation}{via}): {type(exc).__name__}: {str(exc)[:150]}"
                 if wait_for_check("retrying", reason, delay):
                     break
                 continue
@@ -6659,6 +6743,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
             if stop_event.is_set():
                 break
             if liked > liked_before:
+                feed_recheck = LIKE_FEED_RECHECK_SEC
                 no_progress_batches.clear()
                 continue
 
@@ -6668,12 +6753,14 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
             if repeated or len(no_progress_batches) >= LIKE_MAX_NO_PROGRESS_BATCHES:
                 reason = "Лента повторяется, новых кандидатов нет" if repeated else "Несколько пачек без новых кандидатов"
                 no_progress_batches.clear()
-                if wait_for_check("waiting_feed", reason, LIKE_FEED_RECHECK_SEC):
+                if wait_for_feed(reason):
                     break
             elif stop_event.wait(LIKE_SKIPPED_BATCH_PAUSE_SEC):
                 break
+    except PresetRequestStopped:
+        pass
     finally:
-        c.http.close()
+        c.close()
 
     return {"liked": liked, "disliked": 0, "skipped": skipped, "rounds": rounds, "errors": errors,
             "stopped_reason": stopped_reason}
@@ -6830,7 +6917,6 @@ def api_preset_like_status():
 BROADCAST_POLL_SEC = 20  # пауза между проходами по списку чатов одного аккаунта
 BROADCAST_MAX_RETRY_SEC = 5 * 60
 BROADCAST_MAX_PAGES = 10_000
-BROADCAST_REQUEST_SLOTS = threading.BoundedSemaphore(4)
 BROADCAST_START_SPREAD_SEC = 4
 
 BROADCAST_JOBS_LOCK = threading.Lock()
@@ -6886,21 +6972,6 @@ def _claim_broadcast_chat(chat_id: str, entry: dict) -> bool:
             return False
         BROADCAST_ACTIVE_CHATS.add(chat_id)
         return True
-
-
-class _BroadcastStopped(Exception):
-    pass
-
-
-def _call_broadcast(stop_event: threading.Event, call, *args, **kwargs):
-    while not stop_event.is_set():
-        if BROADCAST_REQUEST_SLOTS.acquire(timeout=0.2):
-            try:
-                if not stop_event.is_set():
-                    return call(*args, **kwargs)
-            finally:
-                BROADCAST_REQUEST_SLOTS.release()
-    raise _BroadcastStopped
 
 
 def _stop_broadcast_workers(stop_event: threading.Event) -> None:
@@ -7110,20 +7181,18 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
     proxy = acc.get("proxy", "")
     my_id = str(acc.get("user_id") or "")
     jwt = acc["jwt"]
-    c = _make_web_client(jwt, False, tee, proxy=proxy)
+    c = _PresetClient(jwt, proxy, stop_event, tee)
     sent = checked = errors = 0
     stopped_reason = "остановлено"
     retry_delay = BROADCAST_POLL_SEC
     refresh_attempted = False
 
-    def request_chat(method, path, **kwargs):
-        return _call_broadcast(stop_event, c.call, method, path, **kwargs)
+    request_chat = c.call
 
     def describe_error(operation, exc):
         via = ""
-        if proxy and isinstance(exc, httpx.RequestError):
-            address = httpx.URL(_normalize_proxy(proxy)).netloc.decode("ascii")
-            via = f" [прокси {address}]"
+        if c.proxy_address and isinstance(exc, httpx.RequestError):
+            via = f" [прокси {c.proxy_address}]"
         return f"{operation}{via}: {type(exc).__name__}: {str(exc)[:150]}"
 
     try:
@@ -7132,18 +7201,15 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                     or acc.get("preset") != preset):
                 stopped_reason = "аккаунт удалён или недоступен"
                 break
-            if _call_broadcast(stop_event, _check_account_blocked, label, acc):
-                stopped_reason = ACCOUNT_BLOCKED_MESSAGE
-                break
-
             next_proxy = acc.get("proxy", "")
             if next_proxy != proxy:
-                replacement = _make_web_client(jwt, False, tee, proxy=next_proxy)
-                c.http.close()
-                c = replacement
                 proxy = next_proxy
+                c.reconfigure(jwt, proxy)
                 retry_delay = BROADCAST_POLL_SEC
                 tee("Прокси обновлён, продолжаю опрос.")
+            if c.run(_check_account_blocked, label, acc):
+                stopped_reason = ACCOUNT_BLOCKED_MESSAGE
+                break
 
             report(state="polling")
             delay = BROADCAST_POLL_SEC
@@ -7271,12 +7337,10 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                 if status == 401:
                     expired = _is_token_expired_error(str(exc))
                     token_changed = acc["jwt"] != jwt
-                    if not refresh_attempted and (token_changed or (expired and _refresh_account_jwt(label, tee))):
+                    if not refresh_attempted and (token_changed or (expired and c.run(_refresh_account_jwt, label, tee))):
                         refresh_attempted = True
                         jwt = acc["jwt"]
-                        replacement = _make_web_client(jwt, False, tee, proxy=proxy)
-                        c.http.close()
-                        c = replacement
+                        c.reconfigure(jwt, proxy)
                         continue
                     errors += 1
                     stopped_reason = "токен истёк, обновить не удалось" if expired else reason
@@ -7309,6 +7373,7 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                 report(state="waiting", sent=sent, checked=checked, errors=errors,
                        last_poll_at=datetime.now(timezone.utc).isoformat(),
                        last_error="", retry_in=0)
+            c.close()
             if delay == LIKE_COOLDOWN_SEC:
                 stop_event.wait(delay)
             else:
@@ -7317,10 +7382,10 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                         lambda: stop_event.is_set() or acc.get("proxy", "") != proxy,
                         timeout=delay,
                     )
-    except _BroadcastStopped:
+    except PresetRequestStopped:
         pass
     finally:
-        c.http.close()
+        c.close()
 
     return {"sent": sent, "checked": checked, "errors": errors, "stopped_reason": stopped_reason}
 
