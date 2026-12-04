@@ -233,7 +233,7 @@ if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
 import twinby_onboard as tw
-from cities import RUSSIAN_CITIES, get_cities_json, get_city_points
+from cities import RUSSIAN_CITIES, canonical_city_name, get_cities_json, get_city_points
 
 def _has_persistent_mount(path: Path, mount_table: str) -> bool:
     mount_points = {}
@@ -1034,9 +1034,14 @@ SETTING_TEXT_FIELDS = ("name", "birthday", "gender", "filter_gender", "target_id
 def _load_onboarding_settings() -> dict:
     try:
         data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
+    if isinstance(data.get("cities"), list):
+        names = (canonical_city_name(name) for name in data["cities"] if isinstance(name, str))
+        data["cities"] = list(dict.fromkeys(names))
+    return data
 
 def _write_json(path: Path, data: dict | list) -> None:
     temp = None
@@ -1082,6 +1087,59 @@ ACCOUNT_BLOCKED_MESSAGE = "Анкета заблокирована."
 ACCOUNT_MODERATION_CHECK_INTERVAL = 600
 ACCOUNT_MODERATION_CHECKS: dict[str, tuple[int, float]] = {}
 ACCOUNT_MODERATION_LOCKS = {}
+
+
+def _preset_number_owner(account: dict) -> str | None:
+    return account.get("preset") or account.get("previous_preset")
+
+
+def _assign_preset_numbers(accounts: dict[str, dict]) -> bool:
+    used: dict[str, set[int]] = {}
+    unnumbered = []
+    # Preserve the order previously shown by /api/accounts for existing presets.
+    for label in sorted(accounts):
+        account = accounts[label]
+        preset = _preset_number_owner(account)
+        if not isinstance(preset, str) or not preset:
+            continue
+        numbers = used.setdefault(preset, set())
+        number = account.get("preset_number")
+        if type(number) is int and number > 0 and number not in numbers:
+            numbers.add(number)
+        else:
+            unnumbered.append((account, preset))
+
+    next_numbers = {preset: max(numbers, default=0) + 1 for preset, numbers in used.items()}
+    for account, preset in unnumbered:
+        account["preset_number"] = next_numbers[preset]
+        next_numbers[preset] += 1
+    return bool(unnumbered)
+
+
+def _add_preset_account(base_label: str, account: dict) -> str:
+    with ACCOUNTS_LOCK:
+        label = base_label
+        suffix = 2
+        while label in ACCOUNTS:
+            label = f"{base_label}_{suffix}"
+            suffix += 1
+        preset = account["preset"]
+        numbers = (other["preset_number"] for other in ACCOUNTS.values()
+                   if _preset_number_owner(other) == preset)
+        account["preset_number"] = max(numbers, default=0) + 1
+        ACCOUNTS[label] = account
+    return label
+
+
+def _remove_saved_account(label: str) -> bool:
+    with ACCOUNTS_LOCK:
+        if label not in ACCOUNTS:
+            return False
+        remaining = ACCOUNTS.copy()
+        del remaining[label]
+        _save_accounts(remaining)
+        del ACCOUNTS[label]
+    return True
 
 
 def _profile_moderation_status(profile: object) -> int | None:
@@ -1445,6 +1503,8 @@ def _remove_identical_account_rows() -> None:
 
 
 _remove_identical_account_rows()
+if _assign_preset_numbers(ACCOUNTS):
+    _save_accounts(ACCOUNTS)
 
 
 def _mark_messaged(chat_id: str, by: str, text: str, *, sent: dict | None = None) -> None:
@@ -1917,6 +1977,8 @@ button:disabled { opacity: .5; cursor: default; }
 .account-summary, .account-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .account-summary { margin-top: 8px; color: var(--muted); font-size: 13px; }
 .account-summary strong { color: var(--ink); font-weight: 600; }
+.preset-account-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 10px; }
+.preset-account-toolbar .account-summary { margin-top: 0; margin-inline-end: auto; }
 .account-status {
   display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px;
   border: 1px solid var(--line); border-radius: 99px; background: var(--field);
@@ -1988,6 +2050,10 @@ pre { max-height: 380px; padding: 14px; overflow: auto; border: 1px solid var(--
 .account-flag:has(input:checked) { color: var(--success); }
 .account-flag input { flex: none; width: 24px; height: 24px; margin: 0; accent-color: var(--success); }
 .account-flags .err { margin: 0; font-size: 13px; }
+.preset-account-flag { padding: 0; gap: 3px; }
+.preset-account-flag label { cursor: pointer; }
+.preset-account-flag label::before { content: none; }
+.preset-account-flag input { width: 15px; height: 15px; margin: 0; accent-color: var(--success); }
 .account-modal-tabs { display: flex; gap: 8px; margin-block: 12px 16px; }
 .account-modal-tabs [aria-pressed="true"], .chat-contact[aria-pressed="true"] {
   border-color: var(--quiet); background: var(--active); color: var(--ink);
@@ -2183,6 +2249,13 @@ function renderLiveAccountStats() {
     if (typeof stats.blocked === 'boolean') card.dataset.accountBlocked = String(stats.blocked);
     const name = card.querySelector('[data-account-name]');
     if (name && stats.display_name && name.textContent !== stats.display_name) name.textContent = stats.display_name;
+    const onboarding = card.querySelector('[data-preset-onboarding]');
+    if (onboarding && typeof stats.onboarded === 'boolean') {
+      onboarding.dataset.enabled = String(stats.onboarded);
+      const status = onboarding.querySelector('strong');
+      const text = onboardingStatusText(stats.onboarded);
+      if (status.textContent !== text) status.textContent = text;
+    }
   }
   for (const stat of document.querySelectorAll('[data-account-stat]')) {
     const label = stat.closest('[data-account-label]')?.dataset.accountLabel;
@@ -2190,6 +2263,7 @@ function renderLiveAccountStats() {
     const value = String(latestAccountStats[label][stat.dataset.accountStat] ?? 0);
     if (stat.textContent !== value) stat.textContent = value;
   }
+  if (typeof renderPresetTotals === 'function') renderPresetTotals();
 }
 
 async function refreshAccountStats() {
@@ -2837,14 +2911,20 @@ async function saveAccountFlag(label, checkbox){
       method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({[flag]:enabled})
     });
     if(!response.ok || !(await response.json()).ok) throw new Error();
-    if(typeof ACCOUNTS_CACHE!=='undefined' && Object.hasOwn(ACCOUNTS_CACHE, label)){
-      ACCOUNTS_CACHE[label][flag]=enabled;
+    const cache=typeof ACCOUNTS_CACHE==='undefined'?null:ACCOUNTS_CACHE;
+    for(const accounts of [window._ACCOUNTS, cache]){
+      if(accounts && Object.hasOwn(accounts, label)) accounts[label][flag]=enabled;
     }
-    for(const card of document.querySelectorAll('.acct-card[data-account-label]')){
-      if(card.dataset.accountLabel!==label) continue;
-      const status=card.querySelector('[data-account-flag="'+flag+'"]');
-      status.dataset.enabled=String(enabled);
-      status.querySelector('strong').textContent=accountStatusText(enabled);
+    for(const view of document.querySelectorAll('[data-account-label]')){
+      if(view.dataset.accountLabel!==label) continue;
+      const status=view.querySelector('[data-account-flag="'+flag+'"]');
+      if(status){
+        status.dataset.enabled=String(enabled);
+        const value=status.querySelector('strong');
+        if(value) value.textContent=accountStatusText(enabled);
+      }
+      const input=view.querySelector('.account-flags input[name="'+flag+'"]');
+      if(input) input.checked=enabled;
     }
   } catch {
     checkbox.checked=!enabled;
@@ -3197,7 +3277,7 @@ function renderCities(){
   const box = document.getElementById('cityChips');
   box.innerHTML = vis.map(c=>{
     const on = SELECTED_CITIES.has(c.name);
-    const pop = c.population>=1e6 ? (c.population/1e6).toFixed(1)+'M' : Math.round(c.population/1e3)+'k';
+    const pop = c.population.toLocaleString('ru-RU');
     const pointLabel = c.point_count === 1 ? '1 точка' : c.point_count < 5 ? c.point_count+' точки' : c.point_count+' точек';
     return '<label class="chip"><input type="checkbox" '+(on?'checked':'')+' onchange="toggleCity(\''+c.name.replace(/'/g,"\\'")+'\')"><span>'+c.name+' <span style="opacity:.7">'+pop+' · '+pointLabel+'</span></span></label>';
   }).join('');
@@ -3491,7 +3571,7 @@ CITY_ASSIGNMENT_LOCK = threading.Lock()
 
 
 def _city_points(city: str) -> list[dict]:
-    if city not in _CITY_BY_NAME:
+    if canonical_city_name(city) not in _CITY_BY_NAME:
         return []
     return [dict(name=name, lat=lat, lon=lon) for name, lat, lon in get_city_points(city)]
 
@@ -3500,7 +3580,7 @@ def _account_point_name(account: dict, city: str, points: list[dict]) -> str | N
     saved = account.get("city_point")
     if isinstance(saved, dict):
         coords = saved.get("lat"), saved.get("lon")
-    elif account.get("city") == city and city in _CITY_BY_NAME:
+    elif canonical_city_name(account.get("city") or "") == city and city in _CITY_BY_NAME:
         centre = _CITY_BY_NAME[city]
         coords = centre["lat"], centre["lon"]
     else:
@@ -4129,9 +4209,7 @@ def accounts_page():
         action = request.form.get("action")
         label = request.form.get("label", "").strip()
 
-        if action == "remove" and label in ACCOUNTS:
-            del ACCOUNTS[label]
-            _save_accounts(ACCOUNTS)
+        if action == "remove" and _remove_saved_account(label):
             tee(f"Аккаунт '{label}' удалён")
 
     return _render(PAGE_ACCOUNTS, "accounts", log_buf, error, f={})
@@ -4534,6 +4612,28 @@ def save_presets():
     return jsonify({"ok": True})
 
 
+@app.post("/api/presets/remove-blocked")
+def api_preset_remove_blocked():
+    data = request.get_json(silent=True)
+    preset = data.get("preset") if isinstance(data, dict) else None
+    if not isinstance(preset, str) or not preset:
+        return jsonify(ok=False, error="Укажи пресет."), 400
+
+    with ACCOUNTS_LOCK:
+        detached = {label: {**account, "preset": "", "previous_preset": preset}
+                    for label, account in ACCOUNTS.items()
+                    if account.get("preset") == preset and _account_is_blocked(account)}
+        if detached:
+            try:
+                _save_accounts({**ACCOUNTS, **detached})
+            except OSError:
+                return jsonify(ok=False, error="Не удалось сохранить список анкет."), 500
+            for label in detached:
+                ACCOUNTS[label].update(preset="", previous_preset=preset)
+
+    return jsonify(ok=True, removed=list(detached))
+
+
 @app.route("/preset-register", methods=["POST"])
 def preset_register():
     """Зарегать анкету через VK токен, вернуть JWT + user info."""
@@ -4701,7 +4801,53 @@ function loadAccountsCache(cb){
 }
 
 function accountsForPreset(name){
-  return Object.entries(ACCOUNTS_CACHE).filter(([label,a])=>a.preset===name);
+  return Object.entries(ACCOUNTS_CACHE).filter(([,account])=>account.preset===name)
+    .sort((left,right)=>left[1].preset_number-right[1].preset_number);
+}
+
+const presetCountFormat = new Intl.NumberFormat('ru-RU');
+
+function renderPresetTotals(){
+  if(!OPEN_PRESET) return;
+  const accounts=accountsForPreset(OPEN_PRESET);
+  for(const output of document.querySelectorAll('#presetDetail [data-preset-total]')){
+    const key=output.dataset.presetTotal;
+    const count=accounts.reduce((sum,[label,account])=>{
+      const value=Number(latestAccountStats[label]?.[key] ?? account[key]);
+      return sum+(Number.isSafeInteger(value) && value>=0 ? value : 0);
+    },0);
+    const text=presetCountFormat.format(count);
+    if(output.textContent!==text) output.textContent=text;
+  }
+}
+
+async function removeBlockedPresetAccounts(button){
+  const preset=OPEN_PRESET;
+  if(!preset || !confirm('Удалить заблокированные анкеты из этого пресета?')) return;
+  const status=document.getElementById('removeBlockedStatus');
+  button.disabled=true;
+  status.textContent='Обновляю список…';
+  try {
+    const response=await fetch('/api/presets/remove-blocked',{
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({preset})
+    });
+    const data=await response.json();
+    if(!response.ok || !data.ok) throw new Error(data.error || 'Не удалось обновить список.');
+    for(const label of data.removed){
+      for(const accounts of [ACCOUNTS_CACHE, window._ACCOUNTS]){
+        if(accounts?.[label]?.preset===preset) accounts[label].preset='';
+      }
+    }
+    renderPresets();
+    if(OPEN_PRESET===preset){
+      document.getElementById('removeBlockedStatus').textContent=data.removed.length
+        ?'Удалено из пресета '+data.removed.length+'.':'Заблокированных анкет нет.';
+    }
+  } catch(error) {
+    status.textContent=error.message;
+  } finally {
+    button.disabled=false;
+  }
 }
 
 function renderAccountStatus(flag, label, enabled){
@@ -4866,24 +5012,38 @@ function renderPresetDetail(){
     +'</div>';
 
   html+='<h4 style="margin-top:16px">Анкеты этого пресета ('+accs.length+')</h4>';
+  html+='<div class="preset-account-toolbar">'
+    +'<div class="account-summary" aria-label="Статистика пресета">'
+    +'<span>Всего лайков <strong data-preset-total="likes_done">0</strong></span>'
+    +'<span>Всего дизлайков <strong data-preset-total="dislikes_done">0</strong></span>'
+    +'<span>Отправлено сообщений <strong data-preset-total="messages_sent">0</strong></span></div>'
+    +'<button type="button" class="copy-btn danger" onclick="removeBlockedPresetAccounts(this)"'
+    +(accs.length?'':' disabled')+'>Удалить заблокированные</button>'
+    +'<span id="removeBlockedStatus" class="hint" role="status"></span></div>';
   if(!accs.length){
     html+='<p class="hint">Пока ни одной анкеты. Нажми «Зарегать ещё» выше.</p>';
   }
-  for(const [index,[label,a]] of accs.entries()){
+  for(const [label,a] of accs){
+    const onboarded=a.onboarded===true;
     const jwt=a.jwt||'';
     const preview=jwt.length>61?jwt.slice(0,60)+'…':jwt;
     html+='<div class="acct-card" data-account-label="'+esc(label)+'" data-account-blocked="'+(a.moderation_status===3)+'"'
       +(a.dead && a.moderation_status!==3?' style="opacity:.55"':'')
       +' onclick="openAccountModal(this.dataset.accountLabel)">'
       +'<div class="info"><button class="account-title" type="button" aria-haspopup="dialog">'
-      +'<span class="account-number">№ '+(index+1)+' · </span>'
+      +'<span class="account-number">№ '+esc(a.preset_number)+' · </span>'
       +'<span data-account-name>'+esc(a.display_name||a.name||a.preset||'Аккаунт')+'</span></button>'
       +'<div class="hint" data-account-location'+(a.city?'':' hidden')+' onclick="if(event.target.closest(\'a\'))event.stopPropagation()">'+accountLocation(a)+'</div>'
       +'<div class="account-summary">'
       +'<span>Лайки <strong data-account-stat="likes_done">'+esc(a.likes_done||'0')+'</strong></span>'
       +'<span>Дизлайки <strong data-account-stat="dislikes_done">'+esc(a.dislikes_done||'0')+'</strong></span>'
       +'<span>Отправлено сообщений <strong data-account-stat="messages_sent">'+esc(a.messages_sent||'0')+'</strong></span>'
-      +renderAccountStatus('verified', 'Верификация', a.verified)
+      +'<span class="account-status" data-preset-onboarding data-enabled="'+onboarded+'">Онбординг <strong>'+onboardingStatusText(onboarded)+'</strong></span>'
+      +'<div class="account-flags preset-account-flag" onclick="event.stopPropagation()">'
+      +'<label class="account-status" data-account-flag="verified" data-enabled="'+Boolean(a.verified)+'" title="Ручная отметка верификации">'
+      +'<input type="checkbox" name="verified" '+(a.verified?'checked ':'')
+      +'onchange="saveAccountFlag(this.closest(\'.acct-card\').dataset.accountLabel,this)">Верификация</label>'
+      +'<p class="err" role="status" hidden></p></div>'
       +renderAccountStatus('premium', 'Премиум', a.premium)
       +'<span class="account-status account-status--blocked">Заблокирован</span>'
       +'</div>'+(jwt?'<span class="jwt">JWT: '+esc(preview)+'</span>':'')+'</div>'
@@ -5231,14 +5391,7 @@ def api_bulk_register():
             results.append(result)
             continue
 
-        # уникальный label: предпочитаем user_id, иначе счётчик
-        label = f"{label_prefix}_{r.get('user_id') or uuid.uuid4().hex[:8]}"
-        n = 2
-        base_label = label
-        while label in ACCOUNTS:
-            label = f"{base_label}_{n}"
-            n += 1
-        ACCOUNTS[label] = {
+        label = _add_preset_account(f"{label_prefix}_{r.get('user_id') or uuid.uuid4().hex[:8]}", {
             "vk_token": token,
             "vk_id": entry.get("id", ""),
             "vk_pass": entry.get("pass", ""),
@@ -5253,7 +5406,7 @@ def api_bulk_register():
             "likes_done": 0,
             "dislikes_done": 0,
             "messages_sent": 0,
-        }
+        })
         entry["used"] = True
         entry["user_id"] = r.get("user_id", "")
         entry["name"] = r.get("name", "")
@@ -5341,13 +5494,7 @@ def api_accounts_quick_add():
                 _remember_account_blocked(*known)
             results.append(_saved_account_result(known))
             continue
-        label = f"{preset}_{r.get('user_id') or uuid.uuid4().hex[:8]}"
-        n = 2
-        base_label = label
-        while label in ACCOUNTS:
-            label = f"{base_label}_{n}"
-            n += 1
-        ACCOUNTS[label] = {
+        label = _add_preset_account(f"{preset}_{r.get('user_id') or uuid.uuid4().hex[:8]}", {
             "vk_token": token,
             "vk_id": "",
             "vk_pass": "",
@@ -5364,7 +5511,7 @@ def api_accounts_quick_add():
             "likes_done": 0,
             "dislikes_done": 0,
             "messages_sent": 0,
-        }
+        })
         added += 1
         results.append({"ok": True, "label": label, "name": r.get("name", ""), "user_id": r.get("user_id", "")})
 
@@ -5410,7 +5557,8 @@ def settings_cities_save():
     names = data.get("cities", [])
     if not isinstance(names, list):
         return jsonify({"ok": False, "error": "cities должен быть списком"})
-    valid = [n for n in names if n in _CITY_BY_NAME]
+    normalized = (canonical_city_name(name) for name in names if isinstance(name, str))
+    valid = list(dict.fromkeys(name for name in normalized if name in _CITY_BY_NAME))
     s = _load_onboarding_settings()
     s["cities"] = valid
     _save_onboarding_settings(s)
@@ -5634,7 +5782,8 @@ def api_accounts_stats():
     with ACCOUNTS_LOCK:
         stats = {
             label: {**{key: acc.get(key) or 0 for key in ACCOUNT_STAT_FIELDS},
-                    "blocked": _account_is_blocked(acc), "display_name": _account_display_name(acc)}
+                    "blocked": _account_is_blocked(acc), "display_name": _account_display_name(acc),
+                    "onboarded": acc.get("onboarded") is True}
             for label, acc in ACCOUNTS.copy().items()
         }
     response = jsonify(stats)
@@ -5683,10 +5832,12 @@ def api_accounts_add():
                 moderation_status = _profile_moderation_status(me)
         except Exception:
             pass
-        ACCOUNTS[label] = {"vk_token": vk_token, "jwt": jwt_token,
-                           "user_id": user_id, "name": user_name, "profile_name": _profile_name(user_name),
-                           "moderation_status": moderation_status}
-        _save_accounts(ACCOUNTS)
+        account = {"vk_token": vk_token, "jwt": jwt_token,
+                   "user_id": user_id, "name": user_name, "profile_name": _profile_name(user_name),
+                   "moderation_status": moderation_status}
+        with ACCOUNTS_LOCK:
+            _save_accounts({**ACCOUNTS, label: account})
+            ACCOUNTS[label] = account
         return jsonify({"ok": True, "jwt": jwt_token, "user_id": user_id, "name": user_name})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)})
@@ -5694,9 +5845,7 @@ def api_accounts_add():
 
 @app.route("/api/accounts/<label>", methods=["DELETE"])
 def api_accounts_remove(label):
-    if label in ACCOUNTS:
-        del ACCOUNTS[label]
-        _save_accounts(ACCOUNTS)
+    _remove_saved_account(label)
     return jsonify({"ok": True})
 
 
@@ -5723,7 +5872,7 @@ def api_save_archived_profile_name():
 def _read_account_city(account: dict) -> str:
     city = account.get("city")
     if isinstance(city, str) and city.strip():
-        return city.strip()
+        return canonical_city_name(city.strip())
     token = account.get("jwt")
     if not isinstance(token, str) or not token:
         return ""
@@ -5848,15 +5997,24 @@ def api_account_location():
 def api_accounts_set_flags(label):
     """Ручные флаги статуса анкеты. JSON: {verified?: bool, premium?: bool}.
     Ни на что в логике лайканья не влияют — чисто отображение/учёт."""
-    if label not in ACCOUNTS:
-        return jsonify({"ok": False, "error": "аккаунт не найден"})
-    data = request.get_json(force=True)
-    if "verified" in data:
-        ACCOUNTS[label]["verified"] = bool(data["verified"])
-    if "premium" in data:
-        ACCOUNTS[label]["premium"] = bool(data["premium"])
-    _save_accounts(ACCOUNTS)
-    return jsonify({"ok": True})
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error="Укажи статус анкеты."), 400
+    updates = {key: data[key] for key in ("verified", "premium") if key in data}
+    if any(type(value) is not bool for value in updates.values()):
+        return jsonify(ok=False, error="Ожидалось значение true или false."), 400
+
+    with ACCOUNTS_LOCK:
+        account = ACCOUNTS.get(label)
+        if account is None:
+            return jsonify(ok=False, error="Аккаунт не найден."), 404
+        try:
+            _save_accounts({**ACCOUNTS, label: {**account, **updates}})
+        except OSError:
+            return jsonify(ok=False, error="Не удалось сохранить статус анкеты."), 500
+        account.update(updates)
+
+    return jsonify(ok=True)
 
 
 @app.route("/api/accounts/onboarding-status", methods=["POST"])
@@ -6130,12 +6288,11 @@ LIKE_JOBS: dict[str, dict] = {}  # preset -> {"running","stop_event","log","acco
 
 
 def _preset_job_accounts(preset: str) -> tuple[list[tuple[str, int]], list[str], list[str]]:
-    accounts = {label: acc for label, acc in ACCOUNTS.copy().items() if acc.get("preset") == preset}
-    # Карточки на /presets нумеруются в порядке ключей отсортированного JSON из /api/accounts.
-    numbers = {label: number for number, label in enumerate(sorted(accounts), start=1)}
+    with ACCOUNTS_LOCK:
+        accounts = [(label, acc.copy()) for label, acc in ACCOUNTS.items() if acc.get("preset") == preset]
     active, dead, blocked = [], [], []
-    for label, acc in accounts.items():
-        number = numbers[label]
+    for label, acc in accounts:
+        number = acc["preset_number"]
         if _account_is_blocked(acc):
             blocked.append(f"№{number}")
         elif acc.get("dead"):
