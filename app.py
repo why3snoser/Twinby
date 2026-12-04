@@ -1091,6 +1091,7 @@ ACCOUNT_BLOCKED_MESSAGE = "Анкета заблокирована."
 ACCOUNT_MODERATION_CHECK_INTERVAL = 600
 ACCOUNT_MODERATION_CHECKS: dict[str, tuple[int, float]] = {}
 ACCOUNT_MODERATION_LOCKS = {}
+ACCOUNT_REFRESH_LOCKS = {}
 
 
 def _preset_number_owner(account: dict) -> str | None:
@@ -1512,7 +1513,7 @@ def _backfill_messaged_recipients(recipients: dict[str, str]) -> None:
             MESSAGED_RECIPIENTS.update(entry["recipient_id"] for entry in updates.values())
 
 
-def _register_vk_token(vk_token: str, proxy: str = "") -> dict:
+def _register_vk_token(vk_token: str, proxy: str = "", *, raise_connection_error: bool = False) -> dict:
     """Обменивает один VK access token на Twinby JWT через уже подтверждённый
     рабочим путь /api/auth/v2/oauth/by-token (этот конкретный инструмент его
     использует для токенов, уже полученных иначе — не путать с отдельным
@@ -1555,6 +1556,8 @@ def _register_vk_token(vk_token: str, proxy: str = "") -> dict:
             except Exception:
                 pass
     except Exception as e:
+        if raise_connection_error and isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+            raise
         return {"ok": False, "error": f"сетевая ошибка: {e}"}
 
     return {"ok": True, "jwt": jwt_token, "user_id": user_id, "name": user_name,
@@ -5320,6 +5323,7 @@ function renderPresetJob(kind, state){
       const lastPoll = accounts.map(account => account.last_poll_at).filter(Boolean).sort().pop();
       status = 'работают ' + (active.length - retrying.length) + ' из ' + accounts.length;
       if (retrying.length) status += ' · ждут повтора: ' + retrying.length;
+      if (active.length < accounts.length) status += ' · остановлено ' + (accounts.length - active.length);
       if (lastPoll) status += ' · последний опрос: ' + new Date(lastPoll).toLocaleTimeString();
     } else if (!state.running && accounts.length === 1 && accounts[0].stopped_reason) {
       status += ' · ' + accounts[0].stopped_reason;
@@ -5327,24 +5331,31 @@ function renderPresetJob(kind, state){
     if (state.unavailable) status = 'статус рассылки недоступен';
     for (const indicator of document.querySelectorAll('#presetDetail [data-broadcast-progress]')) {
       const label = indicator.closest('[data-account-label]').dataset.accountLabel;
-      const sent = state.accounts?.[label]?.sent;
-      indicator.hidden = !Number.isSafeInteger(sent);
-      if (!indicator.hidden) indicator.textContent = 'Сообщений за запуск ' + presetCountFormat.format(sent);
+      const account = state.accounts?.[label];
+      indicator.hidden = !Number.isSafeInteger(account?.sent);
+      if (indicator.hidden) continue;
+      const reason = account.stopped_reason || account.last_error || '';
+      indicator.textContent = 'Сообщений за запуск ' + presetCountFormat.format(account.sent)
+        + (account.state === 'stopped' && reason ? ' · ' + reason : '');
+      indicator.title = reason;
     }
   } else {
     if (state.running && accounts.some(account => account.state)) {
       const working = accounts.filter(account => account.state === 'polling' || account.state === 'liking').length;
       const waiting = accounts.filter(account => account.state === 'waiting_feed' || account.state === 'retrying').length;
       const limited = accounts.filter(account => account.state === 'waiting_limit').length;
+      const stopped = accounts.filter(account => account.state === 'stopped').length;
       status = 'работают ' + working + ' из ' + accounts.length;
       if (waiting) status += ' · ждут проверки ' + waiting;
       if (limited) status += ' · на лимите ' + limited;
+      if (stopped) status += ' · остановлено ' + stopped;
     }
     if (state.unavailable) status = 'статус лайков недоступен';
     for (const indicator of document.querySelectorAll('#presetDetail [data-like-progress]')) {
       const label = indicator.closest('[data-account-label]').dataset.accountLabel;
       const account = state.accounts?.[label];
-      const activity = likeAccountStates[account?.state];
+      const activity = account?.state === 'stopped' && account.stopped_reason
+        ? account.stopped_reason : likeAccountStates[account?.state];
       indicator.hidden = !activity;
       if (!activity) continue;
       const next = account.next_check_at ? ' до ' + new Date(account.next_check_at).toLocaleTimeString() : '';
@@ -6501,43 +6512,48 @@ def _mark_account_dead(label: str, reason: str, tee) -> None:
     tee(f"аккаунт помечен как мёртвый (больше не будет пытаться): {reason}")
 
 
-def _refresh_account_jwt(label: str, tee) -> bool:
-    """На 401 TOKEN_EXPIRED пробуем повторно обменять УЖЕ сохранённый VK-токен
-    этого аккаунта на новый Twinby JWT через тот же подтверждённый путь
-    _register_vk_token (тот самый by-token обмен, что и при регистрации).
-    НЕ ПРОВЕРЕНО живьём, что Twinby вообще разрешает повторный обмен одного и
-    того же VK-токена — это предположение, а не подтверждённый факт. Если он
-    не сработает, вернётся ok=False и лог покажет точную причину. Если отказ
-    — это подтверждённый 4xx именно от Twinby (а не сетевой сбой), аккаунт
-    помечается "мёртвым" (_mark_account_dead), чтобы Лайкать/Рассылка больше
-    не тратили на него время при следующих запусках."""
-    acc = ACCOUNTS.get(label)
-    if acc and _account_is_blocked(acc):
-        return False
-    if not acc or not acc.get("vk_token"):
-        tee("обновить JWT нечем — нет сохранённого vk_token")
-        return False
-    previous_name, previous_token = acc.get("profile_name"), acc.get("jwt")
-    r = _register_vk_token(acc["vk_token"], proxy=acc.get("proxy", ""))
-    if not r.get("ok"):
-        err = r.get("error") or ""
-        tee(f"не удалось обновить JWT повторным VK-обменом: {err}")
-        if _is_auth_rejected_error(err):
-            _mark_account_dead(label, err, tee)
-        return False
-    _record_account_profile(label, acc, previous_token, {
-        "id": r.get("user_id"), "name": r.get("name"), "moderationStatus": r.get("moderation_status"),
-    }, previous_name)
-    if _account_is_blocked(acc) or r.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED:
-        tee(ACCOUNT_BLOCKED_MESSAGE)
-        return False
-    acc["jwt"] = r["jwt"]
-    _save_accounts(ACCOUNTS)
-    tee("JWT обновлён (повторный обмен сохранённого VK-токена)")
-    return True
+def _refresh_account_jwt(label: str, tee, *, expected_token: str | None = None,
+                         raise_connection_error: bool = False) -> bool:
+    """Обменивает сохранённый VK-токен после истечения JWT."""
+    with ACCOUNTS_LOCK:
+        lock = ACCOUNT_REFRESH_LOCKS.setdefault(label, threading.Lock())
+    with lock:
+        acc = ACCOUNTS.get(label)
+        if acc and (_account_is_blocked(acc) or (expected_token is not None and acc.get("dead"))):
+            return False
+        previous_token = acc.get("jwt") if acc else None
+        if expected_token is not None and previous_token and previous_token != expected_token:
+            return True
+        if not acc or not acc.get("vk_token"):
+            tee("обновить JWT нечем — нет сохранённого vk_token")
+            return False
+        previous_name = acc.get("profile_name")
+        r = _register_vk_token(acc["vk_token"], proxy=acc.get("proxy", ""),
+                               raise_connection_error=raise_connection_error)
+        with ACCOUNTS_LOCK:
+            if ACCOUNTS.get(label) is not acc or _account_is_blocked(acc):
+                return False
+            if acc.get("jwt") != previous_token:
+                return bool(acc.get("jwt"))
+            if not r.get("ok"):
+                err = r.get("error") or ""
+                tee(f"не удалось обновить JWT повторным VK-обменом: {err}")
+                if _is_auth_rejected_error(err):
+                    _mark_account_dead(label, err, tee)
+                return False
+            _record_account_profile(label, acc, previous_token, {
+                "id": r.get("user_id"), "name": r.get("name"), "moderationStatus": r.get("moderation_status"),
+            }, previous_name)
+            if _account_is_blocked(acc) or r.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED:
+                tee(ACCOUNT_BLOCKED_MESSAGE)
+                return False
+            _save_accounts({**ACCOUNTS, label: {**acc, "jwt": r["jwt"]}})
+            acc["jwt"] = r["jwt"]
+        tee("JWT обновлён (повторный обмен сохранённого VK-токена)")
+        return True
 
 
-def _like_error_payload(error: _WebClientResponseError) -> dict:
+def _web_error_payload(error: _WebClientResponseError) -> dict:
     try:
         payload = error.response.json()
     except ValueError:
@@ -6545,10 +6561,22 @@ def _like_error_payload(error: _WebClientResponseError) -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
+def _preset_access_stop_reason(error: _WebClientResponseError) -> str:
+    if error.status_code != 403:
+        return ""
+    code = _web_error_payload(error).get("code")
+    if isinstance(code, str):
+        return {
+            "user_inactive": "Анкета неактивна в Twinby",
+            "verification_required": "Twinby требует верификацию",
+        }.get(code.casefold(), "")
+    return ""
+
+
 def _like_limit_delay(error: _WebClientResponseError) -> int | None:
     if error.status_code not in (403, 429):
         return None
-    payload = _like_error_payload(error)
+    payload = _web_error_payload(error)
 
     messages = (payload.get("Message"), payload.get("message"))
     if error.status_code == 403 and not any(
@@ -6597,7 +6625,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                 "stopped_reason": "нет JWT"}
     preset = acc.get("preset")
     proxy = acc.get("proxy", "")
-    c = _PresetClient(acc["jwt"], proxy, stop_event, tee)
+    jwt = acc["jwt"]
+    c = _PresetClient(jwt, proxy, stop_event, tee)
 
     liked = skipped = errors = rounds = 0
     handled_candidates: set[str] = set()
@@ -6639,10 +6668,12 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                     or acc.get("preset") != preset):
                 stopped_reason = "аккаунт удалён или недоступен"
                 break
-            if acc.get("proxy", "") != proxy:
-                proxy = acc.get("proxy", "")
-                c.reconfigure(acc["jwt"], proxy)
-                tee("Прокси обновлён перед проверкой ленты.")
+            next_proxy, next_token = acc.get("proxy", ""), acc["jwt"]
+            if next_proxy != proxy or next_token != jwt:
+                c.reconfigure(next_token, next_proxy)
+                if next_proxy != proxy:
+                    tee("Прокси обновлён перед проверкой ленты.")
+                proxy, jwt = next_proxy, next_token
             if c.run(_check_account_blocked, label, acc):
                 stopped_reason = ACCOUNT_BLOCKED_MESSAGE
                 break
@@ -6692,7 +6723,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                         try:
                             c.call("POST", DATING_ACTION_PATH, json={"user": candidate_id, "type": 0})
                         except _WebClientResponseError as exc:
-                            payload = _like_error_payload(exc) if exc.status_code in (400, 403) else {}
+                            payload = _web_error_payload(exc) if exc.status_code in (400, 403) else {}
                             if exc.status_code == 400 and any(
                                 isinstance(message, str) and message.strip().casefold() == "conflict"
                                 for message in (payload.get("Message"), payload.get("message"))
@@ -6755,9 +6786,22 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                 conflict_streak = 0
                 status = exc.status_code if isinstance(exc, _WebClientResponseError) else None
                 if status == 401 and _is_token_expired_error(str(exc)):
-                    if not refresh_attempted and c.run(_refresh_account_jwt, label, tee):
+                    try:
+                        refreshed = not refresh_attempted and c.run(
+                            _refresh_account_jwt, label, tee, expected_token=jwt, raise_connection_error=True,
+                        )
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as refresh_error:
+                        errors += 1
+                        delay = retry_delay
+                        retry_delay = min(retry_delay * 2, LIKE_NETWORK_RETRY_MAX_SEC)
+                        reason = f"Сбой (обновление JWT): {type(refresh_error).__name__}: {str(refresh_error)[:150]}"
+                        if wait_for_check("retrying", reason, delay):
+                            break
+                        continue
+                    if refreshed:
                         refresh_attempted = True
-                        c.reconfigure(acc["jwt"], proxy)
+                        jwt = acc["jwt"]
+                        c.reconfigure(jwt, proxy)
                         continue
                     stopped_reason = ACCOUNT_BLOCKED_MESSAGE if _account_is_blocked(acc) else "токен истёк, обновить не удалось"
                     break
@@ -6771,7 +6815,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                 errors += 1
                 owner_timeout = False
                 if status == 400 and operation == "отправка лайка":
-                    payload = _like_error_payload(exc)
+                    payload = _web_error_payload(exc)
                     message = payload.get("Message") or payload.get("message")
                     owner_timeout = (
                         isinstance(message, str)
@@ -6779,7 +6823,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                         and "context deadline exceeded" in message
                     )
                 if status is not None and status != 408 and status < 500 and not owner_timeout:
-                    stopped_reason = f"ошибка ({operation}): {exc}"
+                    reason = _preset_access_stop_reason(exc)
+                    stopped_reason = reason or f"ошибка ({operation}): {exc}"
                     break
                 delay = retry_delay
                 retry_delay = min(retry_delay * 2, LIKE_NETWORK_RETRY_MAX_SEC)
@@ -6992,6 +7037,7 @@ BROADCAST_JOBS: dict[str, dict] = {}  # preset -> {"running","stop_event","log",
 BROADCAST_PENDING_FILE = DATA_DIR / "broadcast_pending.json"
 BROADCAST_PENDING_LOCK = threading.RLock()
 BROADCAST_ACTIVE_CHATS: set[str] = set()
+BROADCAST_BUSINESS_CHATS: set[str] = set()
 
 
 def _load_broadcast_pending() -> dict:
@@ -7016,6 +7062,8 @@ def _queue_broadcast_chats(label: str, user_id: str, chats: dict) -> dict:
         _backfill_messaged_recipients(recipients)
         updates = {}
         for chat_id, chat in chats.items():
+            if chat_id in BROADCAST_BUSINESS_CHATS:
+                continue
             recipient_id = recipients.get(chat_id, "")
             entry = BROADCAST_PENDING.get(chat_id)
             if entry is None and not _was_messaged(chat_id, recipient_id):
@@ -7308,12 +7356,13 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                     or acc.get("preset") != preset):
                 stopped_reason = "аккаунт удалён или недоступен"
                 break
-            next_proxy = acc.get("proxy", "")
-            if next_proxy != proxy:
-                proxy = next_proxy
-                c.reconfigure(jwt, proxy)
+            next_proxy, next_token = acc.get("proxy", ""), acc["jwt"]
+            if next_proxy != proxy or next_token != jwt:
+                c.reconfigure(next_token, next_proxy)
+                if next_proxy != proxy:
+                    tee("Прокси обновлён, продолжаю опрос.")
+                proxy, jwt = next_proxy, next_token
                 retry_delay = BROADCAST_POLL_SEC
-                tee("Прокси обновлён, продолжаю опрос.")
             if c.run(_check_account_blocked, label, acc):
                 stopped_reason = ACCOUNT_BLOCKED_MESSAGE
                 break
@@ -7420,6 +7469,15 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                                 request_chat("POST", path, json={"id": message_id, "text": text, "attaches": []})
                         except (_WebClientResponseError, httpx.RequestError, ValueError) as exc:
                             status = exc.status_code if isinstance(exc, _WebClientResponseError) else None
+                            if status == 405 and operation == f"отправка в чат {chat_id}":
+                                detail = _web_error_payload(exc).get("detail")
+                                if isinstance(detail, str) and detail.strip().casefold() == "creating messages in business chat is forbidden":
+                                    with BROADCAST_PENDING_LOCK:
+                                        _save_broadcast_pending(chat_id, None)
+                                        BROADCAST_BUSINESS_CHATS.add(chat_id)
+                                    errors += 1
+                                    tee(f"Бизнес-чат {chat_id} пропущен. Twinby запрещает отправку.")
+                                    continue
                             if status in (404, 410):
                                 if not entry.get("message_id"):
                                     _save_broadcast_pending(chat_id, None)
@@ -7460,21 +7518,28 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                 if status == 401:
                     expired = _is_token_expired_error(str(exc))
                     token_changed = acc["jwt"] != jwt
-                    if not refresh_attempted and (token_changed or (expired and c.run(_refresh_account_jwt, label, tee))):
-                        refresh_attempted = True
-                        jwt = acc["jwt"]
-                        c.reconfigure(jwt, proxy)
-                        continue
-                    errors += 1
-                    stopped_reason = "токен истёк, обновить не удалось" if expired else reason
-                    if _account_is_blocked(acc):
-                        stopped_reason = ACCOUNT_BLOCKED_MESSAGE
-                    break
-                if status == 429:
+                    try:
+                        refreshed = not refresh_attempted and (token_changed or (expired and c.run(
+                            _refresh_account_jwt, label, tee, expected_token=jwt, raise_connection_error=True,
+                        )))
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as refresh_error:
+                        reason = describe_error("обновление JWT", refresh_error)
+                    else:
+                        if refreshed:
+                            refresh_attempted = True
+                            jwt = acc["jwt"]
+                            c.reconfigure(jwt, proxy)
+                            continue
+                        errors += 1
+                        stopped_reason = "токен истёк, обновить не удалось" if expired else reason
+                        if _account_is_blocked(acc):
+                            stopped_reason = ACCOUNT_BLOCKED_MESSAGE
+                        break
+                elif status == 429:
                     delay = LIKE_COOLDOWN_SEC
                 elif status is not None and 400 <= status < 500 and status != 408:
                     errors += 1
-                    stopped_reason = reason
+                    stopped_reason = _preset_access_stop_reason(exc) or reason
                     break
                 if retry_reason:
                     tee(retry_reason)
