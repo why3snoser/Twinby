@@ -1027,7 +1027,8 @@ SETTINGS_FILE = DATA_DIR / "onboarding_settings.json"
 # рабочим в этом инструменте (AUTH_VK_PATH ниже).
 VK_POOL_FILE = DATA_DIR / "vk_pool.json"
 
-SETTING_TEXT_FIELDS = ("name", "birthday", "gender", "target_id", "interview_id", "about", "height",
+FEED_GENDERS = {"n": "Мужчины и женщины", "f": "Только женщины", "m": "Только мужчины"}
+SETTING_TEXT_FIELDS = ("name", "birthday", "gender", "filter_gender", "target_id", "interview_id", "about", "height",
                       "city_id", "city_name", "religion_id", "education", "children", "alcohol", "smoking")
 
 def _load_onboarding_settings() -> dict:
@@ -3367,6 +3368,13 @@ document.addEventListener('DOMContentLoaded',()=>{loadPhotoPool();loadVideoPool(
     <label class="l">О себе</label><textarea name="about">{{ f.about }}</textarea>
     <label class="l">Рост, см</label><input type="number" name="height" min="50" max="250" value="{{ f.height }}">
   </fieldset>
+  <fieldset><legend>Кого искать</legend>
+    <div class="chips">
+      {% for value, label in feed_genders.items() %}
+      <label class="chip"><input type="radio" name="filter_gender" value="{{ value }}" required {{ 'checked' if f.filter_gender==value }}><span>{{ label }}</span></label>
+      {% endfor %}
+    </div>
+  </fieldset>
   <fieldset><legend>Онбординг</legend>
     <label class="l">Target ID</label><input type="text" name="target_id" value="{{ f.target_id }}">
     <label class="l">Interview ID</label><input type="text" name="interview_id" value="{{ f.interview_id }}">
@@ -3447,8 +3455,15 @@ DEFAULTS = dict(token="", profile_only=False, name="", birthday="", gender="m",
                 about="", height="", city_id="", city_name="", latitude="", longitude="", religion_id="",
                 education="", children="", alcohol="", smoking="",
                 language=[], interest=[], cities=[], zodiac=True, zodiac_touch=False, dry_run=False,
-                action_user_id="", fetch_count=10,
-                distance=100, min_age=18, max_age=35, filter_gender="f")
+                action_user_id="", fetch_count=10, filter_gender="")
+
+
+def _default_feed_filter(settings: dict) -> dict:
+    values = tw.FILTER_DEFAULT.copy()
+    gender = settings.get("filter_gender")
+    if isinstance(gender, str) and gender in FEED_GENDERS:
+        values["gender"] = gender
+    return values
 
 
 def resolve_by_ids(wanted: list[str], items: list[dict], what: str) -> list[dict]:
@@ -3724,7 +3739,6 @@ def _run_full_onboarding(c, settings: dict, tee, *, preset: str, label: str, fee
     c.call("PATCH", tw.API["me"], json={"name": name, "language": "RU"})
     c.call("PATCH", tw.API["me"], json={"birthday": birthday_iso})
     c.call("PATCH", tw.API["me"], json={"onboardingStep": 1})
-    c.call("PATCH", tw.API["filter"], json={**tw.FILTER_DEFAULT, **feed_filter})
     c.call("PATCH", tw.API["me"], json={"gender": gender})
     c.call("PATCH", tw.API["me"], json={"onboardingStep": 2})
     c.call("PATCH", tw.API["me"], json={"onboardingStep": 3})
@@ -3743,7 +3757,7 @@ def _run_full_onboarding(c, settings: dict, tee, *, preset: str, label: str, fee
     if not isinstance(qs, list) or not qs:
         return {"ok": False, "error": "Пустой список вопросов интервью (проверь interview_id в Настройках)."}
     c.call("POST", tw.API["answers"], json={"test": [{"question": q["id"], "answer": 4} for q in qs]})
-    c.call("PATCH", tw.API["me"], json={"onboardingCompleted": True})
+    _finish_onboarding(c, {**_default_feed_filter(settings), **feed_filter}, tee)
 
     profile_settings = {**settings, "city_id": ""} if city else settings
     fill_profile(c, _DictForm(profile_settings), tee)
@@ -3752,6 +3766,16 @@ def _run_full_onboarding(c, settings: dict, tee, *, preset: str, label: str, fee
     tee("  видео-верификация: " + ("пройдена" if video_ok else "не пройдена/пропущена (не критично)"))
 
     return {"ok": True, "video_verified": video_ok, "city": city}
+
+
+def _finish_onboarding(c, filter_body: dict, tee) -> None:
+    result = c.call("PATCH", tw.API["me"], json={"onboardingCompleted": True})
+    if isinstance(result, dict) and result.get("onboardingCompleted") is False:
+        raise RuntimeError("Twinby не подтвердил завершение онбординга.")
+    try:
+        c.call("PATCH", tw.API["filter"], json=filter_body)
+    except (_WebClientResponseError, httpx.RequestError, ValueError) as exc:
+        tee(f"  Ошибка применения фильтра ленты после онбординга. {exc}")
 
 
 def fill_profile(c, form, tee) -> None:
@@ -4046,10 +4070,10 @@ def _make_web_client(token: str, dry: bool, tee, proxy: str = ""):
             profile_request = saved and path == tw.API["me"]
             previous_name = saved[1].get("profile_name") if profile_request else None
             r = self.http.request(method, path, **kw)
-            if r.status_code >= 400:
+            if not r.is_success:
                 raise _WebClientResponseError(method, path, r)
             result = r.json() if r.content else {}
-            if profile_request and r.is_success:
+            if profile_request:
                 if method == "GET":
                     _record_account_profile(*saved, token, result, previous_name)
                 elif method == "PATCH":
@@ -4085,6 +4109,7 @@ def _render(template_str: str, tab: str, log_buf, error=None, **extra):
         template_str,
         religions=RELIGIONS, singles=singles,
         languages=LANGUAGES, groups=INTEREST_GROUPS,
+        feed_genders=FEED_GENDERS,
         hmin=HEIGHT_MIN, hmax=HEIGHT_MAX,
         accounts=ACCOUNTS, account_display_name=_account_display_name,
         **extra
@@ -4225,7 +4250,6 @@ def index():
             c.call("PATCH", tw.API["me"], json={"name": f["name"], "language": "RU"})
             c.call("PATCH", tw.API["me"], json={"birthday": birthday_iso})
             c.call("PATCH", tw.API["me"], json={"onboardingStep": 1})
-            c.call("PATCH", tw.API["filter"], json=tw.FILTER_DEFAULT)
             c.call("PATCH", tw.API["me"], json={"gender": f["gender"]})
             c.call("PATCH", tw.API["me"], json={"onboardingStep": 2})
             c.call("PATCH", tw.API["me"], json={"onboardingStep": 3})
@@ -4242,7 +4266,7 @@ def index():
                     raise RuntimeError("Пустой список вопросов интервью.")
                 c.call("POST", tw.API["answers"],
                        json={"test": [{"question": q["id"], "answer": 4} for q in qs]})
-            c.call("PATCH", tw.API["me"], json={"onboardingCompleted": True})
+            _finish_onboarding(c, _default_feed_filter(f), tee)
 
         fill_profile(c, form, tee)
         c._vflip = bool(form.get("vflip"))
@@ -4484,6 +4508,14 @@ def _preset_feed_filter(preset_cfg: dict) -> dict:
     return values
 
 
+def _preset_onboarding_filter(preset_cfg: dict) -> dict:
+    values = _preset_feed_filter(preset_cfg)
+    gender = preset_cfg.get("gender_filter")
+    if isinstance(gender, str) and gender in FEED_GENDERS:
+        values["gender"] = gender
+    return values
+
+
 @app.route("/api/presets", methods=["GET"])
 def get_presets():
     return jsonify(_load_presets())
@@ -4648,6 +4680,8 @@ PAGE_PRESETS = r"""
 <div id="presetLog" class="preset-log"></div>
 
 <script>
+const DEFAULT_FEED_FILTER={{ default_feed_filter|tojson }};
+const FEED_GENDER_OPTIONS={{ feed_genders.items()|list|tojson }};
 let PRESETS={};
 let ACCOUNTS_CACHE={};
 let OPEN_PRESET=null;
@@ -4792,22 +4826,21 @@ function renderPresetDetail(){
     +'</div></div>';
 
   const pcfg=PRESETS[OPEN_PRESET]||{};
-  const genderVal=pcfg.gender_filter||'n';
-  const feed=pcfg.feed_filter||{};
+  const genderVal=FEED_GENDER_OPTIONS.some(([value])=>value===pcfg.gender_filter)
+    ?pcfg.gender_filter:DEFAULT_FEED_FILTER.gender;
+  const feed=pcfg.feed_filter||DEFAULT_FEED_FILTER;
   html+='<form onsubmit="saveFeedFilter(event)" style="margin-top:14px;display:flex;gap:8px;align-items:end;flex-wrap:wrap">'
-    +'<div><label class="l" for="feedDistance">Радиус поиска, км</label><input type="number" id="feedDistance" min="10" max="100" required value="'+esc(feed.distance??99)+'" style="max-width:110px"></div>'
-    +'<div><label class="l" for="feedMinAge">Возраст от</label><input type="number" id="feedMinAge" min="18" max="80" required value="'+esc(feed.minAges??18)+'" style="max-width:90px"></div>'
-    +'<div><label class="l" for="feedMaxAge">Возраст до</label><input type="number" id="feedMaxAge" min="18" max="80" required value="'+esc(feed.maxAges??80)+'" style="max-width:90px"></div>'
+    +'<div><label class="l" for="feedDistance">Радиус поиска, км</label><input type="number" id="feedDistance" min="10" max="100" required value="'+esc(feed.distance??DEFAULT_FEED_FILTER.distance)+'" style="max-width:110px"></div>'
+    +'<div><label class="l" for="feedMinAge">Возраст от</label><input type="number" id="feedMinAge" min="18" max="80" required value="'+esc(feed.minAges??DEFAULT_FEED_FILTER.minAges)+'" style="max-width:90px"></div>'
+    +'<div><label class="l" for="feedMaxAge">Возраст до</label><input type="number" id="feedMaxAge" min="18" max="80" required value="'+esc(feed.maxAges??DEFAULT_FEED_FILTER.maxAges)+'" style="max-width:90px"></div>'
     +'<button type="submit" class="go" style="margin-top:0;height:38px">Сохранить фильтр</button>'
     +'<span class="hint" id="feedFilterStatus" role="status"></span></form>';
   html+='<div style="margin-top:14px;display:flex;gap:8px;align-items:end;flex-wrap:wrap">'
-    +'<div><label class="l">Кого лайкать</label><select id="genderFilterSelect" style="max-width:170px">'
-    +'<option value="n"'+(genderVal==='n'?' selected':'')+'>Все (муж. и жен.)</option>'
-    +'<option value="f"'+(genderVal==='f'?' selected':'')+'>Только женщины</option>'
-    +'<option value="m"'+(genderVal==='m'?' selected':'')+'>Только мужчины</option>'
+    +'<div><label class="l" for="genderFilterSelect">Кого искать</label><select id="genderFilterSelect" style="max-width:190px">'
+    +FEED_GENDER_OPTIONS.map(([value,label])=>'<option value="'+value+'"'+(genderVal===value?' selected':'')+'>'+esc(label)+'</option>').join('')
     +'</select></div>'
-    +'<button type="button" class="go" style="margin-top:0;height:38px" onclick="applyGenderFilter()">Применить ко всем анкетам</button>'
-    +'<span class="hint" id="genderFilterStatusLine"></span>'
+    +'<button type="button" class="go" style="margin-top:0;height:38px" onclick="applyGenderFilter(this)">Применить ко всем анкетам</button>'
+    +'<span class="hint" id="genderFilterStatusLine" role="status"></span>'
     +'</div>';
   html+='<div style="margin-top:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
     +'<div><label class="l">Пауза лайков, сек (от)</label><input type="number" step="0.1" min="0" id="likeDelayMin" value="'+esc(pcfg.like_delay_min||'0.5')+'" style="max-width:90px" onchange="saveDelaySetting(\'like_delay_min\',\'likeDelayMin\')"></div>'
@@ -4913,18 +4946,40 @@ async function saveFeedFilter(event){
   }
 }
 
-function applyGenderFilter(){
-  if(!OPEN_PRESET)return;
-  const val=document.getElementById('genderFilterSelect').value;
-  if(!PRESETS[OPEN_PRESET]) PRESETS[OPEN_PRESET]={};
-  PRESETS[OPEN_PRESET].gender_filter=val;
-  savePresets();
-  const line=document.getElementById('genderFilterStatusLine');
-  line.innerText='Применяю...';
-  fetch('/api/preset-set-gender',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset:OPEN_PRESET,gender:val})})
-    .then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
-    .then(d=>{ line.innerText='Готово: '+d.ok_count+' анкет(ы) обновлено'+(d.fail_count?', ошибок: '+d.fail_count:''); })
-    .catch(e=>{ line.innerText='Ошибка: '+e.message; });
+async function applyGenderFilter(button){
+  const preset=OPEN_PRESET;
+  if(!preset)return;
+  const select=document.getElementById('genderFilterSelect');
+  const gender=select.value;
+  const config=PRESETS[preset];
+  const previous=config.gender_filter;
+  const status=document.getElementById('genderFilterStatusLine');
+  config.gender_filter=gender;
+  button.disabled=true;
+  select.disabled=true;
+  status.textContent='Сохраняю…';
+  let saved=false;
+  try {
+    await savePresets();
+    saved=true;
+    status.textContent='Применяю…';
+    const response=await fetch('/api/preset-set-gender',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset,gender})
+    });
+    const data=await response.json();
+    if(!response.ok||!data.ok)throw new Error(data.error||'Не удалось обновить анкеты.');
+    status.textContent='Сохранено. Анкет обновлено '+data.ok_count+'.'
+      +(data.fail_count?' Ошибок '+data.fail_count+'.':'');
+  } catch(error) {
+    if(!saved){
+      if(previous === undefined) delete config.gender_filter;
+      else config.gender_filter=previous;
+    }
+    status.textContent=saved?'Пресет сохранён. '+error.message:error.message;
+  } finally {
+    button.disabled=false;
+    select.disabled=false;
+  }
 }
 
 function bulkRegisterMore(){
@@ -5105,7 +5160,8 @@ document.addEventListener('DOMContentLoaded',()=>{loadPresets();loadVkPoolStats(
 
 @app.route("/presets")
 def presets_page():
-    return _render(PAGE_PRESETS, "presets", None, f={})
+    return _render(PAGE_PRESETS, "presets", None, f={},
+                   default_feed_filter=_default_feed_filter(_load_onboarding_settings()))
 
 
 @app.route("/api/vk-pool-stats", methods=["GET"])
@@ -5137,7 +5193,7 @@ def api_bulk_register():
     settings = dict(DEFAULTS)
     settings.update(_load_onboarding_settings())
     try:
-        feed_filter = _preset_feed_filter(_load_presets().get(label_prefix) or {})
+        feed_filter = _preset_onboarding_filter(_load_presets().get(label_prefix) or {})
     except ValueError as exc:
         return jsonify(ok=False, error=str(exc)), 400
 
@@ -5322,6 +5378,8 @@ def api_accounts_quick_add():
 def settings_page():
     f = dict(DEFAULTS)
     f.update(_load_onboarding_settings())
+    saved = False
+    error = None
     if request.method == "POST":
         for key in SETTING_TEXT_FIELDS:
             f[key] = request.form.get(key, "").strip()
@@ -5329,12 +5387,15 @@ def settings_page():
         f["interest"] = request.form.getlist("interest")
         f["zodiac"] = bool(request.form.get("zodiac"))
         f["zodiac_touch"] = bool(request.form.get("zodiac_touch"))
-        _save_onboarding_settings({key: f[key] for key in (*SETTING_TEXT_FIELDS, "language", "interest", "cities", "zodiac", "zodiac_touch")})
-        return _render(PAGE_SETTINGS, "settings", None, f=f, saved=True, vk_added=None, vk_stats=_vk_pool_stats(),
-                       proxy_added=None, proxy_stats=_proxy_pool_stats())
-    return _render(PAGE_SETTINGS, "settings", None, f=f, saved=False, vk_added=None, vk_stats=_vk_pool_stats(),
-                   proxy_added=None, proxy_stats=_proxy_pool_stats(),
-                   proxy_cleared=request.args.get("proxy_cleared") == "1")
+        if f["filter_gender"] in FEED_GENDERS:
+            _save_onboarding_settings({key: f[key] for key in (*SETTING_TEXT_FIELDS, "language", "interest", "cities", "zodiac", "zodiac_touch")})
+            saved = True
+        else:
+            error = "Выбери, кого искать."
+    page = _render(PAGE_SETTINGS, "settings", None, error=error, f=f, saved=saved,
+                   vk_added=None, vk_stats=_vk_pool_stats(), proxy_added=None,
+                   proxy_stats=_proxy_pool_stats(), proxy_cleared=request.args.get("proxy_cleared") == "1")
+    return page, 400 if error else 200
 
 
 @app.route("/api/cities", methods=["GET"])
@@ -5933,7 +5994,7 @@ def _redo_onboarding_worker(label: str, job: dict) -> None:
 
         settings.update(_load_onboarding_settings())
 
-        feed_filter = _preset_feed_filter(_load_presets().get(preset) or {})
+        feed_filter = _preset_onboarding_filter(_load_presets().get(preset) or {})
 
         def run(jwt_token: str) -> dict:
             client = _make_web_client(jwt_token, False, tee, proxy=proxy)
@@ -6366,10 +6427,11 @@ def api_preset_set_gender():
     Значение "n" (любой пол) подтверждено HAR-думпом из twinby_onboard.FILTER_DEFAULT."""
     data = request.get_json(force=True)
     preset = (data.get("preset") or "").strip()
-    gender = (data.get("gender") or "").strip()
+    gender = data.get("gender")
+    gender = gender.strip() if isinstance(gender, str) else ""
     if not preset:
         return jsonify({"ok": False, "error": "preset обязателен"})
-    if gender not in ("m", "f", "n"):
+    if gender not in FEED_GENDERS:
         return jsonify({"ok": False, "error": "gender должен быть m/f/n"})
     accs = [(label, acc) for label, acc in ACCOUNTS.copy().items()
             if acc.get("preset") == preset and acc.get("jwt") and not acc.get("dead") and not _account_is_blocked(acc)]
@@ -6381,12 +6443,12 @@ def api_preset_set_gender():
             continue
         try:
             r = httpx.patch(
-                f"{tw.BASE}/api/users/me/filter/",
+                f"{tw.BASE}{tw.API['filter']}",
                 headers={"User-Agent": tw.UA, "Authorization": f"JWT {acc['jwt']}",
                          "Content-Type": "application/json", "Accept": "application/json"},
                 json={"gender": gender}, timeout=15,
             )
-            if r.status_code < 400:
+            if r.is_success:
                 ok_count += 1
             else:
                 fail_count += 1

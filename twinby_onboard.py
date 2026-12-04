@@ -3,14 +3,14 @@
 Twinby (web) onboarding client.  Source of truth: HAR recorded 2026-11-20 on https://twinby.ru/app
 NOT RUN HERE: written from the HAR only, never executed against the live site.
 
-What it does (order and bodies copied from the HAR):
+What it does (request bodies based on the HAR):
   1. POST /api/auth/v3/oauth/by-token   -> accessToken / refreshToken   (VK flow, see AUTH below)
   2. POST /api/users/agreement/
   3. PATCH /api/users/me/               name, birthday, gender, targetId, onboardingStep 1..6
-  4. PATCH /api/users/me/filter/
-  5. POST  /api/photo/                  multipart, field "file"
-  6. POST  /api/dating/answers/         10 answers, values 1..7
-  7. PATCH /api/users/me/               {"onboardingCompleted": true}
+  4. POST  /api/photo/                  multipart, field "file"
+  5. POST  /api/dating/answers/         10 answers, values 1..7
+  6. PATCH /api/users/me/               {"onboardingCompleted": true}
+  7. PATCH /api/users/me/filter/
 
 AUTH (important):
   The HAR shows registration through VK ID (provider "vk"). The body for by-token contains a one-time
@@ -53,8 +53,8 @@ API = {
 AUTH_SCHEME = "JWT"   # HAR bundle: Authorization: `JWT ${accessToken}`
 ORIGIN_HEADERS = {"Origin": BASE, "Referer": f"{BASE}/app/onboarding"}
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
-# HAR values observed for the filter; "n" = any gender, distance 99. Uncalibrated defaults, change freely.
-FILTER_DEFAULT = {"minAges": 18, "maxAges": 80, "distance": 99, "gender": "n"}
+# HAR filter values include "n" (any gender) and distance 99. The age range is an app default.
+FILTER_DEFAULT = {"minAges": 22, "maxAges": 55, "distance": 99, "gender": "n"}
 # --------------------------------------------------------------------------------------------
 
 
@@ -79,7 +79,7 @@ class Client:
         if self.dry and method != "GET":
             return {}
         r = self.http.request(method, path, **kw)
-        if r.status_code >= 400:
+        if not r.is_success:
             raise SystemExit(f"{method} {path} -> {r.status_code}: {r.text[:300]}")
         return r.json() if r.content else {}
 
@@ -143,7 +143,6 @@ def main() -> None:
     c.call("PATCH", API["me"], json={"name": a.name, "language": "RU"})
     c.call("PATCH", API["me"], json={"birthday": birthday})
     c.call("PATCH", API["me"], json={"onboardingStep": 1})
-    c.call("PATCH", API["filter"], json=FILTER_DEFAULT)
     c.call("PATCH", API["me"], json={"gender": a.gender})
     c.call("PATCH", API["me"], json={"onboardingStep": 2})
     c.call("PATCH", API["me"], json={"onboardingStep": 3})
@@ -164,7 +163,10 @@ def main() -> None:
         # HAR answers: integer 1..7 per question. These are placeholders chosen by you, not calibrated data.
         answers = [{"question": q["id"], "answer": 4} for q in qs]
         c.call("POST", API["answers"], json={"test": answers})
-    c.call("PATCH", API["me"], json={"onboardingCompleted": True})
+    result = c.call("PATCH", API["me"], json={"onboardingCompleted": True})
+    if isinstance(result, dict) and result.get("onboardingCompleted") is False:
+        raise SystemExit("Twinby reported incomplete onboarding")
+    c.call("PATCH", API["filter"], json=FILTER_DEFAULT)
 
     me = c.call("GET", API["me"])
     if isinstance(me, dict) and me:
