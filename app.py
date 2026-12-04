@@ -24,9 +24,11 @@ import uuid
 import base64
 import sys
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from functools import wraps
 from hmac import compare_digest
+from math import ceil
 from pathlib import Path
 
 
@@ -4132,6 +4134,7 @@ def send_liveness(c, video_file, tee) -> None:
 class _WebClientResponseError(RuntimeError):
     def __init__(self, method: str, path: str, response: httpx.Response) -> None:
         self.status_code = response.status_code
+        self.retry_after = response.headers.get("Retry-After", "")
         super().__init__(f"{method} {path} -> {response.status_code}: {response.text[:300]}")
 
 
@@ -5095,7 +5098,8 @@ function renderPresetDetail(){
       +'<p class="err" role="status" hidden></p></div>'
       +renderAccountStatus('premium', 'Премиум', a.premium)
       +'<span class="account-status account-status--blocked">Заблокирован</span>'
-      +'</div>'+(jwt?'<span class="jwt">JWT: '+esc(preview)+'</span>':'')+'</div>'
+      +'</div><div class="hint" data-like-progress hidden></div>'
+      +(jwt?'<span class="jwt">JWT: '+esc(preview)+'</span>':'')+'</div>'
       +'<div class="account-actions" onclick="event.stopPropagation()">'
       +'<button class="copy-btn" type="button" data-copy="'+esc(jwt)+'" onclick="copyText(this)"'
       +(jwt?'':' disabled')+'>Copy JWT</button>'
@@ -5256,6 +5260,10 @@ function appendPresetLog(lines, kind){
 }
 
 const presetJobLabels = {like: 'лайкает...', broadcast: 'рассылка работает...'};
+const likeAccountStates = {
+  polling:'проверяет ленту', liking:'лайкает', waiting_feed:'ждёт новых кандидатов',
+  waiting_limit:'лимит Twinby', retrying:'повтор после ошибки', stopped:'остановлено'
+};
 const presetJobStates = new Map();
 let presetJobMonitor = null;
 
@@ -5278,8 +5286,8 @@ function renderPresetJob(kind, state){
   const line = document.getElementById(kind + 'StatusLine');
   if (!line) return;
   let status = state.running ? presetJobLabels[kind] : 'остановлено';
+  const accounts = Object.values(state.accounts || {});
   if (kind === 'broadcast') {
-    const accounts = Object.values(state.accounts || {});
     if (state.running && accounts.length) {
       const active = accounts.filter(account => account.state !== 'stopped');
       const retrying = active.filter(account => account.state === 'retrying');
@@ -5291,6 +5299,27 @@ function renderPresetJob(kind, state){
       status += ' · ' + accounts[0].stopped_reason;
     }
     if (state.unavailable) status = 'статус рассылки недоступен';
+  } else {
+    if (state.running && accounts.some(account => account.state)) {
+      const working = accounts.filter(account => account.state === 'polling' || account.state === 'liking').length;
+      const waiting = accounts.filter(account => account.state === 'waiting_feed' || account.state === 'retrying').length;
+      const limited = accounts.filter(account => account.state === 'waiting_limit').length;
+      status = 'работают ' + working + ' из ' + accounts.length;
+      if (waiting) status += ' · ждут проверки ' + waiting;
+      if (limited) status += ' · на лимите ' + limited;
+    }
+    if (state.unavailable) status = 'статус лайков недоступен';
+    for (const indicator of document.querySelectorAll('#presetDetail [data-like-progress]')) {
+      const label = indicator.closest('[data-account-label]').dataset.accountLabel;
+      const account = state.accounts?.[label];
+      const activity = likeAccountStates[account?.state];
+      indicator.hidden = !activity;
+      if (!activity) continue;
+      const next = account.next_check_at ? ' до ' + new Date(account.next_check_at).toLocaleTimeString() : '';
+      indicator.textContent = 'Лайки · ' + activity + next
+        + ' · за запуск ' + (account.liked || 0) + ' · пропусков ' + (account.skipped || 0);
+      indicator.title = account.stopped_reason || account.reason || '';
+    }
   }
   line.textContent = status;
   document.getElementById(kind + 'Btn').style.display = state.running ? 'none' : '';
@@ -5318,7 +5347,7 @@ async function pollPresetJob(monitor, kind){
     renderPresetJob(kind, state);
     if (data.has_more) delay = 0;
   } catch {
-    if (kind === 'broadcast' && monitor === presetJobMonitor && monitor.preset === OPEN_PRESET) {
+    if (monitor === presetJobMonitor && monitor.preset === OPEN_PRESET) {
       state.unavailable = true;
       renderPresetJob(kind, state);
     }
@@ -6348,9 +6377,13 @@ def api_accounts_redo_onboarding():
 # ---- Массовое лайканье по пресету: параллельно по всем анкетам пресета, -----
 # с глобальной памятью уже встреченных анкет-кандидатов (SEEN_USERS) и
 # авто-резюмом после лимита (429) через ~20 минут, пока лента не опустеет. --
-LIKE_LIMIT_MAX_ROUNDS = 500  # защитный потолок, чтобы цикл не крутился вечно при багах
 LIKE_COOLDOWN_SEC = 20 * 60
+LIKE_FEED_RECHECK_SEC = 120
+LIKE_MAX_NO_PROGRESS_BATCHES = 10
+LIKE_NETWORK_RETRY_SEC = 5
+LIKE_NETWORK_RETRY_MAX_SEC = 120
 LIKE_SKIPPED_BATCH_PAUSE_SEC = 1
+LIKE_LOG_MAX_LINES = 3000
 
 LIKE_JOBS_LOCK = threading.Lock()
 LIKE_JOBS: dict[str, dict] = {}  # preset -> {"running","stop_event","log","accounts"}
@@ -6390,20 +6423,16 @@ def _preset_job_status(jobs: dict, lock):
         if not job:
             return jsonify(ok=True, running=False, log=[], accounts={},
                            job_id="", next_cursor=0, has_more=False)
-        total = len(job["log"])
+        offset = job.get("log_offset", 0)
+        total = offset + len(job["log"])
         if cursor is None:
-            start = max(0, total - 300)
+            start = max(offset, total - 300)
         else:
-            start = min(total, max(0, cursor)) if job_id == job["id"] else 0
+            start = min(total, max(offset, cursor)) if job_id == job["id"] else offset
         end = min(total, start + 300)
-        return jsonify(ok=True, running=job["running"], log=job["log"][start:end],
+        return jsonify(ok=True, running=job["running"], log=job["log"][start - offset:end - offset],
                        accounts=job["accounts"], job_id=job["id"],
                        next_cursor=end, has_more=end < total)
-
-
-def _is_limit_error(msg: str) -> bool:
-    low = msg.lower()
-    return "429" in msg or "limit" in low or "лимит" in low or "too many" in low
 
 
 def _is_token_expired_error(msg: str) -> bool:
@@ -6470,22 +6499,25 @@ def _refresh_account_jwt(label: str, tee) -> bool:
     return True
 
 
-def _cooldown_wait(seconds: int, stop_event: "threading.Event") -> bool:
-    """Ждёт `seconds`, проверяя stop_event каждые 5 сек. True, если остановлено досрочно."""
-    waited = 0
-    step = 5
-    while waited < seconds:
-        if stop_event.is_set():
-            return True
-        time.sleep(min(step, seconds - waited))
-        waited += step
-    return False
+def _like_retry_after(error: _WebClientResponseError) -> int:
+    value = error.retry_after.strip()
+    try:
+        if value.isascii() and value.isdecimal():
+            return max(1, int(value))
+        if value:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(1, ceil((retry_at - datetime.now(timezone.utc)).total_seconds()))
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return LIKE_COOLDOWN_SEC
 
 
 def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                            delay_min: float = 0.5, delay_max: float = 1.5, *,
-                           feed_filter: dict | None = None) -> dict:
-    """Лайкает новых кандидатов и завершает проход при зацикливании ленты."""
+                           feed_filter: dict | None = None, report=None) -> dict:
+    """Проверяет ленту одной анкеты до остановки или отказа в доступе."""
     import random
 
     acc = ACCOUNTS.get(label)
@@ -6494,142 +6526,155 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
     if not stop_event.is_set() and _check_account_blocked(label, acc):
         return {"liked": 0, "disliked": 0, "skipped": 0, "rounds": 0, "errors": 0,
                 "stopped_reason": ACCOUNT_BLOCKED_MESSAGE}
+    preset = acc.get("preset")
     proxy = acc.get("proxy", "")
     c = _make_web_client(acc["jwt"], False, tee, proxy=proxy)
 
     def rebuild_client():
         nonlocal c
-        replacement = _make_web_client(ACCOUNTS[label]["jwt"], False, tee, proxy=proxy)
+        replacement = _make_web_client(acc["jwt"], False, tee, proxy=proxy)
         c.http.close()
         c = replacement
 
     liked = skipped = errors = rounds = 0
-    stopped_reason = ""
-    token_refresh_failed = False
+    stopped_reason = "остановлено"
+    refresh_attempted = False
     filter_pending = bool(feed_filter)
-    feed_failures = 0
-    skipped_batches: set[frozenset[str]] = set()
+    retry_delay = LIKE_NETWORK_RETRY_SEC
+    last_poll_at = ""
+    no_progress_batches: set[frozenset[str]] = set()
+
+    def publish(state, *, reason="", next_check_at=""):
+        if report is not None:
+            report(state=state, reason=reason, next_check_at=next_check_at, last_poll_at=last_poll_at,
+                   liked=liked, skipped=skipped, rounds=rounds, errors=errors)
+
+    def wait_for_check(state, reason, seconds):
+        next_check = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        publish(state, reason=reason, next_check_at=next_check.isoformat())
+        tee(f"{reason}. Следующая проверка в {next_check:%H:%M:%S} UTC (через {seconds} сек.)")
+        if stop_event.wait(seconds):
+            return True
+        tee("Возобновляю проверку ленты.")
+        return False
 
     try:
-        while rounds < LIKE_LIMIT_MAX_ROUNDS and not stop_event.is_set():
+        while not stop_event.is_set():
+            if (ACCOUNTS.get(label) is not acc or acc.get("dead") or not acc.get("jwt")
+                    or acc.get("preset") != preset):
+                stopped_reason = "аккаунт удалён или недоступен"
+                break
             if _check_account_blocked(label, acc):
                 stopped_reason = ACCOUNT_BLOCKED_MESSAGE
                 break
-            if stop_event.is_set():
-                break
-            rounds += 1
+            if acc.get("proxy", "") != proxy:
+                proxy = acc.get("proxy", "")
+                rebuild_client()
+                tee("Прокси обновлён перед проверкой ленты.")
+
+            publish("polling")
+            operation = "загрузка ленты"
             try:
                 if filter_pending:
+                    operation = "настройка фильтра"
                     c.call("PATCH", tw.API["filter"], json=feed_filter)
                     filter_pending = False
                     if stop_event.is_set():
                         break
+                    operation = "загрузка ленты"
                 result = c.call("GET", DATING_SEARCH_PATH)
+                rounds += 1
+                last_poll_at = datetime.now(timezone.utc).isoformat()
+                batch = _parse_feed(result)
+                if not batch:
+                    retry_delay = LIKE_NETWORK_RETRY_SEC
+                    refresh_attempted = False
+                    no_progress_batches.clear()
+                    if wait_for_check("waiting_feed", "Лента пуста", LIKE_FEED_RECHECK_SEC):
+                        break
+                    continue
+
+                publish("liking")
+                liked_before, skipped_before = liked, skipped
+                operation = "отправка лайка"
+                try:
+                    for candidate in batch:
+                        if stop_event.is_set():
+                            break
+                        try:
+                            if not _like_unseen_user(c, candidate["id"], label):
+                                skipped += 1
+                                continue
+                        except _WebClientResponseError as exc:
+                            if exc.status_code not in (404, 410):
+                                raise
+                            errors += 1
+                            tee(f"Кандидат {candidate['id']} недоступен (HTTP {exc.status_code}).")
+                            continue
+                        name = candidate.get("name") or "Без имени"
+                        age = candidate.get("age")
+                        person = f"{name}, {age}" if age else name
+                        liked += 1
+                        _increment_account_stat(label, acc, "likes_done", tee)
+                        tee(f"LIKE #{liked}: {person}")
+                        publish("liking")
+                        if stop_event.wait(random.uniform(delay_min, delay_max)):
+                            break
+                finally:
+                    if skipped > skipped_before:
+                        tee(f"пачка {rounds} · лайков {liked - liked_before}, пропусков {skipped - skipped_before} из {len(batch)}")
+
             except _AccountBlockedError:
                 stopped_reason = ACCOUNT_BLOCKED_MESSAGE
                 break
-            except httpx.RequestError as exc:
-                if filter_pending:
-                    raise
-                feed_failures += 1
-                if feed_failures > 3:
-                    errors += 1
-                    stopped_reason = f"лента недоступна после повторов: {type(exc).__name__}: {exc}"
-                    break
-                retry_in = 5 * 2 ** (feed_failures - 1)
-                tee(f"сбой чтения ленты ({type(exc).__name__}), повтор через {retry_in} сек.")
-                if stop_event.wait(retry_in):
-                    break
-                rounds -= 1
-                continue
-            except RuntimeError as exc:
-                message = str(exc)
-                if _is_token_expired_error(message) and not token_refresh_failed:
-                    if _refresh_account_jwt(label, tee):
+            except (_WebClientResponseError, httpx.RequestError) as exc:
+                status = exc.status_code if isinstance(exc, _WebClientResponseError) else None
+                if status == 401 and _is_token_expired_error(str(exc)):
+                    if not refresh_attempted and _refresh_account_jwt(label, tee):
+                        refresh_attempted = True
                         rebuild_client()
-                        rounds -= 1
                         continue
-                    token_refresh_failed = True
                     stopped_reason = ACCOUNT_BLOCKED_MESSAGE if _account_is_blocked(acc) else "токен истёк, обновить не удалось"
                     break
-                operation = "настройке фильтра" if filter_pending else "загрузке ленты"
-                if _is_limit_error(message):
-                    tee(f"лимит на {operation}, жду {LIKE_COOLDOWN_SEC // 60} мин...")
-                    if _cooldown_wait(LIKE_COOLDOWN_SEC, stop_event):
+                if status == 429:
+                    no_progress_batches.clear()
+                    delay = _like_retry_after(exc)
+                    reason = f"Лимит Twinby (HTTP 429), {operation}, лайков за запуск {liked}"
+                    if wait_for_check("waiting_limit", reason, delay):
                         break
                     continue
-                operation = "фильтра ленты" if filter_pending else "ленты"
-                stopped_reason = f"ошибка {operation}: {exc}"
-                break
+                errors += 1
+                if status is not None and status != 408 and status < 500:
+                    stopped_reason = f"ошибка ({operation}): {exc}"
+                    break
+                delay = retry_delay
+                retry_delay = min(retry_delay * 2, LIKE_NETWORK_RETRY_MAX_SEC)
+                reason = f"Сбой ({operation}): {type(exc).__name__}: {str(exc)[:150]}"
+                if wait_for_check("retrying", reason, delay):
+                    break
+                continue
 
-            feed_failures = 0
-            batch = _parse_feed(result)
-            if not batch:
-                stopped_reason = "лента пуста"
+            retry_delay = LIKE_NETWORK_RETRY_SEC
+            refresh_attempted = False
+            if stop_event.is_set():
                 break
-            skipped_in_batch = 0
-            liked_before = liked
-            for candidate in batch:
-                if stop_event.is_set():
-                    break
-                candidate_id = candidate["id"]
-                try:
-                    if not _like_unseen_user(c, candidate_id, label):
-                        skipped_in_batch += 1
-                        continue
-                except _AccountBlockedError:
-                    stopped_reason = ACCOUNT_BLOCKED_MESSAGE
-                    break
-                except RuntimeError as exc:
-                    message = str(exc)
-                    if _is_token_expired_error(message) and not token_refresh_failed:
-                        if _refresh_account_jwt(label, tee):
-                            rebuild_client()
-                            break
-                        token_refresh_failed = True
-                        stopped_reason = ACCOUNT_BLOCKED_MESSAGE if _account_is_blocked(acc) else "токен истёк, обновить не удалось"
-                        break
-                    if _is_limit_error(message):
-                        tee(f"лимит лайков (сделано {liked}), жду {LIKE_COOLDOWN_SEC // 60} мин...")
-                        if _cooldown_wait(LIKE_COOLDOWN_SEC, stop_event):
-                            break
-                        continue
-                    errors += 1
-                    tee(f"ошибка действия (user={candidate_id}): {message[:150]}")
-                    if errors >= 5:
-                        stopped_reason = "много обычных ошибок подряд"
-                        break
-                    continue
+            if liked > liked_before:
+                no_progress_batches.clear()
+                continue
 
-                name = candidate.get("name") or "Без имени"
-                age = candidate.get("age")
-                person = f"{name}, {age}" if age else name
-                liked += 1
-                _increment_account_stat(label, acc, "likes_done", tee)
-                tee(f"LIKE #{liked}: {person}")
-                if stop_event.wait(random.uniform(delay_min, delay_max)):
+            candidate_ids = frozenset(candidate["id"] for candidate in batch)
+            repeated = candidate_ids in no_progress_batches
+            no_progress_batches.add(candidate_ids)
+            if repeated or len(no_progress_batches) >= LIKE_MAX_NO_PROGRESS_BATCHES:
+                reason = "Лента повторяется, новых кандидатов нет" if repeated else "Несколько пачек без новых кандидатов"
+                no_progress_batches.clear()
+                if wait_for_check("waiting_feed", reason, LIKE_FEED_RECHECK_SEC):
                     break
-
-            skipped += skipped_in_batch
-            if skipped_in_batch:
-                tee(f"пачка {rounds} · лайков {liked - liked_before}, пропусков {skipped_in_batch} из {len(batch)}")
-            if stopped_reason or stop_event.is_set():
+            elif stop_event.wait(LIKE_SKIPPED_BATCH_PAUSE_SEC):
                 break
-            if skipped_in_batch == len(batch):
-                candidate_ids = frozenset(candidate["id"] for candidate in batch)
-                if candidate_ids in skipped_batches:
-                    stopped_reason = "лента повторяется, новых кандидатов нет"
-                    break
-                skipped_batches.add(candidate_ids)
-                if stop_event.wait(LIKE_SKIPPED_BATCH_PAUSE_SEC):
-                    break
-            else:
-                skipped_batches.clear()
     finally:
         c.http.close()
 
-    if not stopped_reason:
-        stopped_reason = "остановлено" if stop_event.is_set() else "достигнут предел опросов"
     return {"liked": liked, "disliked": 0, "skipped": skipped, "rounds": rounds, "errors": errors,
             "stopped_reason": stopped_reason}
 
@@ -6650,25 +6695,50 @@ def _run_preset_like_job(preset: str) -> None:
     feed_filter = _preset_feed_filter(preset_cfg)
     delay_min, delay_max = _preset_delay(preset_cfg, "like_delay_min", "like_delay_max", 0.5, 1.5)
     job["log"].append(f"Старт: {len(accs)} анкет(ы), лайкаю параллельно (пауза {delay_min}-{delay_max} сек)...")
+    with LIKE_JOBS_LOCK:
+        job["accounts"] = {label: {"state": "polling", "liked": 0, "skipped": 0} for label, _ in accs}
 
     def worker(label, number):
         prefix = f"[{preset}, анкета №{number}]"
-        tee = lambda m: job["log"].append(f"{prefix} {m}")
+
+        def tee(message):
+            with LIKE_JOBS_LOCK:
+                job["log"].append(f"{prefix} {message}")
+                excess = len(job["log"]) - LIKE_LOG_MAX_LINES
+                if excess > 0:
+                    del job["log"][:excess]
+                    job["log_offset"] = job.get("log_offset", 0) + excess
+
+        def report(**changes):
+            with LIKE_JOBS_LOCK:
+                job["accounts"][label].update(changes)
+
         try:
             res = _like_loop_for_account(label, stop_event, tee, delay_min=delay_min, delay_max=delay_max,
-                                         feed_filter=feed_filter)
+                                         feed_filter=feed_filter, report=report)
         except Exception as exc:
-            tee(f"Ошибка фоновой задачи: {exc}")
+            reason = f"Ошибка фоновой задачи: {exc}"
+            report(state="stopped", stopped_reason=reason, next_check_at="")
+            tee(reason)
             return
-        with LIKE_JOBS_LOCK:
-            job["accounts"][label] = res
+        report(**res, state="stopped", next_check_at="")
         tee(f"готово: лайков {res['liked']}, пропусков {res['skipped']}, стоп: {res['stopped_reason']}")
 
-    threads = [threading.Thread(target=worker, args=(label, number), daemon=True) for label, number in accs]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    threads = []
+    try:
+        for label, number in accs:
+            thread = threading.Thread(target=worker, args=(label, number), daemon=True)
+            thread.start()
+            threads.append(thread)
+    except (RuntimeError, OSError) as exc:
+        stop_event.set()
+        with LIKE_JOBS_LOCK:
+            for label, _ in accs[len(threads):]:
+                job["accounts"][label].update(state="stopped", stopped_reason=f"Не удалось запустить поток: {exc}")
+        raise
+    finally:
+        for thread in threads:
+            thread.join()
 
     _save_accounts(ACCOUNTS)
     job["log"].append("Все анкеты пресета завершили (или были остановлены).")
@@ -6755,7 +6825,7 @@ def api_preset_like_status():
 # реальным трафиком через mitmproxy 2026-11-23. Поведение этого же эндпоинта
 # отправки на 429/401 отдельно НЕ проверялось живьём — предполагаем ту же
 # схему лимитов/протухания JWT, что и везде в Twinby API, и переиспользуем
-# тот же _is_limit_error/_is_token_expired_error/_refresh_account_jwt. Если
+# те же проверки HTTP и обновление JWT. Если
 # окажется иначе — лог покажет точную ошибку с сервера.
 BROADCAST_POLL_SEC = 20  # пауза между проходами по списку чатов одного аккаунта
 BROADCAST_MAX_RETRY_SEC = 5 * 60
