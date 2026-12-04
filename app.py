@@ -1080,6 +1080,7 @@ ACCOUNTS: dict[str, dict] = _load_accounts()
 if ON_NORTHFLANK:
     print(f"Northflank: loaded {len(ACCOUNTS)} account records from {ACCOUNTS_FILE}", flush=True)
 ACCOUNTS_LOCK = threading.RLock()
+ACCOUNT_PROXY_CHANGED = threading.Condition(ACCOUNTS_LOCK)
 ACCOUNT_STAT_FIELDS = ("likes_done", "dislikes_done", "messages_sent")
 ACCOUNT_IMPORT_LOCK = threading.Lock()
 ACCOUNT_MODERATION_BLOCKED = 3
@@ -4634,6 +4635,44 @@ def api_preset_remove_blocked():
     return jsonify(ok=True, removed=list(detached))
 
 
+@app.post("/api/presets/refresh-proxies")
+def api_preset_refresh_proxies():
+    data = request.get_json(silent=True)
+    preset = data.get("preset") if isinstance(data, dict) else None
+    if not isinstance(preset, str) or not preset:
+        return jsonify(ok=False, error="Укажи пресет."), 400
+    if preset not in _load_presets():
+        return jsonify(ok=False, error="Пресет не найден."), 404
+
+    with ACCOUNT_PROXY_CHANGED:
+        accounts, _, _ = _preset_job_accounts(preset)
+        if not accounts:
+            return jsonify(ok=False, error="В пресете нет доступных анкет."), 400
+
+        updates = {}
+        with _proxy_pool_lock:
+            if not PROXY_POOL:
+                return jsonify(ok=False, error="Пул прокси пуст. Добавь прокси в «Настройках»."), 400
+            for label, _ in sorted(accounts, key=lambda item: item[1]):
+                account = ACCOUNTS[label]
+                stored_proxy = account.get("proxy")
+                current = _normalize_proxy(stored_proxy) if isinstance(stored_proxy, str) else ""
+                proxy = _pick_replacement_proxy(current)
+                if proxy and proxy != current:
+                    updates[label] = {**account, "proxy": proxy}
+
+        if updates:
+            try:
+                _save_accounts({**ACCOUNTS, **updates})
+            except OSError:
+                return jsonify(ok=False, error="Не удалось сохранить прокси анкет."), 500
+            for label, account in updates.items():
+                ACCOUNTS[label]["proxy"] = account["proxy"]
+            ACCOUNT_PROXY_CHANGED.notify_all()
+
+    return jsonify(ok=True, updated=len(updates), total=len(accounts))
+
+
 @app.route("/preset-register", methods=["POST"])
 def preset_register():
     """Зарегать анкету через VK токен, вернуть JWT + user info."""
@@ -5008,6 +5047,8 @@ function renderPresetDetail(){
   html+='<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
     +'<button type="button" class="go alt" id="broadcastBtn" onclick="startPresetBroadcast()" style="margin-top:0">Рассылка</button>'
     +'<button type="button" class="go danger" id="stopBroadcastBtn" onclick="stopPresetBroadcast()" style="margin-top:0;display:none">Стоп</button>'
+    +'<button type="button" class="copy-btn" onclick="refreshPresetProxies(this)"'
+    +(accs.length?'':' disabled')+'>Обновить прокси</button>'
     +'<span class="hint" id="broadcastStatusLine"></span>'
     +'</div>';
 
@@ -5284,6 +5325,26 @@ function startPresetLike(){ requestPresetJob('like', 'start'); }
 function stopPresetLike(){ requestPresetJob('like', 'stop'); }
 function startPresetBroadcast(){ requestPresetJob('broadcast', 'start'); }
 function stopPresetBroadcast(){ requestPresetJob('broadcast', 'stop'); }
+
+async function refreshPresetProxies(button){
+  const preset = OPEN_PRESET;
+  if (!preset) return;
+  button.disabled = true;
+  button.textContent = 'Обновляю…';
+  try {
+    const response = await fetch('/api/presets/refresh-proxies', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({preset})
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.error || 'Не удалось обновить прокси.');
+    logMsg('[' + preset + '] Прокси обновлены у ' + data.updated + ' из ' + data.total + ' анкет.');
+  } catch (error) {
+    logMsg('[' + preset + '] ' + error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Обновить прокси';
+  }
+}
 
 async function requestPresetJob(kind, action){
   const preset = OPEN_PRESET;
@@ -6668,6 +6729,12 @@ BROADCAST_JOBS_LOCK = threading.Lock()
 BROADCAST_JOBS: dict[str, dict] = {}  # preset -> {"running","stop_event","log","accounts"}
 
 
+def _stop_broadcast_workers(stop_event: threading.Event) -> None:
+    with ACCOUNT_PROXY_CHANGED:
+        stop_event.set()
+        ACCOUNT_PROXY_CHANGED.notify_all()
+
+
 def _chat_page_results(result: object) -> list[dict]:
     if not isinstance(result, dict):
         raise ValueError("В ответе чатов ожидался объект JSON")
@@ -6918,6 +6985,15 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: "th
             if stop_event.is_set():
                 break
 
+            next_proxy = acc.get("proxy", "")
+            if next_proxy != proxy:
+                replacement = _make_web_client(jwt, False, tee, proxy=next_proxy)
+                c.http.close()
+                c = replacement
+                proxy = next_proxy
+                retry_delay = BROADCAST_POLL_SEC
+                tee("Прокси обновлён, продолжаю опрос.")
+
             report(state="polling")
             delay = BROADCAST_POLL_SEC
             retry_reason = ""
@@ -7048,7 +7124,14 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: "th
                 report(state="waiting", sent=sent, checked=checked, errors=errors,
                        last_poll_at=datetime.now(timezone.utc).isoformat(),
                        last_error="", retry_in=0)
-            stop_event.wait(delay)
+            if delay == LIKE_COOLDOWN_SEC:
+                stop_event.wait(delay)
+            else:
+                with ACCOUNT_PROXY_CHANGED:
+                    ACCOUNT_PROXY_CHANGED.wait_for(
+                        lambda: stop_event.is_set() or acc.get("proxy", "") != proxy,
+                        timeout=delay,
+                    )
     finally:
         c.http.close()
 
@@ -7099,7 +7182,7 @@ def _run_preset_broadcast_job(preset: str, messages: list[str]) -> None:
             thread.start()
             threads.append(thread)
     except Exception as exc:
-        stop_event.set()
+        _stop_broadcast_workers(stop_event)
         with BROADCAST_JOBS_LOCK:
             for label, _ in accs[len(threads):]:
                 job["accounts"][label].update(state="stopped", stopped_reason=f"Не удалось запустить поток: {exc}")
@@ -7150,8 +7233,8 @@ def api_preset_broadcast_stop():
     preset = (data.get("preset") or "").strip()
     with BROADCAST_JOBS_LOCK:
         job = BROADCAST_JOBS.get(preset)
-        if job:
-            job["stop_event"].set()
+    if job:
+        _stop_broadcast_workers(job["stop_event"])
     return jsonify({"ok": True})
 
 
