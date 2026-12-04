@@ -30,7 +30,6 @@ from functools import wraps
 from hmac import compare_digest
 from math import ceil
 from pathlib import Path
-from typing import Literal
 
 
 def _run_local_profile_demo(arguments: list[str]) -> None:
@@ -282,6 +281,7 @@ def _initialize_data_dir() -> None:
                 pass
         except OSError as exc:
             raise RuntimeError(f"Northflank: cannot write to the volume at {DATA_DIR}: {exc}") from exc
+    (DATA_DIR / "seen_users.json").unlink(missing_ok=True)
     if DATA_DIR == APP_DIR:
         return
     for name in (
@@ -290,7 +290,6 @@ def _initialize_data_dir() -> None:
         "onboarding_settings.json",
         "vk_pool.json",
         "proxy_pool.json",
-        "seen_users.json",
         "messaged_chats.json",
     ):
         source, destination = APP_DIR / name, DATA_DIR / name
@@ -1085,7 +1084,7 @@ if ON_NORTHFLANK:
     print(f"Northflank: loaded {len(ACCOUNTS)} account records from {ACCOUNTS_FILE}", flush=True)
 ACCOUNTS_LOCK = threading.RLock()
 ACCOUNT_PROXY_CHANGED = threading.Condition(ACCOUNTS_LOCK)
-ACCOUNT_STAT_FIELDS = ("likes_done", "dislikes_done", "messages_sent")
+ACCOUNT_STAT_FIELDS = ("likes_done", "skips_done", "messages_sent")
 ACCOUNT_IMPORT_LOCK = threading.Lock()
 ACCOUNT_MODERATION_BLOCKED = 3
 ACCOUNT_BLOCKED_MESSAGE = "Анкета заблокирована."
@@ -1285,12 +1284,12 @@ def _saved_account_result(match) -> dict:
             "city": account.get("city", "")}
 
 
-def _increment_account_stat(label: str, acc: dict, field: str, tee) -> None:
+def _increment_account_stat(label: str, acc: dict, field: str, tee, *, amount: int = 1) -> None:
     try:
         with ACCOUNTS_LOCK:
             if ACCOUNTS.get(label) is not acc:
                 return
-            acc[field] = (acc.get(field) or 0) + 1
+            acc[field] = (acc.get(field) or 0) + amount
             _save_accounts(ACCOUNTS)
     except OSError as exc:
         tee(f"Не удалось сохранить статистику аккаунта: {exc}")
@@ -1412,74 +1411,19 @@ def _proxy_for_jwt(jwt_token: str) -> str:
     return ""
 
 
-# ---- Обработанные кандидаты по Twinby user id. Общий файл,
-# не привязан к конкретному аккаунту/пресету. --------------------------------
-SEEN_USERS_FILE = DATA_DIR / "seen_users.json"
-_seen_users_lock = threading.Lock()
-
-
-def _load_seen_users() -> dict:
-    if SEEN_USERS_FILE.exists():
-        try:
-            data = json.loads(SEEN_USERS_FILE.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
-    return {}
-
-
-def _save_seen_users(data: dict) -> None:
-    _write_json(SEEN_USERS_FILE, data)
-
-
-SEEN_USERS: dict = _load_seen_users()
-_likes_in_flight: set[str] = set()
-
-
-def _mark_seen(uid: str, action: str, by: str) -> None:
-    """Потокобезопасно помечает кандидата как лайкнутого/дизлайкнутого и сохраняет на диск."""
-    with _seen_users_lock:
-        SEEN_USERS[uid] = {"action": action, "ts": datetime.now(timezone.utc).isoformat(), "by": by}
-        _save_seen_users(SEEN_USERS)
-
-
-def _like_unseen_user(
-    client, uid: str, label: str,
-) -> Literal["liked", "seen_here", "seen_elsewhere", "seen_unknown", "in_flight"]:
-    with _seen_users_lock:
-        if uid in SEEN_USERS:
-            entry = SEEN_USERS[uid]
-            author = entry.get("by") if isinstance(entry, dict) else None
-            if not isinstance(author, str) or not author.strip():
-                return "seen_unknown"
-            return "seen_here" if author == label else "seen_elsewhere"
-        if uid in _likes_in_flight:
-            return "in_flight"
-        _likes_in_flight.add(uid)
-    try:
-        client.call("POST", DATING_ACTION_PATH, json={"user": uid, "type": 0})
-        _mark_seen(uid, "like", label)
-        return "liked"
-    finally:
-        with _seen_users_lock:
-            _likes_in_flight.discard(uid)
-
-
-# ---- Глобальная память "уже написали первыми в этот чат" (по Twinby chat
-# id) — для Рассылки, чтобы при повторном опросе списка чатов не слать
-# повторное сообщение в тот же чат. Общий файл, не привязан к пресету. -------
+# ---- История рассылки по ID чата и собеседника. -----------------------------
 MESSAGED_CHATS_FILE = DATA_DIR / "messaged_chats.json"
 _messaged_chats_lock = threading.Lock()
 
 
 def _load_messaged_chats() -> dict:
-    if MESSAGED_CHATS_FILE.exists():
-        try:
-            data = json.loads(MESSAGED_CHATS_FILE.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
-    return {}
+    try:
+        data = json.loads(MESSAGED_CHATS_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("Некорректный файл истории сообщений.")
+    return data
 
 
 def _save_messaged_chats(data: dict) -> None:
@@ -1487,6 +1431,10 @@ def _save_messaged_chats(data: dict) -> None:
 
 
 MESSAGED_CHATS: dict = _load_messaged_chats()
+MESSAGED_RECIPIENTS = {
+    entry["recipient_id"] for entry in MESSAGED_CHATS.values()
+    if isinstance(entry, dict) and isinstance(entry.get("recipient_id"), str) and entry["recipient_id"]
+}
 
 # Старые файлы хранят и отправки, и чаты, в которых ответ уже был.
 _existing_reply_notes = {
@@ -1504,8 +1452,7 @@ for _label, _acc in ACCOUNTS.items():
 
 
 def _remove_identical_account_rows() -> None:
-    referenced = {entry.get("by") for history in (SEEN_USERS, MESSAGED_CHATS)
-                  for entry in history.values() if isinstance(entry, dict)}
+    referenced = {entry.get("by") for entry in MESSAGED_CHATS.values() if isinstance(entry, dict)}
     retained = {}
     signatures = set()
     for label, account in ACCOUNTS.items():
@@ -1528,21 +1475,41 @@ if _assign_preset_numbers(ACCOUNTS):
     _save_accounts(ACCOUNTS)
 
 
-def _mark_messaged(chat_id: str, by: str, text: str, *, sent: dict | None = None) -> None:
+def _mark_messaged(chat_id: str, by: str, text: str, *, recipient_id: str = "",
+                    sent: dict | None = None) -> None:
     entry = {"text": text, "ts": datetime.now(timezone.utc).isoformat(), "by": by}
     if sent:
         entry["sent"] = sent
     with _messaged_chats_lock:
         previous = MESSAGED_CHATS.get(chat_id)
-        if not sent and isinstance(previous, dict) and previous.get("sent"):
-            return
+        if isinstance(previous, dict):
+            recipient_id = recipient_id or previous.get("recipient_id") or ""
+            if not sent and previous.get("sent"):
+                entry = previous.copy()
+        if recipient_id:
+            entry["recipient_id"] = recipient_id
         _save_messaged_chats({**MESSAGED_CHATS, chat_id: entry})
         MESSAGED_CHATS[chat_id] = entry
+        if recipient_id:
+            MESSAGED_RECIPIENTS.add(recipient_id)
 
 
-def _was_messaged(chat_id: str) -> bool:
+def _was_messaged(chat_id: str, recipient_id: str = "") -> bool:
     with _messaged_chats_lock:
-        return chat_id in MESSAGED_CHATS
+        return chat_id in MESSAGED_CHATS or recipient_id in MESSAGED_RECIPIENTS
+
+
+def _backfill_messaged_recipients(recipients: dict[str, str]) -> None:
+    with _messaged_chats_lock:
+        updates = {
+            chat_id: {**entry, "recipient_id": recipient_id}
+            for chat_id, recipient_id in recipients.items()
+            if isinstance(entry := MESSAGED_CHATS.get(chat_id), dict) and not entry.get("recipient_id")
+        }
+        if updates:
+            _save_messaged_chats({**MESSAGED_CHATS, **updates})
+            MESSAGED_CHATS.update(updates)
+            MESSAGED_RECIPIENTS.update(entry["recipient_id"] for entry in updates.values())
 
 
 def _register_vk_token(vk_token: str, proxy: str = "") -> dict:
@@ -1971,8 +1938,8 @@ button.go {
   background: var(--button-fill);
   color: var(--button-ink);
 }
-button.go.alt, button.go.danger, button.go.dislike { background: var(--field); color: var(--ink); box-shadow: none; }
-button.go.danger, button.go.dislike, .copy-btn.danger { color: var(--danger); }
+button.go.alt, button.go.danger { background: var(--field); color: var(--ink); box-shadow: none; }
+button.go.danger, .copy-btn.danger { color: var(--danger); }
 .copy-btn, .sug button { min-height: 36px; padding: 7px 12px; font-size: 13px; }
 button:disabled { opacity: .5; cursor: default; }
 .chips, .sug, .row, .actions-row { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
@@ -2346,7 +2313,7 @@ function openAccountModal(label){
       +'<button type="button" class="copy-btn" data-chats-tab aria-controls="accountChatsPanel" aria-pressed="false">Чаты</button></div>'
       +'<section id="accountProfilePanel" aria-label="Анкета">'
       +'<div class="mrow"><b>Лайков:</b> <span data-account-stat="likes_done">'+esc_(a.likes_done||'0')+'</span>'
-      +' &nbsp; <b>Дизлайков:</b> <span data-account-stat="dislikes_done">'+esc_(a.dislikes_done||'0')+'</span>'
+      +' &nbsp; <b>Пропусков:</b> <span data-account-stat="skips_done">'+esc_(a.skips_done||'0')+'</span>'
       +' &nbsp; <b>Отправлено сообщений:</b> <span data-account-stat="messages_sent">'+esc_(a.messages_sent||'0')+'</span></div>'
       +'<span class="account-status account-status--blocked">Заблокирован</span>'
       +'<form class="mrow account-profile-name">'
@@ -3528,7 +3495,7 @@ PAGE_ACCOUNTS = """
     <button class="account-title" type="button" aria-haspopup="dialog"><span class="account-number">№ {{ loop.index }} · </span><span data-account-name>{{ account_display_name(acc) }}</span></button>
     <div class="account-summary">
       <span>Лайки <strong data-account-stat="likes_done">{{ acc.likes_done or 0 }}</strong></span>
-      <span>Дизлайки <strong data-account-stat="dislikes_done">{{ acc.dislikes_done or 0 }}</strong></span>
+      <span>Пропуски <strong data-account-stat="skips_done">{{ acc.skips_done or 0 }}</strong></span>
       <span>Отправлено сообщений <strong data-account-stat="messages_sent">{{ acc.messages_sent or 0 }}</strong></span>
       {{ status('verified', 'Верификация', acc.verified) }}
       {{ status('premium', 'Премиум', acc.premium) }}
@@ -5115,11 +5082,16 @@ function renderPresetDetail(){
   html+='<div class="preset-account-toolbar">'
     +'<div class="account-summary" aria-label="Статистика пресета">'
     +'<span>Всего лайков <strong data-preset-total="likes_done">0</strong></span>'
-    +'<span>Всего дизлайков <strong data-preset-total="dislikes_done">0</strong></span>'
+    +'<span>Всего пропусков <strong data-preset-total="skips_done">0</strong></span>'
     +'<span>Отправлено сообщений <strong data-preset-total="messages_sent">0</strong></span></div>'
     +'<button type="button" class="copy-btn danger" onclick="removeBlockedPresetAccounts(this)"'
     +(accs.length?'':' disabled')+'>Удалить заблокированные</button>'
     +'<span id="removeBlockedStatus" class="hint" role="status"></span></div>';
+  html+='<div class="account-summary" aria-label="Статистика за запуск">'
+    +'<span>За запуск</span>'
+    +'<span>Лайки <strong data-preset-run-job="like" data-preset-run-total="liked">0</strong></span>'
+    +'<span>Пропуски <strong data-preset-run-job="like" data-preset-run-total="unique_skipped">0</strong></span>'
+    +'<span>Сообщения <strong data-preset-run-job="broadcast" data-preset-run-total="sent">0</strong></span></div>';
   if(!accs.length){
     html+='<p class="hint">Пока ни одной анкеты. Нажми «Зарегать ещё» выше.</p>';
   }
@@ -5136,7 +5108,7 @@ function renderPresetDetail(){
       +'<div class="hint" data-account-location'+(a.city?'':' hidden')+' onclick="if(event.target.closest(\'a\'))event.stopPropagation()">'+accountLocation(a)+'</div>'
       +'<div class="account-summary">'
       +'<span>Лайки <strong data-account-stat="likes_done">'+esc(a.likes_done||'0')+'</strong></span>'
-      +'<span>Дизлайки <strong data-account-stat="dislikes_done">'+esc(a.dislikes_done||'0')+'</strong></span>'
+      +'<span>Пропуски <strong data-account-stat="skips_done">'+esc(a.skips_done||'0')+'</strong></span>'
       +'<span>Отправлено сообщений <strong data-account-stat="messages_sent">'+esc(a.messages_sent||'0')+'</strong></span>'
       +'<span class="account-status" data-preset-onboarding data-enabled="'+onboarded+'">Онбординг <strong>'+onboardingStatusText(onboarded)+'</strong></span>'
       +'<div class="account-flags preset-account-flag" onclick="event.stopPropagation()">'
@@ -5147,6 +5119,7 @@ function renderPresetDetail(){
       +renderAccountStatus('premium', 'Премиум', a.premium)
       +'<span class="account-status account-status--blocked">Заблокирован</span>'
       +'</div><div class="hint" data-like-progress hidden></div>'
+      +'<div class="hint" data-broadcast-progress hidden></div>'
       +(jwt?'<span class="jwt">JWT: '+esc(preview)+'</span>':'')+'</div>'
       +'<div class="account-actions" onclick="event.stopPropagation()">'
       +'<button class="copy-btn" type="button" data-copy="'+esc(jwt)+'" onclick="copyText(this)"'
@@ -5335,6 +5308,11 @@ function renderPresetJob(kind, state){
   if (!line) return;
   let status = state.running ? presetJobLabels[kind] : 'остановлено';
   const accounts = Object.values(state.accounts || {});
+  for (const output of document.querySelectorAll('#presetDetail [data-preset-run-job="' + kind + '"]')) {
+    const key = output.dataset.presetRunTotal;
+    const total = accounts.reduce((sum, account) => sum + (account[key] || 0), 0);
+    output.textContent = presetCountFormat.format(total);
+  }
   if (kind === 'broadcast') {
     if (state.running && accounts.length) {
       const active = accounts.filter(account => account.state !== 'stopped');
@@ -5347,6 +5325,12 @@ function renderPresetJob(kind, state){
       status += ' · ' + accounts[0].stopped_reason;
     }
     if (state.unavailable) status = 'статус рассылки недоступен';
+    for (const indicator of document.querySelectorAll('#presetDetail [data-broadcast-progress]')) {
+      const label = indicator.closest('[data-account-label]').dataset.accountLabel;
+      const sent = state.accounts?.[label]?.sent;
+      indicator.hidden = !Number.isSafeInteger(sent);
+      if (!indicator.hidden) indicator.textContent = 'Сообщений за запуск ' + presetCountFormat.format(sent);
+    }
   } else {
     if (state.running && accounts.some(account => account.state)) {
       const working = accounts.filter(account => account.state === 'polling' || account.state === 'liking').length;
@@ -5555,7 +5539,7 @@ def api_bulk_register():
             "verified": False,
             "premium": False,
             "likes_done": 0,
-            "dislikes_done": 0,
+            "skips_done": 0,
             "messages_sent": 0,
         })
         entry["used"] = True
@@ -5660,7 +5644,7 @@ def api_accounts_quick_add():
             "verified": False,
             "premium": False,
             "likes_done": 0,
-            "dislikes_done": 0,
+            "skips_done": 0,
             "messages_sent": 0,
         })
         added += 1
@@ -6427,9 +6411,7 @@ def api_accounts_redo_onboarding():
     return jsonify(ok=True, running=True)
 
 
-# ---- Массовое лайканье по пресету: параллельно по всем анкетам пресета, -----
-# с глобальной памятью уже встреченных анкет-кандидатов (SEEN_USERS) и
-# авто-резюмом после лимита (429) через ~20 минут, пока лента не опустеет. --
+# ---- Массовое лайканье по пресету. -----------------------------------------
 LIKE_COOLDOWN_SEC = 20 * 60
 LIKE_FEED_RECHECK_SEC = 10
 LIKE_FEED_RECHECK_MAX_SEC = 60
@@ -6611,13 +6593,14 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
 
     acc = ACCOUNTS.get(label)
     if not acc or not acc.get("jwt"):
-        return {"liked": 0, "disliked": 0, "skipped": 0, "unique_skipped": 0, "rounds": 0, "errors": 0,
+        return {"liked": 0, "skipped": 0, "unique_skipped": 0, "rounds": 0, "errors": 0,
                 "stopped_reason": "нет JWT"}
     preset = acc.get("preset")
     proxy = acc.get("proxy", "")
     c = _PresetClient(acc["jwt"], proxy, stop_event, tee)
 
     liked = skipped = errors = rounds = 0
+    handled_candidates: set[str] = set()
     skipped_candidate_ids: set[str] = set()
     stopped_reason = "остановлено"
     refresh_attempted = False
@@ -6687,8 +6670,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                     continue
 
                 publish("liking")
-                liked_before = liked
-                skip_reasons = {"seen_here": 0, "seen_elsewhere": 0, "seen_unknown": 0, "in_flight": 0}
+                liked_before, skipped_before = liked, skipped
+                unique_skipped_before = len(skipped_candidate_ids)
                 deferred_in_batch = unavailable_in_batch = 0
                 operation = "отправка лайка"
                 now = time.monotonic()
@@ -6699,16 +6682,15 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                         if stop_event.is_set():
                             break
                         candidate_id = candidate["id"]
+                        if candidate_id in handled_candidates:
+                            skipped += 1
+                            skipped_candidate_ids.add(candidate_id)
+                            continue
                         if deferred_candidates.get(candidate_id, 0) > time.monotonic():
                             deferred_in_batch += 1
                             continue
                         try:
-                            outcome = _like_unseen_user(c, candidate_id, label)
-                            if outcome != "liked":
-                                skipped += 1
-                                skipped_candidate_ids.add(candidate_id)
-                                skip_reasons[outcome] += 1
-                                continue
+                            c.call("POST", DATING_ACTION_PATH, json={"user": candidate_id, "type": 0})
                         except _WebClientResponseError as exc:
                             payload = _like_error_payload(exc) if exc.status_code in (400, 403) else {}
                             if exc.status_code == 400 and any(
@@ -6735,9 +6717,13 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                                 raise
                             errors += 1
                             unavailable_in_batch += 1
+                            handled_candidates.add(candidate_id)
+                            skipped_candidate_ids.add(candidate_id)
+                            skipped += 1
                             tee(f"Кандидат {candidate_id} недоступен (HTTP {exc.status_code}).")
                             continue
                         conflict_streak = 0
+                        handled_candidates.add(candidate_id)
                         name = candidate.get("name") or "Без имени"
                         age = candidate.get("age")
                         person = f"{name}, {age}" if age else name
@@ -6748,23 +6734,19 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                         if stop_event.wait(random.uniform(delay_min, delay_max)):
                             break
                 finally:
-                    skipped_in_batch = sum(skip_reasons.values())
-                    in_flight_in_batch = skip_reasons["in_flight"]
-                    seen_in_batch = skipped_in_batch - in_flight_in_batch
+                    skipped_in_batch = skipped - skipped_before
+                    new_skips = len(skipped_candidate_ids) - unique_skipped_before
+                    if new_skips:
+                        _increment_account_stat(label, acc, "skips_done", tee, amount=new_skips)
                     details = []
-                    if skipped_in_batch:
-                        details.append(
-                            f"в общей истории {seen_in_batch} (эта анкета {skip_reasons['seen_here']}, "
-                            f"другие анкеты {skip_reasons['seen_elsewhere']}, без автора {skip_reasons['seen_unknown']}), "
-                            f"лайк в работе {in_flight_in_batch}"
-                        )
                     if deferred_in_batch:
                         details.append(f"отложено {deferred_in_batch}")
                     if unavailable_in_batch:
                         details.append(f"недоступно {unavailable_in_batch}")
-                    if details:
+                    if skipped_in_batch or details:
+                        suffix = " · " + " · ".join(details) if details else ""
                         tee(f"пачка {rounds} · лайков {liked - liked_before}, "
-                            f"пропусков {skipped_in_batch} из {len(batch)} · " + " · ".join(details))
+                            f"пропусков {skipped_in_batch} из {len(batch)}{suffix}")
 
             except _AccountBlockedError:
                 stopped_reason = ACCOUNT_BLOCKED_MESSAGE
@@ -6826,7 +6808,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
 
             candidate_ids = frozenset(candidate["id"] for candidate in batch)
             repeated = candidate_ids in no_progress_batches
-            if not repeated and seen_in_batch == len(batch):
+            if not repeated and skipped_in_batch == len(batch):
                 repeated = candidate_ids.issubset(set().union(*no_progress_batches))
             no_progress_batches.add(candidate_ids)
             if repeated or len(no_progress_batches) >= LIKE_MAX_NO_PROGRESS_BATCHES:
@@ -6843,7 +6825,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
     finally:
         c.close()
 
-    return {"liked": liked, "disliked": 0, "skipped": skipped, "unique_skipped": len(skipped_candidate_ids),
+    return {"liked": liked, "skipped": skipped, "unique_skipped": len(skipped_candidate_ids),
             "rounds": rounds, "errors": errors,
             "stopped_reason": stopped_reason}
 
@@ -7008,7 +6990,7 @@ BROADCAST_START_SPREAD_SEC = 4
 BROADCAST_JOBS_LOCK = threading.Lock()
 BROADCAST_JOBS: dict[str, dict] = {}  # preset -> {"running","stop_event","log","accounts"}
 BROADCAST_PENDING_FILE = DATA_DIR / "broadcast_pending.json"
-BROADCAST_PENDING_LOCK = threading.Lock()
+BROADCAST_PENDING_LOCK = threading.RLock()
 BROADCAST_ACTIVE_CHATS: set[str] = set()
 
 
@@ -7026,16 +7008,28 @@ BROADCAST_PENDING = _load_broadcast_pending()
 
 
 def _queue_broadcast_chats(label: str, user_id: str, chats: dict) -> dict:
+    recipients = {
+        chat_id: recipient_id for chat_id, chat in chats.items()
+        if (recipient_id := _chat_recipient_id(chat, user_id))
+    }
     with BROADCAST_PENDING_LOCK:
-        added = {}
+        _backfill_messaged_recipients(recipients)
+        updates = {}
         for chat_id, chat in chats.items():
-            if chat_id not in BROADCAST_PENDING and not _was_messaged(chat_id):
-                added[chat_id] = {
+            recipient_id = recipients.get(chat_id, "")
+            entry = BROADCAST_PENDING.get(chat_id)
+            if entry is None and not _was_messaged(chat_id, recipient_id):
+                updates[chat_id] = {
                     "by": label, "user_id": user_id, "person": _chat_view_person(chat.get("interlocutor")),
+                    "recipient_id": recipient_id,
                 }
-        if added:
-            _write_json(BROADCAST_PENDING_FILE, {**BROADCAST_PENDING, **added})
-            BROADCAST_PENDING.update(added)
+            elif (entry is not None and recipient_id and not entry.get("recipient_id")
+                  and entry.get("by") == label and entry.get("user_id") == user_id
+                  and chat_id not in BROADCAST_ACTIVE_CHATS):
+                updates[chat_id] = {**entry, "recipient_id": recipient_id}
+        if updates:
+            _write_json(BROADCAST_PENDING_FILE, {**BROADCAST_PENDING, **updates})
+            BROADCAST_PENDING.update(updates)
         return {chat_id: entry for chat_id, entry in BROADCAST_PENDING.items()
                 if entry.get("by") == label and entry.get("user_id") == user_id}
 
@@ -7060,6 +7054,18 @@ def _claim_broadcast_chat(chat_id: str, entry: dict) -> bool:
         return True
 
 
+def _reserve_broadcast_send(chat_id: str, entry: dict) -> bool:
+    recipient_id = entry["recipient_id"]
+    with BROADCAST_PENDING_LOCK:
+        if _was_messaged(chat_id, recipient_id) or any(
+            key != chat_id and pending.get("recipient_id") == recipient_id and pending.get("message_id")
+            for key, pending in BROADCAST_PENDING.items()
+        ):
+            return False
+        _save_broadcast_pending(chat_id, entry)
+        return True
+
+
 def _stop_broadcast_workers(stop_event: threading.Event) -> None:
     with ACCOUNT_PROXY_CHANGED:
         stop_event.set()
@@ -7080,6 +7086,21 @@ def _chat_page_results(result: object) -> list[dict]:
 _CHAT_VIEW_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _CHAT_LIST_PAGE_SIZE = 20
 _CHAT_HISTORY_PAGE_SIZE = 40
+
+
+def _chat_peer_id(value: object, user_id: str) -> str:
+    if type(value) not in (str, int):
+        return ""
+    candidate = str(value)
+    return candidate if candidate != user_id and _CHAT_VIEW_ID.fullmatch(candidate) else ""
+
+
+def _chat_recipient_id(chat: dict, user_id: str) -> str:
+    interlocutor = chat.get("interlocutor")
+    if isinstance(interlocutor, dict) and (recipient_id := _chat_peer_id(interlocutor.get("id"), user_id)):
+        return recipient_id
+    last = chat.get("lastMessage")
+    return _chat_peer_id(last.get("ownerId"), user_id) if isinstance(last, dict) else ""
 
 
 def _chat_view_person(interlocutor: object) -> dict:
@@ -7334,13 +7355,15 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                     pending = _queue_broadcast_chats(label, my_id, chats)
 
                 checked += len(chats)
+                unidentified_recipients = 0
                 for chat_id, entry in pending.items():
                     if stop_event.is_set():
                         break
                     if not _claim_broadcast_chat(chat_id, entry):
                         continue
                     try:
-                        if _was_messaged(chat_id):
+                        recipient_id = _chat_peer_id(entry.get("recipient_id"), my_id)
+                        if _was_messaged(chat_id, recipient_id):
                             _save_broadcast_pending(chat_id, None)
                             continue
                         operation = f"проверка чата {chat_id}"
@@ -7352,17 +7375,19 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                             message_id = entry.get("message_id")
                             confirmed = bool(message_id and str(last.get("id") or "") == message_id)
                             replied = str(last.get("ownerId") or "") == my_id
-                            if not confirmed and (message_id or not replied):
+                            if not recipient_id or (not confirmed and (message_id or not replied)):
                                 for message in _broadcast_pages(request_chat, path, _CHAT_HISTORY_PAGE_SIZE):
+                                    if not recipient_id:
+                                        recipient_id = _chat_peer_id(message.get("ownerId"), my_id)
                                     if message_id and str(message.get("id") or "") == message_id:
                                         confirmed = True
-                                        break
                                     if str(message.get("ownerId") or "") == my_id:
                                         replied = True
-                                        if not message_id:
-                                            break
+                                    if recipient_id and (confirmed or (replied and not message_id)):
+                                        break
                             if replied and not confirmed:
-                                _mark_messaged(chat_id, label, "(уже отвечали — найдено в истории)")
+                                _mark_messaged(chat_id, label, "(уже отвечали — найдено в истории)",
+                                                recipient_id=recipient_id)
                                 _save_broadcast_pending(chat_id, None)
                                 continue
 
@@ -7378,17 +7403,26 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                                     continue
                                 message_id = str(uuid.uuid4())
                             if not confirmed:
+                                if not recipient_id:
+                                    unidentified_recipients += 1
+                                    continue
+                                if entry.get("message_id") and not entry.get("recipient_id"):
+                                    entry = {**entry, "recipient_id": recipient_id}
+                                    _save_broadcast_pending(chat_id, entry)
                                 if time.time() - entry.get("attempted_at", 0) < BROADCAST_POLL_SEC:
                                     continue
                                 operation = f"отправка в чат {chat_id}"
-                                _save_broadcast_pending(chat_id, {
-                                    **entry, "message_id": message_id, "text": text, "attempted_at": time.time(),
-                                })
+                                if not _reserve_broadcast_send(chat_id, {
+                                    **entry, "recipient_id": recipient_id, "message_id": message_id,
+                                    "text": text, "attempted_at": time.time(),
+                                }):
+                                    continue
                                 request_chat("POST", path, json={"id": message_id, "text": text, "attaches": []})
                         except (_WebClientResponseError, httpx.RequestError, ValueError) as exc:
                             status = exc.status_code if isinstance(exc, _WebClientResponseError) else None
                             if status in (404, 410):
-                                _save_broadcast_pending(chat_id, None)
+                                if not entry.get("message_id"):
+                                    _save_broadcast_pending(chat_id, None)
                                 errors += 1
                                 tee(f"{operation}: чат недоступен ({status})")
                                 continue
@@ -7399,7 +7433,7 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                             retry_reason = describe_error(operation, exc)
                             continue
 
-                        _mark_messaged(chat_id, label, text, sent={
+                        _mark_messaged(chat_id, label, text, recipient_id=recipient_id, sent={
                             "message_id": message_id, "user_id": my_id, "person": person,
                         })
                         sent += 1
@@ -7407,11 +7441,14 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                         _save_broadcast_pending(chat_id, None)
                         message_log = f"MSG #{sent} -> {name or '?'}: {text!r}"
                         tee(f"{message_log} (подтверждено в истории)" if confirmed else message_log)
+                        report(sent=sent)
                         if stop_event.wait(random.uniform(delay_min, delay_max)):
                             break
                     finally:
                         with BROADCAST_PENDING_LOCK:
                             BROADCAST_ACTIVE_CHATS.discard(chat_id)
+                if unidentified_recipients:
+                    tee(f"Пропущено чатов без ID собеседника: {unidentified_recipients}.")
             except _AccountBlockedError:
                 stopped_reason = ACCOUNT_BLOCKED_MESSAGE
                 break
