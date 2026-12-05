@@ -6904,7 +6904,16 @@ def _run_preset_like_job(preset: str) -> None:
     preset_cfg = _load_presets().get(preset) or {}
     feed_filter = _preset_feed_filter(preset_cfg)
     delay_min, delay_max = _preset_delay(preset_cfg, "like_delay_min", "like_delay_max", 0.5, 1.5)
-    timings = PresetTimings("like", preset, len(accs))
+
+    def log(message):
+        with LIKE_JOBS_LOCK:
+            job["log"].append(message)
+            excess = len(job["log"]) - LIKE_LOG_MAX_LINES
+            if excess > 0:
+                del job["log"][:excess]
+                job["log_offset"] = job.get("log_offset", 0) + excess
+
+    timings = PresetTimings("like", preset, len(accs), on_report=log)
     job["log"].append(f"Старт: {len(accs)} анкет(ы), лайкаю параллельно (пауза {delay_min}-{delay_max} сек)...")
     with LIKE_JOBS_LOCK:
         job["accounts"] = {
@@ -6915,12 +6924,7 @@ def _run_preset_like_job(preset: str) -> None:
         prefix = f"[{preset}, анкета №{number}]"
 
         def tee(message):
-            with LIKE_JOBS_LOCK:
-                job["log"].append(f"{prefix} {message}")
-                excess = len(job["log"]) - LIKE_LOG_MAX_LINES
-                if excess > 0:
-                    del job["log"][:excess]
-                    job["log_offset"] = job.get("log_offset", 0) + excess
+            log(f"{prefix} {message}")
 
         def report(**changes):
             with LIKE_JOBS_LOCK:
@@ -7608,14 +7612,21 @@ def _run_preset_broadcast_job(preset: str, messages: list[str]) -> None:
         return
     preset_cfg = _load_presets().get(preset) or {}
     delay_min, delay_max = _preset_delay(preset_cfg, "msg_delay_min", "msg_delay_max", 0.5, 1.5)
-    timings = PresetTimings("broadcast", preset, len(accs))
+
+    def log(message):
+        with BROADCAST_JOBS_LOCK:
+            job["log"].append(message)
+
+    timings = PresetTimings("broadcast", preset, len(accs), on_report=log)
     job["log"].append(f"Старт рассылки: {len(accs)} анкет(ы), сообщений в списке: {len(messages)}, пауза {delay_min}-{delay_max} сек.")
     with BROADCAST_JOBS_LOCK:
         job["accounts"].update({label: {"state": "polling", "sent": 0, "checked": 0, "errors": 0} for label, _ in accs})
 
     def worker(label, number, start_delay):
         prefix = f"[{preset}, анкета №{number}]"
-        tee = lambda m: job["log"].append(f"{prefix} {m}")
+
+        def tee(message):
+            log(f"{prefix} {message}")
 
         def report(**changes):
             with BROADCAST_JOBS_LOCK:

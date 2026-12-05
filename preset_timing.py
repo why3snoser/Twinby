@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Lock
 from time import monotonic
@@ -22,8 +23,10 @@ class _Timing:
 
 
 class PresetTimings:
-    def __init__(self, mode: str, preset: str, account_count: int):
+    def __init__(self, mode: str, preset: str, account_count: int, *,
+                 on_report: Callable[[str], None] | None = None):
         self._prefix = f"preset-timing mode={mode} preset={preset!r} accounts={account_count}"
+        self._on_report = on_report
         self._lock = Lock()
         self._window_started = monotonic()
         self._samples: dict[str, _Timing] = {}
@@ -54,7 +57,10 @@ class PresetTimings:
             self._window_started = now
 
         metrics = " ".join(timing.format(name) for name, timing in snapshot.items())
+        report = f"{self._prefix} window={window_sec:.1f}s final={int(final)} {metrics}"
+        if self._on_report is not None:
+            self._on_report(report)
         try:
-            print(f"{self._prefix} window={window_sec:.1f}s final={int(final)} {metrics}", flush=True)
+            print(report, flush=True)
         except (OSError, ValueError):
             pass
