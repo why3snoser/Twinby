@@ -237,6 +237,7 @@ if str(PROJECT_DIR) not in sys.path:
 import twinby_onboard as tw
 from cities import RUSSIAN_CITIES, canonical_city_name, get_cities_json, get_city_points
 from preset_request_limiter import PresetRequestLimiter, PresetRequestStopped
+from preset_timing import PresetTimings
 
 def _has_persistent_mount(path: Path, mount_table: str) -> bool:
     mount_points = {}
@@ -1285,7 +1286,10 @@ def _saved_account_result(match) -> dict:
             "city": account.get("city", "")}
 
 
-def _increment_account_stat(label: str, acc: dict, field: str, tee, *, amount: int = 1) -> None:
+def _increment_account_stat(label: str, acc: dict, field: str, tee, *,
+                            timings: PresetTimings, amount: int = 1) -> None:
+    started = time.perf_counter()
+    save_error = None
     try:
         with ACCOUNTS_LOCK:
             if ACCOUNTS.get(label) is not acc:
@@ -1293,7 +1297,10 @@ def _increment_account_stat(label: str, acc: dict, field: str, tee, *, amount: i
             acc[field] = (acc.get(field) or 0) + amount
             _save_accounts(ACCOUNTS)
     except OSError as exc:
-        tee(f"Не удалось сохранить статистику аккаунта: {exc}")
+        save_error = exc
+    timings.record_save((time.perf_counter() - started) * 1000)
+    if save_error is not None:
+        tee(f"Не удалось сохранить статистику аккаунта: {save_error}")
 
 
 def _load_vk_pool() -> list[dict]:
@@ -4177,10 +4184,11 @@ _preset_request_limiter = PresetRequestLimiter()
 
 
 class _PresetClient:
-    def __init__(self, token, proxy, stop_event, tee):
+    def __init__(self, token, proxy, stop_event, tee, timings: PresetTimings):
         self._client = None
         self._stop_event = stop_event
         self._tee = tee
+        self._timings = timings
         self.reconfigure(token, proxy)
 
     def reconfigure(self, token, proxy):
@@ -4197,7 +4205,13 @@ class _PresetClient:
         )
 
     def call(self, method, path, **kwargs):
-        return _preset_request_limiter.call(self._stop_event, self._gateway, self._request, method, path, **kwargs)
+        return _preset_request_limiter.call(
+            self._stop_event, self._gateway, self._request, method, path,
+            on_timing=self._record_timing, **kwargs,
+        )
+
+    def _record_timing(self, queue_ms: float, request_ms: float) -> None:
+        self._timings.record_request(self.proxy_address, queue_ms, request_ms)
 
     def _request(self, method, path, **kwargs):
         if self._client is None:
@@ -6615,7 +6629,7 @@ def _like_limit_delay(error: _WebClientResponseError) -> int | None:
 
 def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                            delay_min: float = 0.5, delay_max: float = 1.5, *,
-                           feed_filter: dict | None = None, report=None) -> dict:
+                           timings: PresetTimings, feed_filter: dict | None = None, report=None) -> dict:
     """Проверяет ленту одной анкеты до остановки или отказа в доступе."""
     import random
 
@@ -6626,7 +6640,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
     preset = acc.get("preset")
     proxy = acc.get("proxy", "")
     jwt = acc["jwt"]
-    c = _PresetClient(jwt, proxy, stop_event, tee)
+    c = _PresetClient(jwt, proxy, stop_event, tee, timings)
 
     liked = skipped = errors = rounds = 0
     handled_candidates: set[str] = set()
@@ -6759,7 +6773,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                         age = candidate.get("age")
                         person = f"{name}, {age}" if age else name
                         liked += 1
-                        _increment_account_stat(label, acc, "likes_done", tee)
+                        _increment_account_stat(label, acc, "likes_done", tee, timings=timings)
                         tee(f"LIKE #{liked}: {person}")
                         publish("liking")
                         if stop_event.wait(random.uniform(delay_min, delay_max)):
@@ -6768,7 +6782,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                     skipped_in_batch = skipped - skipped_before
                     new_skips = len(skipped_candidate_ids) - unique_skipped_before
                     if new_skips:
-                        _increment_account_stat(label, acc, "skips_done", tee, amount=new_skips)
+                        _increment_account_stat(label, acc, "skips_done", tee, timings=timings, amount=new_skips)
                     details = []
                     if deferred_in_batch:
                         details.append(f"отложено {deferred_in_batch}")
@@ -6890,6 +6904,7 @@ def _run_preset_like_job(preset: str) -> None:
     preset_cfg = _load_presets().get(preset) or {}
     feed_filter = _preset_feed_filter(preset_cfg)
     delay_min, delay_max = _preset_delay(preset_cfg, "like_delay_min", "like_delay_max", 0.5, 1.5)
+    timings = PresetTimings("like", preset, len(accs))
     job["log"].append(f"Старт: {len(accs)} анкет(ы), лайкаю параллельно (пауза {delay_min}-{delay_max} сек)...")
     with LIKE_JOBS_LOCK:
         job["accounts"] = {
@@ -6913,7 +6928,7 @@ def _run_preset_like_job(preset: str) -> None:
 
         try:
             res = _like_loop_for_account(label, stop_event, tee, delay_min=delay_min, delay_max=delay_max,
-                                         feed_filter=feed_filter, report=report)
+                                         feed_filter=feed_filter, report=report, timings=timings)
         except Exception as exc:
             reason = f"Ошибка фоновой задачи: {exc}"
             report(state="stopped", stopped_reason=reason, next_check_at="")
@@ -6939,6 +6954,7 @@ def _run_preset_like_job(preset: str) -> None:
     finally:
         for thread in threads:
             thread.join()
+        timings.flush()
 
     _save_accounts(ACCOUNTS)
     job["log"].append("Все анкеты пресета завершили (или были остановлены).")
@@ -7325,7 +7341,7 @@ def _broadcast_pages(request_chat, path: str, size: int):
 
 
 def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: threading.Event, tee, report,
-                                delay_min: float = 0.5, delay_max: float = 1.5) -> dict:
+                                delay_min: float = 0.5, delay_max: float = 1.5, *, timings: PresetTimings) -> dict:
     """Сохраняет найденные чаты и сверяет историю перед отправкой."""
     import random
 
@@ -7336,7 +7352,7 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
     proxy = acc.get("proxy", "")
     my_id = str(acc.get("user_id") or "")
     jwt = acc["jwt"]
-    c = _PresetClient(jwt, proxy, stop_event, tee)
+    c = _PresetClient(jwt, proxy, stop_event, tee, timings)
     sent = checked = errors = 0
     stopped_reason = "остановлено"
     retry_delay = BROADCAST_POLL_SEC
@@ -7495,7 +7511,7 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                             "message_id": message_id, "user_id": my_id, "person": person,
                         })
                         sent += 1
-                        _increment_account_stat(label, acc, "messages_sent", tee)
+                        _increment_account_stat(label, acc, "messages_sent", tee, timings=timings)
                         _save_broadcast_pending(chat_id, None)
                         message_log = f"MSG #{sent} -> {name or '?'}: {text!r}"
                         tee(f"{message_log} (подтверждено в истории)" if confirmed else message_log)
@@ -7592,6 +7608,7 @@ def _run_preset_broadcast_job(preset: str, messages: list[str]) -> None:
         return
     preset_cfg = _load_presets().get(preset) or {}
     delay_min, delay_max = _preset_delay(preset_cfg, "msg_delay_min", "msg_delay_max", 0.5, 1.5)
+    timings = PresetTimings("broadcast", preset, len(accs))
     job["log"].append(f"Старт рассылки: {len(accs)} анкет(ы), сообщений в списке: {len(messages)}, пауза {delay_min}-{delay_max} сек.")
     with BROADCAST_JOBS_LOCK:
         job["accounts"].update({label: {"state": "polling", "sent": 0, "checked": 0, "errors": 0} for label, _ in accs})
@@ -7609,7 +7626,7 @@ def _run_preset_broadcast_job(preset: str, messages: list[str]) -> None:
             return
         try:
             res = _broadcast_loop_for_account(label, messages, stop_event, tee, report,
-                                              delay_min=delay_min, delay_max=delay_max)
+                                              delay_min=delay_min, delay_max=delay_max, timings=timings)
         except Exception as exc:
             reason = f"{type(exc).__name__}: {exc}"
             tee(f"Ошибка фоновой задачи: {reason}")
@@ -7634,6 +7651,7 @@ def _run_preset_broadcast_job(preset: str, messages: list[str]) -> None:
     finally:
         for thread in threads:
             thread.join()
+        timings.flush()
 
     job["log"].append("Все анкеты пресета завершили рассылку (или были остановлены).")
 

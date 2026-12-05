@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from threading import Condition
-from time import monotonic
+from time import monotonic, perf_counter
 
 import httpx
 
@@ -97,7 +97,8 @@ class PresetRequestLimiter:
             self._capacity = capacity
         return self._capacity
 
-    def call(self, stop_event, gateway: str, request, /, *args, count_success=True, **kwargs):
+    def call(self, stop_event, gateway: str, request, /, *args, count_success=True, on_timing=None, **kwargs):
+        queued_at = perf_counter() if on_timing is not None else None
         ticket = (gateway, object())
         with self._changed:
             state = self._gateways.setdefault(gateway, _Gateway())
@@ -120,9 +121,12 @@ class PresetRequestLimiter:
                 self._changed.notify_all()
 
         success = network_failure = False
+        request_started = None
         try:
             if stop_event.is_set():
                 raise PresetRequestStopped
+            if queued_at is not None:
+                request_started = perf_counter()
             result = request(*args, **kwargs)
             success = count_success
             return result
@@ -130,6 +134,7 @@ class PresetRequestLimiter:
             network_failure = True
             raise
         finally:
+            request_finished = perf_counter() if request_started is not None else None
             with self._changed:
                 self._active -= 1
                 state.active -= 1
@@ -146,3 +151,5 @@ class PresetRequestLimiter:
                         state.successes = 0
                         state.failures = 0
                 self._changed.notify_all()
+            if request_started is not None:
+                on_timing((request_started - queued_at) * 1000, (request_finished - request_started) * 1000)
