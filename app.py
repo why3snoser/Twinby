@@ -222,6 +222,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--demo-profile"]:
 
 
 from flask import Flask, jsonify, render_template_string, request, redirect, send_from_directory
+from traffik_roster import TraffikRoster
 from jinja2.utils import htmlsafe_json_dumps
 from curl_cffi import requests as cffi_requests
 from curl_cffi import CurlHttpVersion
@@ -1023,6 +1024,7 @@ EMPTY_CHATS_PATH = "/api/chats/chat/empty/v2/"   # GET ?size=&page= → {count,n
 
 # Хранилище аккаунтов — файл, переживает рестарт. Формат: {label: {vk_token, jwt, user_id, name}}
 ACCOUNTS_FILE = DATA_DIR / "accounts.json"
+TRAFFIK_ROSTER = TraffikRoster(DATA_DIR)
 SETTINGS_FILE = DATA_DIR / "onboarding_settings.json"
 # Пул сырых VK access token'ов, вставленных в Настройках списком. Формат: список
 # {"token": str, "used": bool, "user_id": str, "name": str, "error": str|None}.
@@ -4923,6 +4925,21 @@ PAGE_PRESETS = r"""
 </div>
 <p class="hint" id="poolStatsLine">Пул VK-токенов: загрузка...</p>
 
+<section id="traffikRoster">
+  <style>
+    #traffikRoster {margin-bottom:16px}
+    #traffikRoster [data-roster-status] {margin:3px 0 10px;color:var(--muted);font-size:12px}
+    #traffikRoster .traffik-roster-card {display:block}
+    #traffikRoster summary {cursor:pointer;overflow-wrap:anywhere}
+    #traffikRoster small {margin-left:8px;color:var(--muted)}
+    #traffikRoster ul {margin:10px 0 0;padding-left:24px}
+    #traffikRoster li,#traffikRoster .traffik-roster-card p {font-size:13px;overflow-wrap:anywhere}
+  </style>
+  <h3>Пресеты Traffik</h3>
+  <p data-roster-status aria-live="polite">Загружаем мемберов…</p>
+  <div data-roster-list></div>
+</section>
+<script src="/static/traffik-roster.js" defer></script>
 <div id="presetsList"></div>
 <div id="presetDetail" style="display:none"></div>
 <div id="presetLog" class="preset-log" aria-label="Журнал пресета"></div>
@@ -5656,6 +5673,13 @@ async function requestPresetJob(kind, action){
 document.addEventListener('DOMContentLoaded',()=>{loadPresets();loadVkPoolStats();});
 </script>
 """
+
+@app.get("/api/traffik-roster")
+def api_traffik_roster():
+    response = jsonify(TRAFFIK_ROSTER.view())
+    response.cache_control.no_store = True
+    return response
+
 
 @app.route("/presets")
 def presets_page():
@@ -7930,4 +7954,5 @@ def spa_page():
 
 
 if __name__ == "__main__":
+    TRAFFIK_ROSTER.start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
