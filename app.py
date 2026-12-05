@@ -1970,6 +1970,16 @@ button:disabled { opacity: .5; cursor: default; }
 .acct-card { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin: 9px 0; padding: 16px 18px; transition: border-color .22s; }
 .acct-card > .info { min-width: 0; flex: 1 1 210px; }
 .acct-card[data-account-label] { cursor: pointer; }
+#presetAccountList .acct-card[data-account-premium="true"] {
+  --premium-outline: #b59860; --premium-ink: #f2d394;
+  border-color: var(--premium-outline); box-shadow: inset 3px 0 0 var(--premium-outline);
+}
+:root[data-theme="light"] #presetAccountList .acct-card[data-account-premium="true"] {
+  --premium-outline: #a6803b; --premium-ink: #755019;
+}
+#presetAccountList [data-account-premium="true"] [data-account-flag="premium"] {
+  color: var(--premium-ink); border-color: var(--premium-outline);
+}
 .account-title {
   padding: 0; border: 0; background: none; color: var(--ink); font-weight: 650;
   text-align: start; overflow-wrap: anywhere;
@@ -2966,6 +2976,7 @@ async function saveAccountFlag(label, checkbox){
       const input=view.querySelector('.account-flags input[name="'+flag+'"]');
       if(input) input.checked=enabled;
     }
+    if(flag==='premium' && typeof reorderPresetAccounts === 'function') reorderPresetAccounts();
   } catch {
     checkbox.checked=!enabled;
     error.textContent='Не удалось сохранить статус. Попробуйте ещё раз.';
@@ -3534,7 +3545,7 @@ PAGE_ACCOUNTS = """
 <h3 class="account-overview-title">Аккаунты <span class="hint">· {{ account_count }}</span></h3>
 {% for preset, rows in account_groups.items() %}
 <section class="account-overview-group">
-  <h4>{{ preset or 'Без пресета' }} <span class="hint">· {{ rows|length }}</span></h4>
+  <h4>{{ preset }} <span class="hint">· {{ rows|length }}</span></h4>
   <ul>
     {% for label, acc in rows %}
     <li class="account-overview-row" data-account-label="{{ label }}" data-account-blocked="{{ 'true' if acc.moderation_status == 3 else 'false' }}">
@@ -3549,7 +3560,6 @@ PAGE_ACCOUNTS = """
         <span>Сообщения <strong data-account-stat="messages_sent">{{ acc.messages_sent or 0 }}</strong></span>
         {% if acc.verified %}<span class="account-status" data-account-flag="verified" data-enabled="true">Верификация</span>{% endif %}
         {% if acc.premium %}<span class="account-status" data-account-flag="premium" data-enabled="true">Премиум</span>{% endif %}
-        {% if preset and not acc.preset %}<span class="account-status">Снята с пресета</span>{% endif %}
         <span class="account-status account-status--blocked">Заблокирована</span>
       </div>
     </li>
@@ -3558,7 +3568,7 @@ PAGE_ACCOUNTS = """
 </section>
 {% endfor %}
 {% else %}
-<p class="empty-state"><span class="empty-icon" aria-hidden="true"><span class="nav-icon icon-accounts"></span></span>Сохранённых аккаунтов пока нет.</p>
+<p class="empty-state"><span class="empty-icon" aria-hidden="true"><span class="nav-icon icon-accounts"></span></span>В пресетах пока нет анкет.</p>
 {% endif %}
 """
 
@@ -4294,19 +4304,23 @@ def accounts_page():
         if action == "remove" and _remove_saved_account(label):
             tee(f"Аккаунт '{label}' удалён")
 
+    presets = _load_presets()
+    if not isinstance(presets, dict):
+        presets = {}
     with ACCOUNTS_LOCK:
         groups = {}
         for label, account in ACCOUNTS.items():
-            preset = _preset_number_owner(account)
+            preset = account.get("preset")
+            if not isinstance(preset, str) or not preset or preset not in presets:
+                continue
             row = account.copy()
             number = row.get("preset_number")
-            row["preset_number"] = number if isinstance(preset, str) and preset and type(number) is int and number > 0 else None
-            group = preset if isinstance(preset, str) else ""
-            groups.setdefault(group, []).append((label, row))
+            row["preset_number"] = number if type(number) is int and number > 0 else None
+            groups.setdefault(preset, []).append((label, row))
     for rows in groups.values():
         rows.sort(key=lambda item: (item[1]["preset_number"] is None, item[1]["preset_number"] or 0,
                                     item[0].casefold()))
-    groups = dict(sorted(groups.items(), key=lambda item: (not item[0], item[0].casefold())))
+    groups = dict(sorted(groups.items(), key=lambda item: item[0].casefold()))
     return _render(PAGE_ACCOUNTS, "accounts", log_buf, error, account_groups=groups,
                    account_count=sum(map(len, groups.values())))
 
@@ -4940,7 +4954,22 @@ function loadAccountsCache(cb){
 
 function accountsForPreset(name){
   return Object.entries(ACCOUNTS_CACHE).filter(([,account])=>account.preset===name)
-    .sort((left,right)=>left[1].preset_number-right[1].preset_number);
+    .sort(([,left],[,right])=>Number(Boolean(right.premium))-Number(Boolean(left.premium))
+      || left.preset_number-right.preset_number);
+}
+
+function reorderPresetAccounts(){
+  const list=document.getElementById('presetAccountList');
+  if(!list || !OPEN_PRESET) return;
+  const cards=new Map(Array.from(list.children, card=>[card.dataset.accountLabel,card]));
+  let next=list.firstElementChild;
+  for(const [label,account] of accountsForPreset(OPEN_PRESET)){
+    const card=cards.get(label);
+    if(!card) continue;
+    card.dataset.accountPremium=String(Boolean(account.premium));
+    if(card===next) next=next.nextElementSibling;
+    else list.insertBefore(card,next);
+  }
 }
 
 const presetCountFormat = new Intl.NumberFormat('ru-RU');
@@ -5203,11 +5232,13 @@ function renderPresetDetail(){
   if(!accs.length){
     html+='<p class="hint">Пока ни одной анкеты. Нажми «Зарегать ещё» выше.</p>';
   }
+  html+='<div id="presetAccountList">';
   for(const [label,a] of accs){
     const onboarded=a.onboarded===true;
     const jwt=a.jwt||'';
     const preview=jwt.length>61?jwt.slice(0,60)+'…':jwt;
     html+='<div class="acct-card" data-account-label="'+esc(label)+'" data-account-blocked="'+(a.moderation_status===3)+'"'
+      +' data-account-premium="'+Boolean(a.premium)+'"'
       +(a.dead && a.moderation_status!==3?' style="opacity:.55"':'')
       +' onclick="openAccountModal(this.dataset.accountLabel)">'
       +'<div class="info"><button class="account-title" type="button" aria-haspopup="dialog">'
@@ -5241,7 +5272,7 @@ function renderPresetDetail(){
       +'<span class="err" data-remove-account-status role="status" hidden></span></div></div>';
   }
 
-  html+='</fieldset>';
+  html+='</div></fieldset>';
   d.innerHTML=html;
   renderLiveAccountStats();
   refreshAccountStats();
