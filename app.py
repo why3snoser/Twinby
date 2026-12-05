@@ -1137,10 +1137,13 @@ def _add_preset_account(base_label: str, account: dict) -> str:
     return label
 
 
-def _remove_saved_account(label: str) -> bool:
+def _remove_saved_account(label: str, *, preset: str | None = None) -> bool:
     with ACCOUNTS_LOCK:
-        if label not in ACCOUNTS:
+        account = ACCOUNTS.get(label)
+        if account is None:
             return False
+        if preset is not None and account.get("preset") != preset:
+            raise ValueError("Анкета больше не входит в этот пресет.")
         remaining = ACCOUNTS.copy()
         del remaining[label]
         _save_accounts(remaining)
@@ -2000,6 +2003,21 @@ button:disabled { opacity: .5; cursor: default; }
 }
 .account-actions { max-width: 100%; }
 .account-actions form { margin: 0; }
+.account-overview-title { margin-block: 0 14px; }
+.account-overview-group { min-width: 0; margin-block: 14px; padding: 12px 14px; border: 1px solid var(--rim);
+  border-radius: var(--site-radius); background: var(--surface); }
+.account-overview-group h4 { margin: 0 0 4px; overflow-wrap: anywhere; }
+.account-overview-group ul { margin: 0; padding: 0; list-style: none; }
+.account-overview-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .7fr) minmax(0, 1.6fr);
+  align-items: baseline; gap: 6px 14px; padding-block: 10px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.account-overview-name, .account-overview-city { font-size: 14px; }
+.account-overview-name .account-number { margin-inline-end: 4px; }
+.account-overview-city { color: var(--muted); }
+.account-overview-row .account-summary { margin-top: 0; }
+@media (max-width: 650px) {
+  .account-overview-row { grid-template-columns: minmax(0, 1fr) minmax(0, .85fr); }
+  .account-overview-row .account-summary { grid-column: 1 / -1; }
+}
 .empty-state {
   display: flex; gap: 13px; align-items: center; margin: 20px 0 0; padding: 20px 0;
   border-top: 1px solid var(--line); color: var(--muted); font-size: 14px;
@@ -2009,28 +2027,52 @@ button:disabled { opacity: .5; cursor: default; }
 .swipe-card img { max-width: min(100%, 200px); max-height: 260px; border-radius: 12px; }
 .swipe-card .meta { color: var(--muted); font-size: 13px; }
 pre { max-height: 380px; padding: 14px; overflow: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--field); color: var(--ink); font: 13px/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
-.preset-log {
-  --log-like-ink: #a9d7ff;
-  --log-broadcast-ink: #ffda83;
-  --log-broadcast-bg: #382b17;
+.preset-log, .preset-account-progress {
+  --preset-like-ink: #76e4c7; --preset-like-bg: #153630;
+  --preset-broadcast-ink: #e6c0ff; --preset-broadcast-bg: #342343;
+  --preset-limit-ink: #ffcf8b; --preset-limit-bg: #362818;
+  --preset-error-ink: #ffabb5; --preset-error-bg: #391f29;
 }
-:root[data-theme="light"] .preset-log {
-  --log-like-ink: #24558a;
-  --log-broadcast-ink: #714500;
-  --log-broadcast-bg: #fff0c2;
+:root[data-theme="light"] :is(.preset-log, .preset-account-progress) {
+  --preset-like-ink: #086149; --preset-like-bg: #def6ee;
+  --preset-broadcast-ink: #69338d; --preset-broadcast-bg: #f2e7fa;
+  --preset-limit-ink: #805006; --preset-limit-bg: #fff2dc;
+  --preset-error-ink: #a02742; --preset-error-bg: #fceaf0;
 }
 .preset-log:not(:empty) {
-  margin-top: 12px; padding: 8px; max-height: 300px; overflow-y: auto;
-  background: var(--field); border-radius: 6px; font-size: 13px;
-  white-space: pre-wrap; overflow-wrap: anywhere;
+  display: grid; gap: 3px; margin-top: 12px; padding: 5px 9px;
+  max-height: 300px; overflow-y: auto; border: 1px solid var(--line);
+  background: var(--field); border-radius: 10px; font-size: 13px; line-height: 1.45;
 }
-.preset-log-row { padding: 2px 8px; border-inline-start: 3px solid transparent; }
-.preset-log-row[data-kind="like"] { color: var(--log-like-ink); }
-.preset-log-row[data-kind="broadcast"] {
-  margin-block: 2px; padding-block: 4px; border-radius: 4px;
-  color: var(--log-broadcast-ink); background: var(--log-broadcast-bg); border-inline-start-color: currentColor;
+.preset-log-row {
+  display: grid; grid-template-columns: 76px minmax(0, 1fr); align-items: baseline; gap: 8px;
+  padding: 5px 7px; border-inline-start: 2px solid transparent; border-radius: 5px;
+  color: var(--muted); overflow-wrap: anywhere;
 }
-.preset-log-row > strong { font-size: .85em; letter-spacing: .025em; }
+.preset-log-row:not([data-kind]) { grid-template-columns: minmax(0, 1fr); }
+.preset-log-row[data-level="error"], .preset-account-progress[data-state="retrying"] {
+  color: var(--preset-error-ink);
+}
+.preset-log-row[data-level="limit"], .preset-account-progress[data-state="waiting_limit"] {
+  color: var(--preset-limit-ink);
+}
+.preset-log-row[data-level="error"] { background: var(--preset-error-bg); border-inline-start-color: currentColor; }
+.preset-log-row[data-level="limit"] { background: var(--preset-limit-bg); border-inline-start-color: currentColor; }
+.preset-log-row[data-level="success"] { color: var(--preset-like-ink); }
+.preset-log-kind, .preset-limit-countdown {
+  width: fit-content; padding: 1px 6px; border-radius: 4px; font-size: 12px; font-weight: 650;
+}
+[data-kind="like"] > .preset-log-kind { color: var(--preset-like-ink); background: var(--preset-like-bg); }
+[data-kind="broadcast"] > .preset-log-kind { color: var(--preset-broadcast-ink); background: var(--preset-broadcast-bg); }
+.preset-log-account { color: var(--ink); margin-inline-end: 6px; }
+.preset-log-diagnostics { margin-top: 10px; color: var(--muted); font-size: 13px; }
+.preset-log-diagnostics > summary { cursor: pointer; width: fit-content; }
+.preset-log-diagnostics .preset-log { font: 12px/1.5 ui-monospace, monospace; }
+.preset-limit-countdown {
+  margin-inline-start: 7px; display: inline-block; color: var(--preset-limit-ink);
+  background: var(--preset-limit-bg); font-variant-numeric: tabular-nums;
+}
+.preset-limit-countdown[hidden] { display: none; }
 .log-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .log-table td, .log-table th { padding: 8px; border-bottom: 1px solid var(--line); text-align: left; overflow-wrap: anywhere; }
 .modal-overlay { position: fixed; z-index: 40; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(5, 6, 10, .74); animation: overlay-enter .25s ease; }
@@ -3488,40 +3530,32 @@ document.addEventListener('DOMContentLoaded',()=>{loadPhotoPool();loadVideoPool(
 """
 
 PAGE_ACCOUNTS = """
-<p class="hint">Здесь появляются уже зарегистрированные Twinby-аккаунты (с JWT). Чтобы зарегать новые —
-  вставь VK-токены во вкладке «Настройки», а затем жми «Зарегать» во вкладке «Пресеты».</p>
-
-{% macro status(flag, label, enabled) %}
-<span class="account-status" data-account-flag="{{ flag }}" data-enabled="{{ 'true' if enabled else 'false' }}">
-  {{ label }} <strong>{{ 'Да' if enabled else 'Нет' }}</strong>
-</span>
-{% endmacro %}
-
-{% if accounts %}
-<h3 style="margin-top:24px">Зарегистрированные аккаунты ({{ accounts|length }})</h3>
-{% for label, acc in accounts.items() %}
-<div class="acct-card" data-account-label="{{ label }}" data-account-blocked="{{ 'true' if acc.moderation_status == 3 else 'false' }}" onclick="openAccountModal(this.dataset.accountLabel)">
-  <div class="info">
-    <button class="account-title" type="button" aria-haspopup="dialog"><span class="account-number">№ {{ loop.index }} · </span><span data-account-name>{{ account_display_name(acc) }}</span></button>
-    <div class="account-summary">
-      <span>Лайки <strong data-account-stat="likes_done">{{ acc.likes_done or 0 }}</strong></span>
-      <span>Пропуски <strong data-account-stat="skips_done">{{ acc.skips_done or 0 }}</strong></span>
-      <span>Отправлено сообщений <strong data-account-stat="messages_sent">{{ acc.messages_sent or 0 }}</strong></span>
-      {{ status('verified', 'Верификация', acc.verified) }}
-      {{ status('premium', 'Премиум', acc.premium) }}
-      <span class="account-status account-status--blocked">Заблокирован</span>
-    </div>
-    {% if acc.jwt %}<span class="jwt">JWT: {{ acc.jwt|truncate(61, true, '…', 0) }}</span>{% endif %}
-  </div>
-  <div class="account-actions" onclick="event.stopPropagation()">
-    <button class="copy-btn" type="button" data-copy="{{ acc.jwt or '' }}" onclick="copyText(this)" {{ 'disabled' if not acc.jwt }}>Copy JWT</button>
-    <button class="copy-btn" type="button" data-vk-field="vk_id" onclick="copyVkField(this)" {{ 'disabled' if not acc.vk_id }}>Копировать номер</button>
-    <button class="copy-btn" type="button" data-vk-field="vk_pass" onclick="copyVkField(this)" {{ 'disabled' if not acc.vk_pass }}>Копировать пароль</button>
-    <form method="post" action="/accounts"><input type="hidden" name="label" value="{{ label }}">
-      <button class="copy-btn danger" type="submit" name="action" value="remove">Удалить</button>
-    </form>
-  </div>
-</div>
+{% if account_groups %}
+<h3 class="account-overview-title">Аккаунты <span class="hint">· {{ account_count }}</span></h3>
+{% for preset, rows in account_groups.items() %}
+<section class="account-overview-group">
+  <h4>{{ preset or 'Без пресета' }} <span class="hint">· {{ rows|length }}</span></h4>
+  <ul>
+    {% for label, acc in rows %}
+    <li class="account-overview-row" data-account-label="{{ label }}" data-account-blocked="{{ 'true' if acc.moderation_status == 3 else 'false' }}">
+      <div class="account-overview-name">
+        {% if acc.preset_number %}<span class="account-number">№ {{ acc.preset_number }}</span>{% endif %}
+        <strong data-account-name>{{ account_display_name(acc) }}</strong>
+      </div>
+      <span class="account-overview-city">{{ acc.city or 'Город не указан' }}</span>
+      <div class="account-summary">
+        <span>Лайки <strong data-account-stat="likes_done">{{ acc.likes_done or 0 }}</strong></span>
+        <span>Пропуски <strong data-account-stat="skips_done">{{ acc.skips_done or 0 }}</strong></span>
+        <span>Сообщения <strong data-account-stat="messages_sent">{{ acc.messages_sent or 0 }}</strong></span>
+        {% if acc.verified %}<span class="account-status" data-account-flag="verified" data-enabled="true">Верификация</span>{% endif %}
+        {% if acc.premium %}<span class="account-status" data-account-flag="premium" data-enabled="true">Премиум</span>{% endif %}
+        {% if preset and not acc.preset %}<span class="account-status">Снята с пресета</span>{% endif %}
+        <span class="account-status account-status--blocked">Заблокирована</span>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
 {% endfor %}
 {% else %}
 <p class="empty-state"><span class="empty-icon" aria-hidden="true"><span class="nav-icon icon-accounts"></span></span>Сохранённых аккаунтов пока нет.</p>
@@ -4129,7 +4163,7 @@ class _AccountBlockedError(RuntimeError):
     pass
 
 
-def _make_web_client(token: str, dry: bool, tee, proxy: str = ""):
+def _make_web_client(token: str, dry: bool, tee, proxy: str = "", *, log_requests: bool = True):
     """Создаёт WebClient с логированием. proxy (если задан) — закреплённый за
     аккаунтом прокси (ip:port:user:pass или уже готовый http://...)."""
     saved = _find_saved_account(jwt=token)
@@ -4141,7 +4175,7 @@ def _make_web_client(token: str, dry: bool, tee, proxy: str = ""):
             if saved and _account_is_blocked(saved[1]):
                 raise _AccountBlockedError(ACCOUNT_BLOCKED_MESSAGE)
             # Задачи лайков и рассылки уже пишут результаты в журнал.
-            if not path.startswith("/api/chats/") and path not in (DATING_SEARCH_PATH, DATING_ACTION_PATH):
+            if log_requests and not path.startswith("/api/chats/") and path not in (DATING_SEARCH_PATH, DATING_ACTION_PATH):
                 shown = path + ("?" + "&".join(f"{k}={v}" for k, v in kw["params"].items()) if kw.get("params") else "")
                 tee(f"{method} {shown}" + (" [dry-run]" if self.dry and method != "GET" else ""))
             if self.dry and method != "GET":
@@ -4184,8 +4218,10 @@ _preset_request_limiter = PresetRequestLimiter()
 
 
 class _PresetClient:
-    def __init__(self, token, proxy, stop_event, tee, timings: PresetTimings):
+    def __init__(self, token, proxy, stop_event, tee, timings: PresetTimings, *, label: str, account: dict):
         self._client = None
+        self._label = label
+        self._account = account
         self._stop_event = stop_event
         self._tee = tee
         self._timings = timings
@@ -4214,8 +4250,10 @@ class _PresetClient:
         self._timings.record_request(self.proxy_address, queue_ms, request_ms)
 
     def _request(self, method, path, **kwargs):
+        if ACCOUNTS.get(self._label) is not self._account:
+            raise PresetRequestStopped
         if self._client is None:
-            self._client = _make_web_client(self._token, False, self._tee, proxy=self._proxy)
+            self._client = _make_web_client(self._token, False, self._tee, proxy=self._proxy, log_requests=False)
         return self._client.call(method, path, **kwargs)
 
     def close(self):
@@ -4256,7 +4294,21 @@ def accounts_page():
         if action == "remove" and _remove_saved_account(label):
             tee(f"Аккаунт '{label}' удалён")
 
-    return _render(PAGE_ACCOUNTS, "accounts", log_buf, error, f={})
+    with ACCOUNTS_LOCK:
+        groups = {}
+        for label, account in ACCOUNTS.items():
+            preset = _preset_number_owner(account)
+            row = account.copy()
+            number = row.get("preset_number")
+            row["preset_number"] = number if isinstance(preset, str) and preset and type(number) is int and number > 0 else None
+            group = preset if isinstance(preset, str) else ""
+            groups.setdefault(group, []).append((label, row))
+    for rows in groups.values():
+        rows.sort(key=lambda item: (item[1]["preset_number"] is None, item[1]["preset_number"] or 0,
+                                    item[0].casefold()))
+    groups = dict(sorted(groups.items(), key=lambda item: (not item[0], item[0].casefold())))
+    return _render(PAGE_ACCOUNTS, "accounts", log_buf, error, account_groups=groups,
+                   account_count=sum(map(len, groups.values())))
 
 
 def _parse_feed(result) -> list[dict]:
@@ -4859,7 +4911,11 @@ PAGE_PRESETS = r"""
 
 <div id="presetsList"></div>
 <div id="presetDetail" style="display:none"></div>
-<div id="presetLog" class="preset-log"></div>
+<div id="presetLog" class="preset-log" aria-label="Журнал пресета"></div>
+<details id="presetDiagnostics" class="preset-log-diagnostics" hidden>
+  <summary>Замеры скорости</summary>
+  <div id="presetTimingLog" class="preset-log"></div>
+</details>
 
 <script>
 const DEFAULT_FEED_FILTER={{ default_feed_filter|tojson }};
@@ -4927,6 +4983,41 @@ async function removeBlockedPresetAccounts(button){
     }
   } catch(error) {
     status.textContent=error.message;
+  } finally {
+    button.disabled=false;
+  }
+}
+
+async function deletePresetAccount(button){
+  const card=button.closest('[data-account-label]');
+  const label=card.dataset.accountLabel;
+  const preset=OPEN_PRESET;
+  const account=ACCOUNTS_CACHE[label];
+  if(!preset || account?.preset!==preset) return;
+  const number='№ '+account.preset_number;
+  if(!confirm('Удалить сохранённую анкету '+number+' из «'+preset+'»?')) return;
+  const status=card.querySelector('[data-remove-account-status]');
+  button.disabled=true;
+  status.hidden=true;
+  try {
+    const query=new URLSearchParams({preset});
+    const response=await fetch('/api/accounts/'+encodeURIComponent(label)+'?'+query,{method:'DELETE'});
+    const data=await response.json();
+    if(!response.ok || !data.ok) throw new Error(data.error || 'Не удалось удалить анкету.');
+    for(const accounts of [ACCOUNTS_CACHE, window._ACCOUNTS]){
+      if(accounts?.[label]?.preset===preset) delete accounts[label];
+    }
+    delete latestAccountStats[label];
+    renderPresets();
+    logMsg('Анкета '+number+' удалена из «'+preset+'».');
+  } catch(error) {
+    const message=error.message || 'Не удалось удалить анкету.';
+    if(status.isConnected){
+      status.textContent=message;
+      status.hidden=false;
+    } else {
+      logMsg(message);
+    }
   } finally {
     button.disabled=false;
   }
@@ -5135,7 +5226,8 @@ function renderPresetDetail(){
       +'<p class="err" role="status" hidden></p></div>'
       +renderAccountStatus('premium', 'Премиум', a.premium)
       +'<span class="account-status account-status--blocked">Заблокирован</span>'
-      +'</div><div class="hint" data-like-progress hidden></div>'
+      +'</div><div class="hint preset-account-progress" data-like-progress hidden>'
+      +'<span data-like-status></span><span class="preset-limit-countdown" data-like-countdown hidden></span></div>'
       +'<div class="hint" data-broadcast-progress hidden></div>'
       +(jwt?'<span class="jwt">JWT: '+esc(preview)+'</span>':'')+'</div>'
       +'<div class="account-actions" onclick="event.stopPropagation()">'
@@ -5144,7 +5236,9 @@ function renderPresetDetail(){
       +'<button class="copy-btn" type="button" data-vk-field="vk_id" onclick="copyVkField(this)"'
       +(a.vk_id?'':' disabled')+'>Копировать номер</button>'
       +'<button class="copy-btn" type="button" data-vk-field="vk_pass" onclick="copyVkField(this)"'
-      +(a.vk_pass?'':' disabled')+'>Копировать пароль</button></div></div>';
+      +(a.vk_pass?'':' disabled')+'>Копировать пароль</button>'
+      +'<button class="copy-btn danger" type="button" onclick="deletePresetAccount(this)">Удалить анкету</button>'
+      +'<span class="err" data-remove-account-status role="status" hidden></span></div></div>';
   }
 
   html+='</fieldset>';
@@ -5276,22 +5370,53 @@ function logMsg(msg, kind){
   appendPresetLog([msg], kind);
 }
 
+function presetLogLevel(message){
+  if (message.startsWith('Лимит Twinby')) return 'limit';
+  if (/^Стоп:|ошибк|сбой|заблокирован|Conflict|Timeout|ProtocolError|ProxyError|ConnectError|ReadError|HTTP [45]\d{2}/iu.test(message)) {
+    return 'error';
+  }
+  if (/^(Лайкинг возобновлён|Отправлено сообщений)/u.test(message)) return 'success';
+  return 'info';
+}
+
 function appendPresetLog(lines, kind){
   if (!lines.length) return;
   const el = document.getElementById('presetLog');
+  const timings = document.getElementById('presetTimingLog');
   const atBottom = el.scrollHeight - el.clientHeight - el.scrollTop <= 1;
   const entries = document.createDocumentFragment();
+  const timingEntries = document.createDocumentFragment();
   for (const line of lines) {
     const row = document.createElement('div');
     row.className = 'preset-log-row';
     if (kind) {
       row.dataset.kind = kind;
       const label = document.createElement('strong');
-      label.textContent = kind === 'broadcast' ? 'РАССЫЛКА' : 'ЛАЙКИ';
-      row.append(label, ' ');
+      label.className = 'preset-log-kind';
+      label.textContent = kind === 'broadcast' ? 'Рассылка' : 'Лайки';
+      row.append(label);
     }
-    row.append(line);
-    entries.append(row);
+    const content = document.createElement('span');
+    const accountMatch = kind && /^\[.*?, анкета (№\d+)\] ([\s\S]*)$/u.exec(line);
+    const message = accountMatch ? accountMatch[2] : line;
+    if (accountMatch) {
+      const account = document.createElement('strong');
+      account.className = 'preset-log-account';
+      account.textContent = accountMatch[1];
+      content.append(account);
+    }
+    content.append(message);
+    row.append(content);
+    if (line.startsWith('preset-timing ')) {
+      timingEntries.append(row);
+    } else {
+      row.dataset.level = presetLogLevel(message);
+      entries.append(row);
+    }
+  }
+  if (timingEntries.childElementCount) {
+    document.getElementById('presetDiagnostics').hidden = false;
+    timings.append(timingEntries);
   }
   el.append(entries);
   if (atBottom) el.scrollTop = el.scrollHeight;
@@ -5304,6 +5429,24 @@ const likeAccountStates = {
 };
 const presetJobStates = new Map();
 let presetJobMonitor = null;
+
+function updateLikeCountdowns(){
+  if (!presetJobMonitor || presetJobMonitor.preset !== OPEN_PRESET) return;
+  const state = presetJobMonitor.jobs.like;
+  const now = Date.now() + (state.serverClockOffset || 0);
+  for (const timer of document.querySelectorAll('#presetDetail [data-like-countdown][data-deadline]')) {
+    const seconds = Math.max(0, Math.ceil((Number(timer.dataset.deadline) - now) / 1000));
+    if (!seconds) {
+      timer.textContent = 'Проверяем ленту…';
+      continue;
+    }
+    const minutes = String(Math.floor(seconds / 60)).padStart(2, '0');
+    const remainder = String(seconds % 60).padStart(2, '0');
+    timer.textContent = 'До повтора ' + minutes + ':' + remainder;
+  }
+}
+
+setInterval(updateLikeCountdowns, 1000);
 
 function watchPresetJobs(){
   if (presetJobMonitor?.preset !== OPEN_PRESET) {
@@ -5370,18 +5513,22 @@ function renderPresetJob(kind, state){
       const account = state.accounts?.[label];
       const activity = account?.state === 'stopped' && account.stopped_reason
         ? account.stopped_reason : likeAccountStates[account?.state];
+      const timer = indicator.querySelector('[data-like-countdown]');
+      const deadline = account?.state === 'waiting_limit' ? Date.parse(account.next_check_at) : NaN;
+      timer.hidden = !Number.isFinite(deadline);
+      if (timer.hidden) {
+        delete timer.dataset.deadline;
+      } else {
+        timer.dataset.deadline = String(deadline);
+      }
       indicator.hidden = !activity;
       if (!activity) continue;
-      const next = account.next_check_at ? ' до ' + new Date(account.next_check_at).toLocaleTimeString() : '';
-      const skipped = account.skipped || 0;
-      const uniqueSkipped = account.unique_skipped;
-      const skipStatus = Number.isInteger(uniqueSkipped)
-        ? ' · пропущено кандидатов ' + uniqueSkipped + ' · повторов ' + (skipped - uniqueSkipped)
-        : ' · пропусков с повторами ' + skipped;
-      indicator.textContent = 'Лайки · ' + activity + next
-        + ' · за запуск ' + (account.liked || 0) + skipStatus;
+      indicator.dataset.state = account.state;
+      indicator.querySelector('[data-like-status]').textContent = 'Лайков за запуск '
+        + presetCountFormat.format(account.liked || 0) + ' · ' + activity;
       indicator.title = account.stopped_reason || account.reason || '';
     }
+    updateLikeCountdowns();
   }
   line.textContent = status;
   document.getElementById(kind + 'Btn').style.display = state.running ? 'none' : '';
@@ -5404,6 +5551,7 @@ async function pollPresetJob(monitor, kind){
     state.cursor = data.next_cursor;
     state.running = data.running || (kind === 'like' && data.has_more);
     state.accounts = data.accounts;
+    if (Number.isFinite(data.server_now_ms)) state.serverClockOffset = data.server_now_ms - Date.now();
     state.unavailable = false;
     appendPresetLog(data.log, kind);
     renderPresetJob(kind, state);
@@ -5919,7 +6067,7 @@ _orig_render = _render.__wrapped__ if hasattr(_render, '__wrapped__') else None
 
 @app.after_request
 def inject_accounts_js(response):
-    if response.content_type and 'text/html' in response.content_type:
+    if request.endpoint != "accounts_page" and response.content_type and 'text/html' in response.content_type:
         js = f'<script>window._ACCOUNTS={htmlsafe_json_dumps(ACCOUNTS, ensure_ascii=False)};</script>'
         data = response.get_data(as_text=True)
         data = data.replace('</body>', js + '</body>')
@@ -6003,10 +6151,16 @@ def api_accounts_add():
         return jsonify({"ok": False, "error": str(e)})
 
 
-@app.route("/api/accounts/<label>", methods=["DELETE"])
+@app.route("/api/accounts/<path:label>", methods=["DELETE"])
 def api_accounts_remove(label):
-    _remove_saved_account(label)
-    return jsonify({"ok": True})
+    try:
+        _remove_saved_account(label, preset=request.args.get("preset"))
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 409
+    except OSError:
+        app.logger.exception("Не удалось удалить анкету.")
+        return jsonify(ok=False, error="Не удалось сохранить список аккаунтов."), 500
+    return jsonify(ok=True)
 
 
 @app.route("/api/accounts/profile-name", methods=["POST"])
@@ -6483,9 +6637,10 @@ def _preset_job_status(jobs: dict, lock):
     job_id = request.args.get("job_id", "")
     with lock:
         job = jobs.get(preset)
+        server_now_ms = time.time_ns() // 1_000_000
         if not job:
             return jsonify(ok=True, running=False, log=[], accounts={},
-                           job_id="", next_cursor=0, has_more=False)
+                           job_id="", next_cursor=0, has_more=False, server_now_ms=server_now_ms)
         offset = job.get("log_offset", 0)
         total = offset + len(job["log"])
         if cursor is None:
@@ -6495,7 +6650,7 @@ def _preset_job_status(jobs: dict, lock):
         end = min(total, start + 300)
         return jsonify(ok=True, running=job["running"], log=job["log"][start - offset:end - offset],
                        accounts=job["accounts"], job_id=job["id"],
-                       next_cursor=end, has_more=end < total)
+                       next_cursor=end, has_more=end < total, server_now_ms=server_now_ms)
 
 
 def _is_token_expired_error(msg: str) -> bool:
@@ -6640,7 +6795,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
     preset = acc.get("preset")
     proxy = acc.get("proxy", "")
     jwt = acc["jwt"]
-    c = _PresetClient(jwt, proxy, stop_event, tee, timings)
+    c = _PresetClient(jwt, proxy, stop_event, tee, timings, label=label, account=acc)
 
     liked = skipped = errors = rounds = 0
     handled_candidates: set[str] = set()
@@ -6654,6 +6809,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
     no_progress_batches: set[frozenset[str]] = set()
     deferred_candidates: dict[str, float] = {}
     conflict_streak = 0
+    resume_after_limit = False
 
     def publish(state, *, reason="", next_check_at=""):
         if report is not None:
@@ -6664,11 +6820,12 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
         c.close()
         next_check = datetime.now(timezone.utc) + timedelta(seconds=seconds)
         publish(state, reason=reason, next_check_at=next_check.isoformat())
-        tee(f"{reason}. Следующая проверка в {next_check:%H:%M:%S} UTC (через {seconds} сек.)")
-        if stop_event.wait(seconds):
-            return True
-        tee("Возобновляю проверку ленты.")
-        return False
+        if state == "waiting_limit":
+            minutes, remainder = divmod(seconds, 60)
+            tee(f"{reason} · повтор через {minutes:02d}:{remainder:02d}")
+        elif state == "retrying":
+            tee(f"{reason} · повтор через {seconds} сек.")
+        return stop_event.wait(seconds)
 
     def wait_for_feed(reason):
         nonlocal feed_recheck
@@ -6717,7 +6874,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                 publish("liking")
                 liked_before, skipped_before = liked, skipped
                 unique_skipped_before = len(skipped_candidate_ids)
-                deferred_in_batch = unavailable_in_batch = 0
+                deferred_in_batch = conflicts_in_batch = 0
                 operation = "отправка лайка"
                 now = time.monotonic()
                 deferred_candidates = {candidate_id: until for candidate_id, until in deferred_candidates.items()
@@ -6746,13 +6903,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                                 conflict_streak += 1
                                 deferred_candidates[candidate_id] = time.monotonic() + LIKE_CONFLICT_DEFER_SEC
                                 deferred_in_batch += 1
-                                headers = exc.response.headers
-                                request_id = (headers.get("X-Request-ID") or headers.get("Request-ID") or "").strip()
-                                request_note = (
-                                    f" · ID запроса {request_id}"
-                                    if re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_id) else ""
-                                )
-                                tee(f"HTTP 400 Conflict · кандидат {candidate_id!r}{request_note} · отложен на {LIKE_CONFLICT_DEFER_SEC} сек.")
+                                conflicts_in_batch += 1
                                 if conflict_streak >= LIKE_CONFLICTS_BEFORE_RELOAD:
                                     break
                                 continue
@@ -6761,20 +6912,17 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                             if exc.status_code not in (404, 410) and not hidden_candidate:
                                 raise
                             errors += 1
-                            unavailable_in_batch += 1
                             handled_candidates.add(candidate_id)
                             skipped_candidate_ids.add(candidate_id)
                             skipped += 1
-                            tee(f"Кандидат {candidate_id} недоступен (HTTP {exc.status_code}).")
                             continue
                         conflict_streak = 0
                         handled_candidates.add(candidate_id)
-                        name = candidate.get("name") or "Без имени"
-                        age = candidate.get("age")
-                        person = f"{name}, {age}" if age else name
                         liked += 1
                         _increment_account_stat(label, acc, "likes_done", tee, timings=timings)
-                        tee(f"LIKE #{liked}: {person}")
+                        if resume_after_limit:
+                            tee(f"Лайкинг возобновлён · лайков за запуск {liked}")
+                            resume_after_limit = False
                         publish("liking")
                         if stop_event.wait(random.uniform(delay_min, delay_max)):
                             break
@@ -6783,15 +6931,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                     new_skips = len(skipped_candidate_ids) - unique_skipped_before
                     if new_skips:
                         _increment_account_stat(label, acc, "skips_done", tee, timings=timings, amount=new_skips)
-                    details = []
-                    if deferred_in_batch:
-                        details.append(f"отложено {deferred_in_batch}")
-                    if unavailable_in_batch:
-                        details.append(f"недоступно {unavailable_in_batch}")
-                    if skipped_in_batch or details:
-                        suffix = " · " + " · ".join(details) if details else ""
-                        tee(f"пачка {rounds} · лайков {liked - liked_before}, "
-                            f"пропусков {skipped_in_batch} из {len(batch)}{suffix}")
+                    if 0 < conflicts_in_batch and conflict_streak < LIKE_CONFLICTS_BEFORE_RELOAD:
+                        tee(f"HTTP 400 Conflict · отложено кандидатов {conflicts_in_batch}")
 
             except _AccountBlockedError:
                 stopped_reason = ACCOUNT_BLOCKED_MESSAGE
@@ -6822,9 +6963,11 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                 delay = _like_limit_delay(exc) if isinstance(exc, _WebClientResponseError) else None
                 if delay is not None:
                     no_progress_batches.clear()
-                    reason = f"Лимит Twinby (HTTP {status}), {operation}, лайков за запуск {liked}"
+                    reason = f"Лимит Twinby (HTTP {status}) · лайков за запуск {liked}"
                     if wait_for_check("waiting_limit", reason, delay):
                         break
+                    resume_after_limit = True
+                    tee("Пауза по лимиту закончилась · проверяю ленту")
                     continue
                 errors += 1
                 owner_timeout = False
@@ -6880,7 +7023,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
             elif stop_event.wait(LIKE_SKIPPED_BATCH_PAUSE_SEC):
                 break
     except PresetRequestStopped:
-        pass
+        if ACCOUNTS.get(label) is not acc:
+            stopped_reason = "анкета удалена или заменена"
     finally:
         c.close()
 
@@ -6939,9 +7083,8 @@ def _run_preset_like_job(preset: str) -> None:
             tee(reason)
             return
         report(**res, state="stopped", next_check_at="")
-        repeated_skips = res["skipped"] - res["unique_skipped"]
-        tee(f"готово: лайков {res['liked']}, пропущено кандидатов {res['unique_skipped']}, "
-            f"повторов {repeated_skips}, стоп: {res['stopped_reason']}")
+        if not stop_event.is_set() or res["stopped_reason"] != "остановлено":
+            tee(f"Стоп: {res['stopped_reason']} · лайков за запуск {res['liked']}")
 
     threads = []
     try:
@@ -6961,7 +7104,8 @@ def _run_preset_like_job(preset: str) -> None:
         timings.flush()
 
     _save_accounts(ACCOUNTS)
-    job["log"].append("Все анкеты пресета завершили (или были остановлены).")
+    total_likes = sum(account["liked"] for account in job["accounts"].values())
+    log(f"Лайкинг завершён · лайков за запуск {total_likes}")
 
 
 @app.route("/api/preset-set-gender", methods=["POST"])
@@ -7356,11 +7500,12 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
     proxy = acc.get("proxy", "")
     my_id = str(acc.get("user_id") or "")
     jwt = acc["jwt"]
-    c = _PresetClient(jwt, proxy, stop_event, tee, timings)
+    c = _PresetClient(jwt, proxy, stop_event, tee, timings, label=label, account=acc)
     sent = checked = errors = 0
     stopped_reason = "остановлено"
     retry_delay = BROADCAST_POLL_SEC
     refresh_attempted = False
+    last_unidentified_recipients = 0
 
     request_chat = c.call
 
@@ -7402,7 +7547,6 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                 try:
                     for path, operation in ((CHATS_LIST_PATH, "список чатов"),
                                             (EMPTY_CHATS_PATH, "мэтчи без переписки")):
-                        previous_count = len(chats)
                         try:
                             for chat in _broadcast_pages(request_chat, path, _CHAT_LIST_PAGE_SIZE):
                                 chat_id = str(chat.get("id") or "")
@@ -7418,8 +7562,6 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                             if retry_reason:
                                 tee(retry_reason)
                             retry_reason = describe_error(operation, exc)
-                        if path == EMPTY_CHATS_PATH and len(chats) > previous_count:
-                            tee(f"мэтчей без переписки (New matches), не входящих в chats/list: {len(chats) - previous_count}")
                 finally:
                     pending = _queue_broadcast_chats(label, my_id, chats)
 
@@ -7517,16 +7659,16 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                         sent += 1
                         _increment_account_stat(label, acc, "messages_sent", tee, timings=timings)
                         _save_broadcast_pending(chat_id, None)
-                        message_log = f"MSG #{sent} -> {name or '?'}: {text!r}"
-                        tee(f"{message_log} (подтверждено в истории)" if confirmed else message_log)
+                        tee(f"Отправлено сообщений за запуск {sent}")
                         report(sent=sent)
                         if stop_event.wait(random.uniform(delay_min, delay_max)):
                             break
                     finally:
                         with BROADCAST_PENDING_LOCK:
                             BROADCAST_ACTIVE_CHATS.discard(chat_id)
-                if unidentified_recipients:
-                    tee(f"Пропущено чатов без ID собеседника: {unidentified_recipients}.")
+                if unidentified_recipients and unidentified_recipients != last_unidentified_recipients:
+                    tee(f"Пропущено чатов без ID собеседника: {unidentified_recipients}")
+                last_unidentified_recipients = unidentified_recipients
             except _AccountBlockedError:
                 stopped_reason = ACCOUNT_BLOCKED_MESSAGE
                 break
@@ -7591,7 +7733,8 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                         timeout=delay,
                     )
     except PresetRequestStopped:
-        pass
+        if ACCOUNTS.get(label) is not acc:
+            stopped_reason = "анкета удалена или заменена"
     finally:
         c.close()
 
@@ -7644,7 +7787,8 @@ def _run_preset_broadcast_job(preset: str, messages: list[str]) -> None:
             report(state="stopped", stopped_reason=reason, retry_in=0)
             return
         report(**res, state="stopped", retry_in=0)
-        tee(f"готово: отправлено {res['sent']}, проверено чатов {res['checked']}, стоп: {res.get('stopped_reason') or '-'}")
+        if not stop_event.is_set() or res["stopped_reason"] != "остановлено":
+            tee(f"Стоп: {res['stopped_reason']} · сообщений за запуск {res['sent']}")
 
     threads = []
     try:
@@ -7664,7 +7808,8 @@ def _run_preset_broadcast_job(preset: str, messages: list[str]) -> None:
             thread.join()
         timings.flush()
 
-    job["log"].append("Все анкеты пресета завершили рассылку (или были остановлены).")
+    total_sent = sum(account["sent"] for account in job["accounts"].values())
+    log(f"Рассылка завершена · сообщений за запуск {total_sent}")
 
 
 @app.route("/api/preset-broadcast/start", methods=["POST"])
