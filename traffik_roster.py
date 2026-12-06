@@ -127,7 +127,7 @@ def profile_snapshots(
             "preset_number": number or (existing and existing["preset_number"]),
             "vk_linked": vk_linked or bool(existing and existing["vk_linked"]),
             "blocked": account.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED or bool(existing and existing["blocked"]),
-            "premium": account.get("premium") is True or bool(existing and existing["premium"]),
+            "premium": account.get("premium") is True,
         }
     return [
         {"worker_id": worker["id"], "profiles": sorted(
@@ -194,6 +194,16 @@ def fetch_workers(client: httpx.Client) -> list[dict]:
             return workers
 
 
+def fetch_subscription_emails(client: httpx.Client, worker_id: str) -> dict[str, str]:
+    response = client.post("rpc/get_soft_profile_cards", json={"p_worker_id": worker_id, "p_editor_key": None})
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or not isinstance(payload.get("cards"), dict):
+        raise ValueError("Unexpected subscription cards response")
+    return {profile_id: card["email"] for profile_id, card in payload["cards"].items()
+            if isinstance(card, dict) and isinstance(card.get("email"), str) and card["email"]}
+
+
 def fetch_premium_marks(client: httpx.Client) -> set[tuple[str, str]]:
     marks = set()
     offset = 0
@@ -203,7 +213,7 @@ def fetch_premium_marks(client: httpx.Client) -> set[tuple[str, str]]:
             "limit": WORKER_PAGE_SIZE, "offset": offset,
         })
         if response.status_code == 404:
-            return set()
+            raise ValueError("Traffik Premium table is unavailable")
         response.raise_for_status()
         page = response.json()
         if not isinstance(page, list) or any(
@@ -218,12 +228,13 @@ def fetch_premium_marks(client: httpx.Client) -> set[tuple[str, str]]:
 
 
 class TraffikRoster:
-    def __init__(self, data_dir: Path):
+    def __init__(self, data_dir: Path, on_premium_sync=None):
         self.accounts_path = data_dir / "accounts.json"
         self.links_path = data_dir / "traffik_member_links.json"
         self.url = os.environ.get("TRAFFIK_SUPABASE_URL", "").strip().rstrip("/")
         self.api_key = os.environ.get("TRAFFIK_SUPABASE_ANON_KEY", "").strip()
         self.token = os.environ.get("TRAFFIK_SOFT_SYNC_KEY", "").strip()
+        self.on_premium_sync = on_premium_sync
         self.lock = Lock()
         self.thread: Thread | None = None
         self.state = {"status": "connecting" if self.configured() else "unconfigured", "members": []}
@@ -261,6 +272,8 @@ class TraffikRoster:
         summary_published = None
         republish_at = 0.0
         marks: set[tuple[str, str]] = set()
+        subscription_emails: dict[tuple[str, str], str] = {}
+        premium_ready = False
         with httpx.Client(base_url=f"{self.url}/rest/v1/", headers=headers, timeout=8) as client:
             while True:
                 try:
@@ -275,16 +288,27 @@ class TraffikRoster:
                     if links != previous:
                         save_links(self.links_path, links)
                     local_refs: dict[tuple[str, str], str] = {}
-                    snapshots = profile_snapshots(workers, accounts, links, self.token, local_refs)
                     try:
                         marks = fetch_premium_marks(client)
+                        subscription_emails = {
+                            (worker["id"], profile_id): email
+                            for worker in workers
+                            for profile_id, email in fetch_subscription_emails(client, worker["id"]).items()
+                        }
+                        premium_ready = True
                     except (httpx.HTTPError, ValueError) as error:
-                        log.warning("Traffik Premium read will retry (%s)", type(error).__name__)
+                        premium_ready = False
+                        log.warning("Traffik subscription read will retry (%s)", type(error).__name__)
+                    if premium_ready and self.on_premium_sync:
+                        self.on_premium_sync(links, marks, subscription_emails, self.token)
+                        accounts = read_object(self.accounts_path)
+                    snapshots = profile_snapshots(workers, accounts, links, self.token, local_refs)
                     by_worker = {
                         snapshot["worker_id"]: [
                             {**profile,
                              "account_ref": local_refs[snapshot["worker_id"], profile["id"]],
-                             "traffik_premium": (snapshot["worker_id"], profile["id"]) in marks}
+                             "traffik_premium": (snapshot["worker_id"], profile["id"]) in marks,
+                             "subscription_email": subscription_emails.get((snapshot["worker_id"], profile["id"]))}
                             for profile in snapshot["profiles"]
                         ]
                         for snapshot in snapshots

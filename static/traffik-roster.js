@@ -3,7 +3,6 @@
   if (!panel) return
 
   const status = panel.querySelector('[data-roster-status]')
-  const list = panel.querySelector('[data-roster-list]')
   const messages = {
     connecting: 'Загружаем мемберов…',
     publishing: 'Обновляем Live from soft…',
@@ -13,6 +12,7 @@
     unavailable: 'Traffik временно недоступен',
   }
 
+  /* Legacy read-only roster renderer, superseded by the unified preset list.
   function item(tag, content, className) {
     const element = document.createElement(tag)
     if (content) element.textContent = content
@@ -52,6 +52,7 @@
     void refreshAccountStats()
   }
 
+  */
   let rendered = ''
   async function refresh() {
     try {
@@ -59,17 +60,23 @@
       if (!response.ok) throw new Error('Traffik roster unavailable')
       const roster = await response.json()
       status.textContent = messages[roster.status] || messages.unavailable
-      if (roster.members.some(member => member.profiles.length)) await loadAccountsCache()
+      if (roster.status === 'ready' || roster.status === 'summary_only') {
+        const changed = JSON.stringify(TRAFFIK_MEMBERS) !== JSON.stringify(roster.members)
+        TRAFFIK_MEMBERS = roster.members
+        await loadAccountsCache()
+        if (changed) renderPresets()
+      }
       const accountsByRef = new Map(Object.entries(ACCOUNTS_CACHE)
         .map(([label, account]) => [account.traffik_account_ref, {label, account}]))
       const cardState = roster.members.flatMap(member => member.profiles.map(profile => {
         const account = accountsByRef.get(profile.account_ref)?.account
         return account && [account.preset, account.city, account.location_name, account.lat, account.lon,
-          account.jwt, Boolean(account.vk_id), Boolean(account.vk_pass), account.verified, account.dead]
+          account.jwt, Boolean(account.vk_id), Boolean(account.vk_pass), account.verified, account.dead,
+          account.premium, account.subscription_email]
       }))
       const serialized = JSON.stringify([roster.members, cardState])
       if (serialized !== rendered) {
-        render(roster.members, accountsByRef)
+        renderPresets()
         rendered = serialized
       }
     } catch {

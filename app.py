@@ -222,7 +222,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--demo-profile"]:
 
 
 from flask import Flask, jsonify, render_template_string, request, redirect, send_from_directory
-from traffik_roster import ACCOUNT_MODERATION_BLOCKED, TraffikRoster, local_account_ref, profile_birthday, soft_profile_id
+from traffik_roster import ACCOUNT_MODERATION_BLOCKED, PRESET_ALIASES, TraffikRoster, local_account_ref, normalized_name, profile_birthday, soft_profile_id
 from jinja2.utils import htmlsafe_json_dumps
 from curl_cffi import requests as cffi_requests
 from curl_cffi import CurlHttpVersion
@@ -1086,6 +1086,30 @@ ACCOUNTS: dict[str, dict] = _load_accounts()
 if ON_NORTHFLANK:
     print(f"Northflank: loaded {len(ACCOUNTS)} account records from {ACCOUNTS_FILE}", flush=True)
 ACCOUNTS_LOCK = threading.RLock()
+
+
+def _sync_traffik_premium(links: dict[str, str], marks: set[tuple[str, str]],
+                          emails: dict[tuple[str, str], str], token: str) -> None:
+    """Reflect Traffik Premium and subscription email on saved Twinby accounts."""
+    with ACCOUNTS_LOCK:
+        updates = {}
+        for label, account in ACCOUNTS.items():
+            preset = account.get("preset")
+            worker_id = links.get(normalized_name(preset)) if isinstance(preset, str) else None
+            if not worker_id:
+                continue
+            key = (worker_id, soft_profile_id(label, account, token))
+            premium = key in marks
+            email = emails.get(key, "")
+            if account.get("premium") is not premium or account.get("subscription_email", "") != email:
+                updates[label] = {**account, "premium": premium, "subscription_email": email}
+        if updates:
+            _save_accounts({**ACCOUNTS, **updates})
+            for label, record in updates.items():
+                ACCOUNTS[label].update(premium=record["premium"], subscription_email=record["subscription_email"])
+
+
+TRAFFIK_ROSTER.on_premium_sync = _sync_traffik_premium
 ACCOUNT_PROXY_CHANGED = threading.Condition(ACCOUNTS_LOCK)
 ACCOUNT_STAT_FIELDS = ("likes_done", "skips_done", "messages_sent")
 ACCOUNT_IMPORT_LOCK = threading.Lock()
@@ -2413,7 +2437,8 @@ function openAccountModal(label){
       +'<div class="mrow"><label class="l">JWT</label><textarea class="mono" readonly>'+esc_(a.jwt||'')+'</textarea></div>'
       +'<div class="account-flags">'
       +'<label class="account-flag"><span>Верификация пройдена</span><input type="checkbox" name="verified"></label>'
-      +'<label class="account-flag"><span>Подписка (премиум)</span><input type="checkbox" name="premium"></label>'
+      +'<div class="account-flag"><span>Премиум (Traffik)</span><strong data-modal-premium>'+accountStatusText(a.premium)+'</strong></div>'
+      +'<div class="mrow"><b>Почта подписки:</b> <span data-modal-subscription-email>'+esc_(a.subscription_email||'—')+'</span></div>'
       +'<p class="err" role="status" hidden></p></div></section>'
       +'<section id="accountChatsPanel" aria-label="Чаты" hidden></section>';
     const closeButton=document.getElementById('acctModalCloseBtn');
@@ -4647,6 +4672,35 @@ def my_photos():
 # ---- API: пресеты (server-side JSON storage) ----
 PRESETS_FILE = DATA_DIR / "presets.json"
 
+
+def _preset_worker_name(preset: str) -> str | None:
+    members = TRAFFIK_ROSTER.view().get("members", [])
+    by_name = {normalized_name(member["name"]): member["name"] for member in members}
+    key = normalized_name(preset)
+    return by_name.get(PRESET_ALIASES.get(key, key))
+
+
+def _same_preset_group(actual: object, selected: str) -> bool:
+    if not isinstance(actual, str) or not actual:
+        return False
+    worker = _preset_worker_name(selected)
+    if worker:
+        return _preset_worker_name(actual) == worker
+    selected_key = normalized_name(selected)
+    actual_key = normalized_name(actual)
+    return PRESET_ALIASES.get(actual_key, actual_key) == PRESET_ALIASES.get(selected_key, selected_key)
+
+
+def _preset_config(preset: str) -> dict:
+    presets = _load_presets()
+    if preset in presets:
+        return presets[preset]
+    for name, config in presets.items():
+        if _same_preset_group(name, preset):
+            return config
+    return {}
+
+
 def _load_presets():
     if PRESETS_FILE.exists():
         try:
@@ -4737,16 +4791,16 @@ def api_preset_remove_blocked():
         return jsonify(ok=False, error="Укажи пресет."), 400
 
     with ACCOUNTS_LOCK:
-        detached = {label: {**account, "preset": "", "previous_preset": preset}
+        detached = {label: {**account, "preset": "", "previous_preset": account.get("preset")}
                     for label, account in ACCOUNTS.items()
-                    if account.get("preset") == preset and _account_is_blocked(account)}
+                    if _same_preset_group(account.get("preset"), preset) and _account_is_blocked(account)}
         if detached:
             try:
                 _save_accounts({**ACCOUNTS, **detached})
             except OSError:
                 return jsonify(ok=False, error="Не удалось сохранить список анкет."), 500
-            for label in detached:
-                ACCOUNTS[label].update(preset="", previous_preset=preset)
+            for label, record in detached.items():
+                ACCOUNTS[label].update(preset="", previous_preset=record["previous_preset"])
 
     return jsonify(ok=True, removed=list(detached))
 
@@ -4757,7 +4811,7 @@ def api_preset_refresh_proxies():
     preset = data.get("preset") if isinstance(data, dict) else None
     if not isinstance(preset, str) or not preset:
         return jsonify(ok=False, error="Укажи пресет."), 400
-    if preset not in _load_presets():
+    if preset not in _load_presets() and not _preset_worker_name(preset):
         return jsonify(ok=False, error="Пресет не найден."), 404
 
     with ACCOUNT_PROXY_CHANGED:
@@ -4943,9 +4997,8 @@ PAGE_PRESETS = r"""
   </style>
   <h3>Пресеты Traffik</h3>
   <p data-roster-status aria-live="polite">Загружаем мемберов…</p>
-  <div data-roster-list></div>
 </section>
-<script src="{{ url_for('static', filename='traffik-roster.js', v=2) }}" defer></script>
+<script src="{{ url_for('static', filename='traffik-roster.js', v=3) }}" defer></script>
 <div id="presetsList"></div>
 <div id="presetDetail" style="display:none"></div>
 <div id="presetLog" class="preset-log" aria-label="Журнал пресета"></div>
@@ -4958,6 +5011,22 @@ PAGE_PRESETS = r"""
 const DEFAULT_FEED_FILTER={{ default_feed_filter|tojson }};
 const FEED_GENDER_OPTIONS={{ feed_genders.items()|list|tojson }};
 let PRESETS={};
+let TRAFFIK_MEMBERS=[];
+let PRESET_ALIASES={{ preset_aliases|tojson }};
+function presetWorker(name){
+  const key=String(name||'').normalize('NFKC').trim().toLocaleLowerCase().replace(/\s+/g,' ');
+  const canonical=PRESET_ALIASES[key]||key;
+  return TRAFFIK_MEMBERS.find(member=>member.name.normalize('NFKC').trim().toLocaleLowerCase().replace(/\s+/g,' ')===canonical)?.name||null;
+}
+function presetGroup(name){
+  const worker=presetWorker(name);
+  if(worker) return worker;
+  const key=String(name||'').normalize('NFKC').trim().toLocaleLowerCase().replace(/\s+/g,' ');
+  return PRESET_ALIASES[key]||name;
+}
+function presetConfig(name){
+  return PRESETS[name]||PRESETS[Object.keys(PRESETS).find(key=>presetGroup(key)===name)]||{};
+}
 let ACCOUNTS_CACHE={};
 let OPEN_PRESET=null;
 let VK_POOL_STATS={total:0,available:0,used:0};
@@ -4988,7 +5057,7 @@ async function loadAccountsCache(cb){
 }
 
 function accountsForPreset(name){
-  return Object.entries(ACCOUNTS_CACHE).filter(([,account])=>account.preset===name)
+  return Object.entries(ACCOUNTS_CACHE).filter(([,account])=>account.preset && presetGroup(account.preset)===presetGroup(name))
     .sort(([,left],[,right])=>Number(Boolean(right.premium))-Number(Boolean(left.premium))
       || left.preset_number-right.preset_number);
 }
@@ -5041,7 +5110,7 @@ async function removeBlockedPresetAccounts(button){
     }
     for(const label of data.removed){
       for(const accounts of [ACCOUNTS_CACHE, window._ACCOUNTS]){
-        if(accounts?.[label]?.preset===preset) accounts[label].preset='';
+        if(accounts?.[label] && presetGroup(accounts[label].preset)===preset) accounts[label].preset='';
       }
     }
     renderPresets();
@@ -5060,8 +5129,8 @@ async function deletePresetAccount(button){
   const card=button.closest('[data-account-label]');
   const label=card.dataset.accountLabel;
   const account=ACCOUNTS_CACHE[label];
-  const preset=card.closest('#traffikRoster') ? account?.preset : OPEN_PRESET;
-  if(!preset || account?.preset!==preset) return;
+  const preset=account?.preset;
+  if(!preset || presetGroup(preset)!==OPEN_PRESET) return;
   const number='№ '+account.preset_number;
   if(!confirm('Удалить сохранённую анкету '+number+' из «'+preset+'»?')) return;
   const status=card.querySelector('[data-remove-account-status]');
@@ -5181,23 +5250,26 @@ function openPreset(name){
 function renderPresets(){
   const box=document.getElementById('presetsList');
   let html='';
-  for(const name of Object.keys(PRESETS)){
+  const names=[...new Set([...TRAFFIK_MEMBERS.map(member=>member.name),
+    ...Object.keys(PRESETS).map(presetGroup),...Object.values(ACCOUNTS_CACHE).filter(a=>a.preset).map(a=>presetGroup(a.preset))])];
+  for(const name of names){
     const cnt=accountsForPreset(name).length;
     const cls=OPEN_PRESET===name?'border-color:var(--quiet)':'';
+    const member=TRAFFIK_MEMBERS.find(item=>item.name===name);
     html+='<div class="acct-card" style="cursor:pointer;'+cls+'" onclick="openPreset(\''+esc(name)+'\')">'
-      +'<div class="info"><b>'+esc(name)+'</b>'
+      +'<div class="info"><b>'+esc(member?member.emoji+' '+name:name)+'</b>'
       +'<br><span style="font-size:12px;color:var(--muted)">Анкет: '+cnt+'</span></div>'
       +'<div style="display:flex;gap:6px;align-items:center">'
-      +'<button class="copy-btn" onclick="event.stopPropagation();deletePreset(\''+esc(name)+'\')" style="color:var(--danger);border-color:var(--line)">X</button>'
+      +(member?'':'<button class="copy-btn" onclick="event.stopPropagation();deletePreset(\''+esc(name)+'\')" style="color:var(--danger);border-color:var(--line)">X</button>')
       +'</div></div>';
   }
   if(!html) html='<p class="empty-state"><span class="empty-icon" aria-hidden="true"><span class="nav-icon icon-presets"></span></span>Нет пресетов. Создай первый сверху страницы.</p>';
   box.innerHTML=html;
-  if(OPEN_PRESET && PRESETS[OPEN_PRESET]) renderPresetDetail();
+  if(OPEN_PRESET && names.includes(OPEN_PRESET)) renderPresetDetail();
   else document.getElementById('presetDetail').style.display='none';
 }
 
-function renderPresetAccountCard(label,a,traffikPremium=false){
+function renderPresetAccountCard(label,a){
   const onboarded=a.onboarded===true;
   const jwt=a.jwt||'';
   const preview=jwt.length>61?jwt.slice(0,60)+'…':jwt;
@@ -5220,7 +5292,7 @@ function renderPresetAccountCard(label,a,traffikPremium=false){
     +'onchange="saveAccountFlag(this.closest(\'.acct-card\').dataset.accountLabel,this)">Верификация</label>'
     +'<p class="err" role="status" hidden></p></div>'
     +renderAccountStatus('premium', 'Премиум', a.premium)
-    +(traffikPremium?'<span class="account-status">Premium · Traffik</span>':'')
+    +(a.subscription_email?'<span class="account-status">Почта: '+esc(a.subscription_email)+'</span>':'')
     +'<span class="account-status account-status--blocked">Заблокирован</span>'
     +'</div><div class="hint preset-account-progress" data-like-progress hidden>'
     +'<span data-like-status></span><span class="preset-limit-countdown" data-like-countdown hidden></span></div>'
@@ -5239,7 +5311,8 @@ function renderPresetAccountCard(label,a,traffikPremium=false){
 
 function renderPresetDetail(){
   const d=document.getElementById('presetDetail');
-  if(!OPEN_PRESET||!PRESETS[OPEN_PRESET]){d.style.display='none';return;}
+  if(!OPEN_PRESET){d.style.display='none';return;}
+  if(!PRESETS[OPEN_PRESET]) PRESETS[OPEN_PRESET]={...presetConfig(OPEN_PRESET)};
   d.style.display='block';
   const accs=accountsForPreset(OPEN_PRESET);
 
@@ -5564,7 +5637,7 @@ function renderPresetJob(kind, state){
     if (state.unavailable) status = 'статус рассылки недоступен';
     for (const indicator of document.querySelectorAll('[data-broadcast-progress]')) {
       const label = indicator.closest('[data-account-label]').dataset.accountLabel;
-      const account = ACCOUNTS_CACHE[label]?.preset === OPEN_PRESET ? state.accounts?.[label] : null;
+      const account = presetGroup(ACCOUNTS_CACHE[label]?.preset) === OPEN_PRESET ? state.accounts?.[label] : null;
       indicator.hidden = !Number.isSafeInteger(account?.sent);
       if (indicator.hidden) continue;
       const reason = account.stopped_reason || account.last_error || '';
@@ -5586,7 +5659,7 @@ function renderPresetJob(kind, state){
     if (state.unavailable) status = 'статус лайков недоступен';
     for (const indicator of document.querySelectorAll('[data-like-progress]')) {
       const label = indicator.closest('[data-account-label]').dataset.accountLabel;
-      const account = ACCOUNTS_CACHE[label]?.preset === OPEN_PRESET ? state.accounts?.[label] : null;
+      const account = presetGroup(ACCOUNTS_CACHE[label]?.preset) === OPEN_PRESET ? state.accounts?.[label] : null;
       const activity = account?.state === 'stopped' && account.stopped_reason
         ? account.stopped_reason : likeAccountStates[account?.state];
       const timer = indicator.querySelector('[data-like-countdown]');
@@ -5677,7 +5750,7 @@ async function requestPresetJob(kind, action){
   try {
     if (action === 'start') {
       if (kind === 'broadcast') await saveBroadcastMessages();
-      else await pendingPresetSave;
+      else await savePresets();
     }
     const response = await fetch('/api/preset-' + kind + '/' + action, {
       method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({preset})
@@ -5712,6 +5785,7 @@ def api_traffik_roster():
 @app.route("/presets")
 def presets_page():
     return _render(PAGE_PRESETS, "presets", None, f={},
+                   preset_aliases=PRESET_ALIASES,
                    default_feed_filter=_default_feed_filter(_load_onboarding_settings()))
 
 
@@ -6401,12 +6475,13 @@ def api_account_location():
 
 @app.route("/api/accounts/<label>/flags", methods=["POST"])
 def api_accounts_set_flags(label):
-    """Ручные флаги статуса анкеты. JSON: {verified?: bool, premium?: bool}.
-    Ни на что в логике лайканья не влияют — чисто отображение/учёт."""
+    """Ручная верификация; Premium и почта поступают только из Traffik."""
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify(ok=False, error="Укажи статус анкеты."), 400
-    updates = {key: data[key] for key in ("verified", "premium") if key in data}
+    if "premium" in data:
+        return jsonify(ok=False, error="Премиум управляется в Traffik; Twinby показывает его статус."), 409
+    updates = {key: data[key] for key in ("verified",) if key in data}
     if any(type(value) is not bool for value in updates.values()):
         return jsonify(ok=False, error="Ожидалось значение true или false."), 400
 
@@ -6702,7 +6777,7 @@ LIKE_JOBS: dict[str, dict] = {}  # preset -> {"running","stop_event","log","acco
 
 def _preset_job_accounts(preset: str) -> tuple[list[tuple[str, int]], list[str], list[str]]:
     with ACCOUNTS_LOCK:
-        accounts = [(label, acc.copy()) for label, acc in ACCOUNTS.items() if acc.get("preset") == preset]
+        accounts = [(label, acc.copy()) for label, acc in ACCOUNTS.items() if _same_preset_group(acc.get("preset"), preset)]
     active, dead, blocked = [], [], []
     for label, acc in accounts:
         number = acc["preset_number"]
@@ -7139,7 +7214,7 @@ def _run_preset_like_job(preset: str) -> None:
     if not accs:
         job["log"].append("Нет доступных анкет с JWT в этом пресете.")
         return
-    preset_cfg = _load_presets().get(preset) or {}
+    preset_cfg = _preset_config(preset)
     feed_filter = _preset_feed_filter(preset_cfg)
     delay_min, delay_max = _preset_delay(preset_cfg, "like_delay_min", "like_delay_max", 0.5, 1.5)
 
@@ -7215,7 +7290,7 @@ def api_preset_set_gender():
     if gender not in FEED_GENDERS:
         return jsonify({"ok": False, "error": "gender должен быть m/f/n"})
     accs = [(label, acc) for label, acc in ACCOUNTS.copy().items()
-            if acc.get("preset") == preset and acc.get("jwt") and not acc.get("dead") and not _account_is_blocked(acc)]
+            if _same_preset_group(acc.get("preset"), preset) and acc.get("jwt") and not acc.get("dead") and not _account_is_blocked(acc)]
     if not accs:
         return jsonify({"ok": True, "ok_count": 0, "fail_count": 0, "errors": [], "note": "нет анкет с JWT в этом пресете"})
     ok_count, fail_count, errors = 0, 0, []
@@ -7847,7 +7922,7 @@ def _run_preset_broadcast_job(preset: str, messages: list[str]) -> None:
     if not accs:
         job["log"].append("Нет доступных анкет с JWT в этом пресете.")
         return
-    preset_cfg = _load_presets().get(preset) or {}
+    preset_cfg = _preset_config(preset)
     delay_min, delay_max = _preset_delay(preset_cfg, "msg_delay_min", "msg_delay_max", 0.5, 1.5)
 
     def log(message):
