@@ -1,0 +1,21 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "targetshop/claude-opus-5-5",
+  "providers": {
+    "targetshop": {
+      "name": "TargetShop",
+      "env": [
+        "TARGETSHOP_API_KEY"
+      ],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://api.target-app.shop/v1"
+      },
+      "models": {
+        "claude-opus-5-5": {
+          "name": "claude-opus-5-5"
+        }
+      }
+    }
+  }
+}

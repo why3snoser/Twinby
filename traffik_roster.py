@@ -1,8 +1,9 @@
-"""Synchronize the display-only Traffik roster and saved profile summaries."""
+"""Synchronize the Traffik roster and saved profiles."""
 
 from __future__ import annotations
 
 from collections import Counter
+from datetime import date
 from pathlib import Path
 from threading import Lock, Thread
 from urllib.parse import urlsplit
@@ -25,6 +26,7 @@ PRESET_ALIASES = {
 }
 SYNC_INTERVAL = 15
 WORKER_PAGE_SIZE = 200
+ACCOUNT_MODERATION_BLOCKED = 3
 log = logging.getLogger(__name__)
 
 
@@ -39,6 +41,26 @@ def profile_text(value: object, limit: int) -> str | None:
     if not text or "@" in text or "://" in text:
         return None
     return text[:limit]
+
+
+def profile_birthday(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) != 10:
+        return None
+    try:
+        birthday = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return birthday.isoformat() if birthday <= date.today() else None
+
+
+def profile_age(account: dict, today: date) -> int | None:
+    value = profile_birthday(account.get("profile_birthday"))
+    if value is None:
+        age = account.get("profile_age")
+        return age if type(age) is int and 18 <= age <= 120 else None
+    birthday = date.fromisoformat(value)
+    age = today.year - birthday.year - ((today.month, today.day) < (birthday.month, birthday.day))
+    return age if 18 <= age <= 120 else None
 
 
 def worker_links(workers: list[dict], previous: dict[str, str]) -> dict[str, str]:
@@ -57,17 +79,31 @@ def worker_links(workers: list[dict], previous: dict[str, str]) -> dict[str, str
     return links
 
 
-def profile_snapshots(workers: list[dict], accounts: dict, links: dict[str, str], token: str) -> list[dict]:
+def soft_profile_id(label: str, account: dict, token: str) -> str:
+    source_id = str(account.get("user_id") or label)
+    return hmac.new(token.encode("utf-8"), source_id.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def local_account_ref(label: str, token: str) -> str:
+    return hmac.new(token.encode("utf-8"), b"local-account:" + label.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def profile_snapshots(
+    workers: list[dict], accounts: dict, links: dict[str, str], token: str,
+    local_refs: dict[tuple[str, str], str] | None = None,
+) -> list[dict]:
     grouped: dict[str, dict] = {worker["id"]: {} for worker in workers}
+    today = date.today()
+    signing_key = token.encode("utf-8")
     for label, account in accounts.items():
         preset = account.get("preset")
         if not isinstance(preset, str):
             continue
-        worker_id = links.get(normalized_name(preset))
+        preset_key = normalized_name(preset)
+        worker_id = links.get(preset_key)
         if worker_id not in grouped:
             continue
-        source_id = str(account.get("user_id") or label)
-        profile_id = hmac.new(token.encode("utf-8"), source_id.encode("utf-8"), hashlib.sha256).hexdigest()
+        profile_id = soft_profile_id(label, account, token)
         name = profile_text(account.get("profile_name"), 160) or profile_text(account.get("name"), 160)
         city = profile_text(account.get("city"), 120)
         number = account.get("preset_number")
@@ -76,20 +112,51 @@ def profile_snapshots(workers: list[dict], accounts: dict, links: dict[str, str]
         vk_linked = isinstance(token_value, str) and bool(token_value.strip())
         profiles = grouped[worker_id]
         existing = profiles.get(profile_id)
+        name = name or (existing and existing["source_name"])
+        group_source = json.dumps([preset_key, normalized_name(name) if name else profile_id], ensure_ascii=False)
+        group_id = hmac.new(signing_key, group_source.encode("utf-8"), hashlib.sha256).hexdigest()
+        if local_refs is not None:
+            local_refs[worker_id, profile_id] = local_account_ref(label, token)
         profiles[profile_id] = {
             "id": profile_id,
-            "name": name or (existing and existing["name"]) or "Анкета",
+            "group_id": group_id,
+            "name": name or "Анкета",
+            "source_name": name,
+            "age": profile_age(account, today) or (existing and existing["age"]),
             "city": city or (existing and existing["city"]),
             "preset_number": number or (existing and existing["preset_number"]),
             "vk_linked": vk_linked or bool(existing and existing["vk_linked"]),
+            "blocked": account.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED or bool(existing and existing["blocked"]),
             "premium": account.get("premium") is True or bool(existing and existing["premium"]),
         }
     return [
         {"worker_id": worker["id"], "profiles": sorted(
-            grouped[worker["id"]].values(), key=lambda profile: (profile["name"].casefold(), profile["id"])
+            ({key: value for key, value in profile.items() if key != "source_name"}
+             for profile in grouped[worker["id"]].values()),
+            key=lambda profile: (profile["name"].casefold(), profile["id"])
         )}
         for worker in workers
     ]
+
+
+def profile_credentials(accounts: dict, links: dict[str, str], token: str) -> list[dict]:
+    credentials = {}
+    for label, account in accounts.items():
+        preset = account.get("preset")
+        worker_id = links.get(normalized_name(preset)) if isinstance(preset, str) else None
+        login, password = account.get("vk_id"), account.get("vk_pass")
+        if not worker_id:
+            continue
+        login = login.strip() if isinstance(login, str) and len(login) <= 512 else None
+        password = password if isinstance(password, str) and password.strip() and len(password) <= 512 else None
+        profile_id = soft_profile_id(label, account, token)
+        if not login and not password:
+            credentials.pop((worker_id, profile_id), None)
+            continue
+        credentials[worker_id, profile_id] = {
+            "worker_id": worker_id, "profile_id": profile_id, "login": login or None, "password": password,
+        }
+    return [credentials[key] for key in sorted(credentials)]
 
 
 def read_object(path: Path) -> dict:
@@ -191,6 +258,8 @@ class TraffikRoster:
         if self.api_key.startswith("eyJ"):
             headers["Authorization"] = f"Bearer {self.api_key}"
         published = None
+        summary_published = None
+        republish_at = 0.0
         marks: set[tuple[str, str]] = set()
         with httpx.Client(base_url=f"{self.url}/rest/v1/", headers=headers, timeout=8) as client:
             while True:
@@ -205,14 +274,17 @@ class TraffikRoster:
                     links = worker_links(workers, previous)
                     if links != previous:
                         save_links(self.links_path, links)
-                    snapshots = profile_snapshots(workers, accounts, links, self.token)
+                    local_refs: dict[tuple[str, str], str] = {}
+                    snapshots = profile_snapshots(workers, accounts, links, self.token, local_refs)
                     try:
                         marks = fetch_premium_marks(client)
                     except (httpx.HTTPError, ValueError) as error:
                         log.warning("Traffik Premium read will retry (%s)", type(error).__name__)
                     by_worker = {
                         snapshot["worker_id"]: [
-                            {**profile, "traffik_premium": (snapshot["worker_id"], profile["id"]) in marks}
+                            {**profile,
+                             "account_ref": local_refs[snapshot["worker_id"], profile["id"]],
+                             "traffik_premium": (snapshot["worker_id"], profile["id"]) in marks}
                             for profile in snapshot["profiles"]
                         ]
                         for snapshot in snapshots
@@ -224,13 +296,27 @@ class TraffikRoster:
                     ]
                     self.set_state("publishing", members)
 
-                    if snapshots != published and snapshots:
-                        response = client.post("rpc/publish_soft_profiles",
-                                               json={"p_snapshots": snapshots},
+                    credentials = profile_credentials(accounts, links, self.token)
+                    publication = (snapshots, credentials)
+                    if snapshots and (publication != published or time.monotonic() >= republish_at):
+                        response = client.post("rpc/publish_soft_profiles_v2",
+                                               json={"p_snapshots": snapshots, "p_credentials": credentials},
                                                headers={"X-Traffik-Sync": self.token})
-                        response.raise_for_status()
-                        published = snapshots
-                    self.set_state("ready", members)
+                        if response.status_code == 404:
+                            published = None
+                            if snapshots != summary_published or time.monotonic() >= republish_at:
+                                response = client.post("rpc/publish_soft_profiles",
+                                                       json={"p_snapshots": snapshots},
+                                                       headers={"X-Traffik-Sync": self.token})
+                                response.raise_for_status()
+                                summary_published = snapshots
+                                republish_at = time.monotonic() + 300
+                        else:
+                            response.raise_for_status()
+                            published = publication
+                            summary_published = snapshots
+                            republish_at = time.monotonic() + 300
+                    self.set_state("ready" if published is not None else "summary_only", members)
                 except httpx.HTTPStatusError as error:
                     self.set_state("unavailable")
                     log.warning("Traffik sync received HTTP %s", error.response.status_code)

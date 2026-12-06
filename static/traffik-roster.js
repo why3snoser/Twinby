@@ -8,6 +8,7 @@
     connecting: 'Загружаем мемберов…',
     publishing: 'Обновляем Live from soft…',
     ready: 'Пресеты синхронизированы',
+    summary_only: 'Подключена только сводка Traffik. Требуется обновление SQL.',
     unconfigured: 'Ожидает подключения Traffik',
     unavailable: 'Traffik временно недоступен',
   }
@@ -19,100 +20,36 @@
     return element
   }
 
-  const dialog = item('dialog', '', 'traffik-profile-dialog')
-  const title = item('h3')
-  title.id = 'traffik-profile-title'
-  dialog.setAttribute('aria-labelledby', title.id)
-  const info = item('dl')
-  const form = item('form')
-  form.method = 'dialog'
-  const close = item('button', 'Закрыть', 'copy-btn')
-  close.autofocus = true
-  form.append(close)
-  dialog.append(title, info, form)
-  panel.append(dialog)
-
-  let selected = null
-  let opener = null
-
-  function displayName(profile) {
-    return Number.isInteger(profile.preset_number)
-      ? '№ ' + profile.preset_number + ' · ' + profile.name
-      : profile.name
-  }
-
-  function premiumLabel(profile) {
-    return profile.traffik_premium ? 'Premium · Traffik' : profile.premium ? 'Premium' : ''
-  }
-
-  function showFields(member, profile) {
-    title.textContent = displayName(profile)
-    info.replaceChildren(...[
-      ['Участник', member.name],
-      ['Город', profile.city || '—'],
-      ['Подписка', premiumLabel(profile) || 'Обычная'],
-    ].map(([label, value]) => {
-      const field = item('div')
-      field.append(item('dt', label), item('dd', value))
-      return field
-    }))
-  }
-
-  dialog.addEventListener('close', () => {
-    selected = null
-    opener?.focus({preventScroll: true})
-    opener = null
-  })
-
-  function render(members) {
+  function render(members, accountsByRef) {
     const opened = new Set(Array.from(list.querySelectorAll('details[open]'), card => card.dataset.id))
-    let currentButton = null
     list.replaceChildren(...members.map(member => {
       const card = item('details', '', 'acct-card traffik-roster-card')
       card.dataset.id = member.id
       card.open = opened.has(member.id)
+      const profiles = member.profiles.flatMap(profile => {
+        const saved = profile.account_ref && accountsByRef.get(profile.account_ref)
+        return saved?.account.preset && saved.account.traffik_profile_id === profile.id ? [{profile, ...saved}] : []
+      })
+      profiles.sort((left, right) => Number(Boolean(right.account.premium)) - Number(Boolean(left.account.premium))
+        || (left.account.preset_number ?? Infinity) - (right.account.preset_number ?? Infinity))
       const heading = item('summary', member.emoji + ' ' + member.name)
-      heading.append(item('small', 'Анкет: ' + member.profiles.length))
+      heading.append(item('small', 'Анкет: ' + profiles.length))
       card.append(heading)
-      if (member.profiles.length === 0) {
+      if (!profiles.length) {
         card.append(item('p', 'Нет сохранённых анкет'))
         return card
       }
-      const profiles = item('ul', '', 'traffik-roster-profiles')
-      for (const profile of member.profiles) {
+      const rows = item('ul', '', 'traffik-roster-profiles')
+      for (const {profile, account, label} of profiles) {
         const row = item('li')
-        const button = item('button', '', 'traffik-profile-button')
-        button.type = 'button'
-        button.setAttribute('aria-haspopup', 'dialog')
-        const caption = item('span', '', 'traffik-profile-caption')
-        caption.append(item('b', displayName(profile)))
-        if (profile.city) caption.append(item('small', profile.city))
-        button.append(caption)
-        const premium = premiumLabel(profile)
-        if (premium) button.append(item('small', premium, 'traffik-profile-premium'))
-        const arrow = item('span', '›', 'traffik-profile-arrow')
-        arrow.setAttribute('aria-hidden', 'true')
-        button.append(arrow)
-        button.addEventListener('click', () => {
-          selected = {memberId: member.id, profileId: profile.id}
-          opener = button
-          showFields(member, profile)
-          dialog.showModal()
-        })
-        if (selected?.memberId === member.id && selected.profileId === profile.id) {
-          currentButton = button
-          showFields(member, profile)
-        }
-        row.append(button)
-        profiles.append(row)
+        row.innerHTML = renderPresetAccountCard(label, account, profile.traffik_premium)
+        rows.append(row)
       }
-      card.append(profiles)
+      card.append(rows)
       return card
     }))
-    if (selected) {
-      if (currentButton) opener = currentButton
-      else dialog.close()
-    }
+    renderLiveAccountStats()
+    void refreshAccountStats()
   }
 
   let rendered = ''
@@ -122,17 +59,25 @@
       if (!response.ok) throw new Error('Traffik roster unavailable')
       const roster = await response.json()
       status.textContent = messages[roster.status] || messages.unavailable
-      const serialized = JSON.stringify(roster.members)
+      if (roster.members.some(member => member.profiles.length)) await loadAccountsCache()
+      const accountsByRef = new Map(Object.entries(ACCOUNTS_CACHE)
+        .map(([label, account]) => [account.traffik_account_ref, {label, account}]))
+      const cardState = roster.members.flatMap(member => member.profiles.map(profile => {
+        const account = accountsByRef.get(profile.account_ref)?.account
+        return account && [account.preset, account.city, account.location_name, account.lat, account.lon,
+          account.jwt, Boolean(account.vk_id), Boolean(account.vk_pass), account.verified, account.dead]
+      }))
+      const serialized = JSON.stringify([roster.members, cardState])
       if (serialized !== rendered) {
-        render(roster.members)
+        render(roster.members, accountsByRef)
         rendered = serialized
       }
     } catch {
       status.textContent = messages.unavailable
+    } finally {
+      window.setTimeout(refresh, 15000)
     }
-    window.setTimeout(refresh, 15000)
   }
 
   void refresh()
 })()
-

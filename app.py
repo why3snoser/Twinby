@@ -222,7 +222,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--demo-profile"]:
 
 
 from flask import Flask, jsonify, render_template_string, request, redirect, send_from_directory
-from traffik_roster import TraffikRoster
+from traffik_roster import ACCOUNT_MODERATION_BLOCKED, TraffikRoster, local_account_ref, profile_birthday, soft_profile_id
 from jinja2.utils import htmlsafe_json_dumps
 from curl_cffi import requests as cffi_requests
 from curl_cffi import CurlHttpVersion
@@ -1089,7 +1089,6 @@ ACCOUNTS_LOCK = threading.RLock()
 ACCOUNT_PROXY_CHANGED = threading.Condition(ACCOUNTS_LOCK)
 ACCOUNT_STAT_FIELDS = ("likes_done", "skips_done", "messages_sent")
 ACCOUNT_IMPORT_LOCK = threading.Lock()
-ACCOUNT_MODERATION_BLOCKED = 3
 ACCOUNT_BLOCKED_MESSAGE = "Анкета заблокирована."
 ACCOUNT_MODERATION_CHECK_INTERVAL = 600
 ACCOUNT_MODERATION_CHECKS: dict[str, tuple[int, float]] = {}
@@ -1210,6 +1209,12 @@ def _record_account_profile(label: str, account: dict, token: str | None, profil
         update = {}
         if name and account.get("profile_name") == previous_name and name != previous_name:
             update["profile_name"] = name
+        birthday = profile_birthday(profile.get("birthday"))
+        if birthday and account.get("profile_birthday") != birthday:
+            update["profile_birthday"] = birthday
+        age = profile.get("age")
+        if type(age) is int and 18 <= age <= 120 and not birthday and account.get("profile_age") != age:
+            update["profile_age"] = age
         if _profile_moderation_status(profile) == ACCOUNT_MODERATION_BLOCKED:
             update["moderation_status"] = ACCOUNT_MODERATION_BLOCKED
         if update:
@@ -4934,26 +4939,13 @@ PAGE_PRESETS = r"""
     #traffikRoster small {margin-left:8px;color:var(--muted)}
     #traffikRoster .traffik-roster-profiles {display:grid;gap:6px;list-style:none;margin:10px 0 0;padding:0}
     #traffikRoster .traffik-roster-card p {font-size:13px;overflow-wrap:anywhere}
-    #traffikRoster .traffik-profile-button {display:flex;align-items:center;gap:9px;width:100%;min-height:46px;padding:8px 12px;text-align:left;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:12px}
-    #traffikRoster .traffik-profile-button:hover {border-color:var(--quiet)}
-    #traffikRoster .traffik-profile-caption {flex:1;min-width:0;overflow-wrap:anywhere}
-    #traffikRoster .traffik-profile-caption b,#traffikRoster .traffik-profile-caption small {display:block}
-    #traffikRoster .traffik-profile-button small {margin:0}
-    #traffikRoster .traffik-profile-arrow {font-size:18px;color:var(--muted)}
-    #traffikRoster .traffik-profile-dialog {box-sizing:border-box;width:min(420px,calc(100% - 28px));max-height:calc(100% - 28px);padding:20px;margin:auto;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:20px;overflow:auto}
-    #traffikRoster .traffik-profile-dialog::backdrop {background:rgba(0,0,0,.6)}
-    #traffikRoster .traffik-profile-dialog h3 {margin:0 0 12px;overflow-wrap:anywhere}
-    #traffikRoster .traffik-profile-dialog dl {margin:0 0 14px}
-    #traffikRoster .traffik-profile-dialog dl div {padding:8px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
-    #traffikRoster .traffik-profile-dialog dt {font-size:12px;color:var(--muted)}
-    #traffikRoster .traffik-profile-dialog dd {margin:2px 0;font-weight:600}
-    #traffikRoster .traffik-profile-dialog form {display:flex;justify-content:flex-end}
+    #traffikRoster .traffik-roster-profiles .acct-card {margin:0}
   </style>
   <h3>Пресеты Traffik</h3>
   <p data-roster-status aria-live="polite">Загружаем мемберов…</p>
   <div data-roster-list></div>
 </section>
-<script src="/static/traffik-roster.js" defer></script>
+<script src="{{ url_for('static', filename='traffik-roster.js', v=2) }}" defer></script>
 <div id="presetsList"></div>
 <div id="presetDetail" style="display:none"></div>
 <div id="presetLog" class="preset-log" aria-label="Журнал пресета"></div>
@@ -4979,8 +4971,20 @@ function loadVkPoolStats(){
   });
 }
 
-function loadAccountsCache(cb){
-  fetch('/api/accounts').then(r=>r.json()).then(d=>{ACCOUNTS_CACHE=d||{};if(cb)cb();});
+let accountsCacheRequest = null;
+
+async function loadAccountsCache(cb){
+  if(!accountsCacheRequest){
+    accountsCacheRequest = fetch('/api/accounts?include_traffik_id=1', {cache:'no-store'})
+      .then(response=>{
+        if(!response.ok) throw new Error('Не удалось загрузить анкеты.');
+        return response.json();
+      })
+      .then(data=>{ACCOUNTS_CACHE=data||{};})
+      .finally(()=>{accountsCacheRequest=null;});
+  }
+  await accountsCacheRequest;
+  if(cb) cb();
 }
 
 function accountsForPreset(name){
@@ -5031,6 +5035,10 @@ async function removeBlockedPresetAccounts(button){
     });
     const data=await response.json();
     if(!response.ok || !data.ok) throw new Error(data.error || 'Не удалось обновить список.');
+    const removed = new Set(data.removed);
+    for(const view of document.querySelectorAll('#traffikRoster [data-account-label]')){
+      if(removed.has(view.dataset.accountLabel)) view.closest('li')?.remove();
+    }
     for(const label of data.removed){
       for(const accounts of [ACCOUNTS_CACHE, window._ACCOUNTS]){
         if(accounts?.[label]?.preset===preset) accounts[label].preset='';
@@ -5051,8 +5059,8 @@ async function removeBlockedPresetAccounts(button){
 async function deletePresetAccount(button){
   const card=button.closest('[data-account-label]');
   const label=card.dataset.accountLabel;
-  const preset=OPEN_PRESET;
   const account=ACCOUNTS_CACHE[label];
+  const preset=card.closest('#traffikRoster') ? account?.preset : OPEN_PRESET;
   if(!preset || account?.preset!==preset) return;
   const number='№ '+account.preset_number;
   if(!confirm('Удалить сохранённую анкету '+number+' из «'+preset+'»?')) return;
@@ -5068,6 +5076,9 @@ async function deletePresetAccount(button){
       if(accounts?.[label]?.preset===preset) delete accounts[label];
     }
     delete latestAccountStats[label];
+    for(const view of document.querySelectorAll('#traffikRoster [data-account-label]')){
+      if(view.dataset.accountLabel===label) view.closest('li')?.remove();
+    }
     renderPresets();
     logMsg('Анкета '+number+' удалена из «'+preset+'».');
   } catch(error) {
@@ -5122,7 +5133,7 @@ function runBulkRegister(name,count){
       }
     });
     loadVkPoolStats();
-    loadAccountsCache(()=>{renderPresets();renderPresetDetail();});
+    void loadAccountsCache(renderPresets).catch(error=>logMsg(error.message));
   }).catch(e=>logMsg('Ошибка запроса: '+e))
     .finally(()=>{accountImportPending=false;});
 }
@@ -5135,8 +5146,8 @@ function logSavedAccount(account){
 function loadPresets(){
   fetch('/api/presets').then(r=>r.json()).then(data=>{
     PRESETS=data||{};
-    loadAccountsCache(renderPresets);
-  });
+    return loadAccountsCache(renderPresets);
+  }).catch(error=>logMsg(error.message));
 }
 
 let pendingPresetSave = Promise.resolve();
@@ -5184,6 +5195,46 @@ function renderPresets(){
   box.innerHTML=html;
   if(OPEN_PRESET && PRESETS[OPEN_PRESET]) renderPresetDetail();
   else document.getElementById('presetDetail').style.display='none';
+}
+
+function renderPresetAccountCard(label,a,traffikPremium=false){
+  const onboarded=a.onboarded===true;
+  const jwt=a.jwt||'';
+  const preview=jwt.length>61?jwt.slice(0,60)+'…':jwt;
+  return '<div class="acct-card" data-account-label="'+esc(label)+'" data-account-blocked="'+(a.moderation_status===3)+'"'
+    +' data-account-premium="'+Boolean(a.premium)+'"'
+    +(a.dead && a.moderation_status!==3?' style="opacity:.55"':'')
+    +' onclick="openAccountModal(this.dataset.accountLabel)">'
+    +'<div class="info"><button class="account-title" type="button" aria-haspopup="dialog">'
+    +'<span class="account-number">№ '+esc(a.preset_number)+' · </span>'
+    +'<span data-account-name>'+esc(a.display_name||a.name||a.preset||'Аккаунт')+'</span></button>'
+    +'<div class="hint" data-account-location'+(a.city?'':' hidden')+' onclick="if(event.target.closest(\'a\'))event.stopPropagation()">'+accountLocation(a)+'</div>'
+    +'<div class="account-summary">'
+    +'<span>Лайки <strong data-account-stat="likes_done">'+esc(a.likes_done||'0')+'</strong></span>'
+    +'<span>Пропуски <strong data-account-stat="skips_done">'+esc(a.skips_done||'0')+'</strong></span>'
+    +'<span>Отправлено сообщений <strong data-account-stat="messages_sent">'+esc(a.messages_sent||'0')+'</strong></span>'
+    +'<span class="account-status" data-preset-onboarding data-enabled="'+onboarded+'">Онбординг <strong>'+onboardingStatusText(onboarded)+'</strong></span>'
+    +'<div class="account-flags preset-account-flag" onclick="event.stopPropagation()">'
+    +'<label class="account-status" data-account-flag="verified" data-enabled="'+Boolean(a.verified)+'" title="Ручная отметка верификации">'
+    +'<input type="checkbox" name="verified" '+(a.verified?'checked ':'')
+    +'onchange="saveAccountFlag(this.closest(\'.acct-card\').dataset.accountLabel,this)">Верификация</label>'
+    +'<p class="err" role="status" hidden></p></div>'
+    +renderAccountStatus('premium', 'Премиум', a.premium)
+    +(traffikPremium?'<span class="account-status">Premium · Traffik</span>':'')
+    +'<span class="account-status account-status--blocked">Заблокирован</span>'
+    +'</div><div class="hint preset-account-progress" data-like-progress hidden>'
+    +'<span data-like-status></span><span class="preset-limit-countdown" data-like-countdown hidden></span></div>'
+    +'<div class="hint" data-broadcast-progress hidden></div>'
+    +(jwt?'<span class="jwt">JWT: '+esc(preview)+'</span>':'')+'</div>'
+    +'<div class="account-actions" onclick="event.stopPropagation()">'
+    +'<button class="copy-btn" type="button" data-copy="'+esc(jwt)+'" onclick="copyText(this)"'
+    +(jwt?'':' disabled')+'>Copy JWT</button>'
+    +'<button class="copy-btn" type="button" data-vk-field="vk_id" onclick="copyVkField(this)"'
+    +(a.vk_id?'':' disabled')+'>Копировать номер</button>'
+    +'<button class="copy-btn" type="button" data-vk-field="vk_pass" onclick="copyVkField(this)"'
+    +(a.vk_pass?'':' disabled')+'>Копировать пароль</button>'
+    +'<button class="copy-btn danger" type="button" onclick="deletePresetAccount(this)">Удалить анкету</button>'
+    +'<span class="err" data-remove-account-status role="status" hidden></span></div></div>';
 }
 
 function renderPresetDetail(){
@@ -5264,44 +5315,7 @@ function renderPresetDetail(){
     html+='<p class="hint">Пока ни одной анкеты. Нажми «Зарегать ещё» выше.</p>';
   }
   html+='<div id="presetAccountList">';
-  for(const [label,a] of accs){
-    const onboarded=a.onboarded===true;
-    const jwt=a.jwt||'';
-    const preview=jwt.length>61?jwt.slice(0,60)+'…':jwt;
-    html+='<div class="acct-card" data-account-label="'+esc(label)+'" data-account-blocked="'+(a.moderation_status===3)+'"'
-      +' data-account-premium="'+Boolean(a.premium)+'"'
-      +(a.dead && a.moderation_status!==3?' style="opacity:.55"':'')
-      +' onclick="openAccountModal(this.dataset.accountLabel)">'
-      +'<div class="info"><button class="account-title" type="button" aria-haspopup="dialog">'
-      +'<span class="account-number">№ '+esc(a.preset_number)+' · </span>'
-      +'<span data-account-name>'+esc(a.display_name||a.name||a.preset||'Аккаунт')+'</span></button>'
-      +'<div class="hint" data-account-location'+(a.city?'':' hidden')+' onclick="if(event.target.closest(\'a\'))event.stopPropagation()">'+accountLocation(a)+'</div>'
-      +'<div class="account-summary">'
-      +'<span>Лайки <strong data-account-stat="likes_done">'+esc(a.likes_done||'0')+'</strong></span>'
-      +'<span>Пропуски <strong data-account-stat="skips_done">'+esc(a.skips_done||'0')+'</strong></span>'
-      +'<span>Отправлено сообщений <strong data-account-stat="messages_sent">'+esc(a.messages_sent||'0')+'</strong></span>'
-      +'<span class="account-status" data-preset-onboarding data-enabled="'+onboarded+'">Онбординг <strong>'+onboardingStatusText(onboarded)+'</strong></span>'
-      +'<div class="account-flags preset-account-flag" onclick="event.stopPropagation()">'
-      +'<label class="account-status" data-account-flag="verified" data-enabled="'+Boolean(a.verified)+'" title="Ручная отметка верификации">'
-      +'<input type="checkbox" name="verified" '+(a.verified?'checked ':'')
-      +'onchange="saveAccountFlag(this.closest(\'.acct-card\').dataset.accountLabel,this)">Верификация</label>'
-      +'<p class="err" role="status" hidden></p></div>'
-      +renderAccountStatus('premium', 'Премиум', a.premium)
-      +'<span class="account-status account-status--blocked">Заблокирован</span>'
-      +'</div><div class="hint preset-account-progress" data-like-progress hidden>'
-      +'<span data-like-status></span><span class="preset-limit-countdown" data-like-countdown hidden></span></div>'
-      +'<div class="hint" data-broadcast-progress hidden></div>'
-      +(jwt?'<span class="jwt">JWT: '+esc(preview)+'</span>':'')+'</div>'
-      +'<div class="account-actions" onclick="event.stopPropagation()">'
-      +'<button class="copy-btn" type="button" data-copy="'+esc(jwt)+'" onclick="copyText(this)"'
-      +(jwt?'':' disabled')+'>Copy JWT</button>'
-      +'<button class="copy-btn" type="button" data-vk-field="vk_id" onclick="copyVkField(this)"'
-      +(a.vk_id?'':' disabled')+'>Копировать номер</button>'
-      +'<button class="copy-btn" type="button" data-vk-field="vk_pass" onclick="copyVkField(this)"'
-      +(a.vk_pass?'':' disabled')+'>Копировать пароль</button>'
-      +'<button class="copy-btn danger" type="button" onclick="deletePresetAccount(this)">Удалить анкету</button>'
-      +'<span class="err" data-remove-account-status role="status" hidden></span></div></div>';
-  }
+  for(const [label,account] of accs) html+=renderPresetAccountCard(label,account);
 
   html+='</div></fieldset>';
   d.innerHTML=html;
@@ -5423,7 +5437,7 @@ function quickAddAccounts(){
       else logMsg('  ❌ '+(r.token||'')+' — '+(r.error||'ошибка'));
     });
     document.getElementById('quickAddTokens').value='';
-    loadAccountsCache(()=>{renderPresets();renderPresetDetail();});
+    void loadAccountsCache(renderPresets).catch(error=>logMsg(error.message));
   }).catch(e=>logMsg('Ошибка запроса: '+e))
     .finally(()=>{accountImportPending=false;});
 }
@@ -5548,9 +5562,9 @@ function renderPresetJob(kind, state){
       status += ' · ' + accounts[0].stopped_reason;
     }
     if (state.unavailable) status = 'статус рассылки недоступен';
-    for (const indicator of document.querySelectorAll('#presetDetail [data-broadcast-progress]')) {
+    for (const indicator of document.querySelectorAll('[data-broadcast-progress]')) {
       const label = indicator.closest('[data-account-label]').dataset.accountLabel;
-      const account = state.accounts?.[label];
+      const account = ACCOUNTS_CACHE[label]?.preset === OPEN_PRESET ? state.accounts?.[label] : null;
       indicator.hidden = !Number.isSafeInteger(account?.sent);
       if (indicator.hidden) continue;
       const reason = account.stopped_reason || account.last_error || '';
@@ -5570,9 +5584,9 @@ function renderPresetJob(kind, state){
       if (stopped) status += ' · остановлено ' + stopped;
     }
     if (state.unavailable) status = 'статус лайков недоступен';
-    for (const indicator of document.querySelectorAll('#presetDetail [data-like-progress]')) {
+    for (const indicator of document.querySelectorAll('[data-like-progress]')) {
       const label = indicator.closest('[data-account-label]').dataset.accountLabel;
-      const account = state.accounts?.[label];
+      const account = ACCOUNTS_CACHE[label]?.preset === OPEN_PRESET ? state.accounts?.[label] : null;
       const activity = account?.state === 'stopped' && account.stopped_reason
         ? account.stopped_reason : likeAccountStates[account?.state];
       const timer = indicator.querySelector('[data-like-countdown]');
@@ -5810,6 +5824,9 @@ def api_bulk_register():
         ACCOUNTS[label]["onboarded"] = onboard_ok
         ACCOUNTS[label]["onboard_error"] = onboard_error
         ACCOUNTS[label]["video_verified"] = video_ok
+        if onboard_ok:
+            ACCOUNTS[label]["profile_name"] = _profile_name(settings.get("name"))
+            ACCOUNTS[label]["profile_birthday"] = profile_birthday(settings.get("birthday"))
         city_name = city_name or ACCOUNTS[label].get("city")
         if city_name:
             ACCOUNTS[label]["city"] = city_name
@@ -6151,7 +6168,13 @@ def api_accounts_list():
     """Список всех аккаунтов."""
     with ACCOUNTS_LOCK:
         accounts = {label: {**acc, "display_name": _account_display_name(acc)} for label, acc in ACCOUNTS.copy().items()}
-    return jsonify(accounts)
+    if request.args.get("include_traffik_id") == "1" and TRAFFIK_ROSTER.token:
+        for label, account in accounts.items():
+            account["traffik_account_ref"] = local_account_ref(label, TRAFFIK_ROSTER.token)
+            account["traffik_profile_id"] = soft_profile_id(label, account, TRAFFIK_ROSTER.token)
+    response = jsonify(accounts)
+    response.cache_control.no_store = True
+    return response
 
 
 @app.route("/api/accounts/stats", methods=["GET"])
@@ -6490,6 +6513,8 @@ def _store_redo_result(label: str, onboard_ok: bool, onboard_error: str,
             settings_name = (settings.get("name") or "").strip()
             if settings_name:
                 account["name"] = settings_name
+                account["profile_name"] = _profile_name(settings_name)
+            account["profile_birthday"] = profile_birthday(settings.get("birthday"))
         _save_accounts(ACCOUNTS)
 
 
