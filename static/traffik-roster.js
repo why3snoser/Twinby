@@ -19,8 +19,44 @@
     return element
   }
 
+  const dialog = item('dialog', '', 'traffik-profile-dialog')
+  const title = item('h3')
+  title.id = 'traffik-profile-title'
+  dialog.setAttribute('aria-labelledby', title.id)
+  const info = item('dl')
+  const form = item('form')
+  form.method = 'dialog'
+  const close = item('button', 'Закрыть', 'copy-btn')
+  close.autofocus = true
+  form.append(close)
+  dialog.append(title, info, form)
+  panel.append(dialog)
+
+  let selected = null
+  let opener = null
+
+  function showFields(member, profile) {
+    title.textContent = profile.name
+    info.replaceChildren(...[
+      ['Участник', member.name],
+      ['Город', profile.city || '—'],
+      ['Подписка', profile.premium ? 'Premium' : 'Обычная'],
+    ].map(([label, value]) => {
+      const field = item('div')
+      field.append(item('dt', label), item('dd', value))
+      return field
+    }))
+  }
+
+  dialog.addEventListener('close', () => {
+    selected = null
+    opener?.focus({preventScroll: true})
+    opener = null
+  })
+
   function render(members) {
     const opened = new Set(Array.from(list.querySelectorAll('details[open]'), card => card.dataset.id))
+    let currentButton = null
     list.replaceChildren(...members.map(member => {
       const card = item('details', '', 'acct-card traffik-roster-card')
       card.dataset.id = member.id
@@ -32,16 +68,40 @@
         card.append(item('p', 'Нет сохранённых анкет'))
         return card
       }
-      const profiles = item('ul')
+      const profiles = item('ul', '', 'traffik-roster-profiles')
       for (const profile of member.profiles) {
-        const row = item('li', profile.name)
-        if (profile.city) row.append(item('small', ' · ' + profile.city))
-        if (profile.premium) row.append(item('small', ' · Premium'))
+        const row = item('li')
+        const button = item('button', '', 'traffik-profile-button')
+        button.type = 'button'
+        button.setAttribute('aria-haspopup', 'dialog')
+        const caption = item('span', '', 'traffik-profile-caption')
+        caption.append(item('b', profile.name))
+        if (profile.city) caption.append(item('small', profile.city))
+        button.append(caption)
+        if (profile.premium) button.append(item('small', 'Premium', 'traffik-profile-premium'))
+        const arrow = item('span', '›', 'traffik-profile-arrow')
+        arrow.setAttribute('aria-hidden', 'true')
+        button.append(arrow)
+        button.addEventListener('click', () => {
+          selected = {memberId: member.id, profileId: profile.id}
+          opener = button
+          showFields(member, profile)
+          dialog.showModal()
+        })
+        if (selected?.memberId === member.id && selected.profileId === profile.id) {
+          currentButton = button
+          showFields(member, profile)
+        }
+        row.append(button)
         profiles.append(row)
       }
       card.append(profiles)
       return card
     }))
+    if (selected) {
+      if (currentButton) opener = currentButton
+      else dialog.close()
+    }
   }
 
   let rendered = ''

@@ -4932,8 +4932,22 @@ PAGE_PRESETS = r"""
     #traffikRoster .traffik-roster-card {display:block}
     #traffikRoster summary {cursor:pointer;overflow-wrap:anywhere}
     #traffikRoster small {margin-left:8px;color:var(--muted)}
-    #traffikRoster ul {margin:10px 0 0;padding-left:24px}
-    #traffikRoster li,#traffikRoster .traffik-roster-card p {font-size:13px;overflow-wrap:anywhere}
+    #traffikRoster .traffik-roster-profiles {display:grid;gap:6px;list-style:none;margin:10px 0 0;padding:0}
+    #traffikRoster .traffik-roster-card p {font-size:13px;overflow-wrap:anywhere}
+    #traffikRoster .traffik-profile-button {display:flex;align-items:center;gap:9px;width:100%;min-height:46px;padding:8px 12px;text-align:left;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:12px}
+    #traffikRoster .traffik-profile-button:hover {border-color:var(--quiet)}
+    #traffikRoster .traffik-profile-caption {flex:1;min-width:0;overflow-wrap:anywhere}
+    #traffikRoster .traffik-profile-caption b,#traffikRoster .traffik-profile-caption small {display:block}
+    #traffikRoster .traffik-profile-button small {margin:0}
+    #traffikRoster .traffik-profile-arrow {font-size:18px;color:var(--muted)}
+    #traffikRoster .traffik-profile-dialog {box-sizing:border-box;width:min(420px,calc(100% - 28px));max-height:calc(100% - 28px);padding:20px;margin:auto;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:20px;overflow:auto}
+    #traffikRoster .traffik-profile-dialog::backdrop {background:rgba(0,0,0,.6)}
+    #traffikRoster .traffik-profile-dialog h3 {margin:0 0 12px;overflow-wrap:anywhere}
+    #traffikRoster .traffik-profile-dialog dl {margin:0 0 14px}
+    #traffikRoster .traffik-profile-dialog dl div {padding:8px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+    #traffikRoster .traffik-profile-dialog dt {font-size:12px;color:var(--muted)}
+    #traffikRoster .traffik-profile-dialog dd {margin:2px 0;font-weight:600}
+    #traffikRoster .traffik-profile-dialog form {display:flex;justify-content:flex-end}
   </style>
   <h3>Пресеты Traffik</h3>
   <p data-roster-status aria-live="polite">Загружаем мемберов…</p>
