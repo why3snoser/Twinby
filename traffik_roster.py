@@ -72,6 +72,8 @@ def profile_snapshots(workers: list[dict], accounts: dict, links: dict[str, str]
         city = profile_text(account.get("city"), 120)
         number = account.get("preset_number")
         number = number if type(number) is int and 0 < number <= 2_147_483_647 else None
+        token_value = account.get("vk_token")
+        vk_linked = isinstance(token_value, str) and bool(token_value.strip())
         profiles = grouped[worker_id]
         existing = profiles.get(profile_id)
         profiles[profile_id] = {
@@ -79,6 +81,7 @@ def profile_snapshots(workers: list[dict], accounts: dict, links: dict[str, str]
             "name": name or (existing and existing["name"]) or "Анкета",
             "city": city or (existing and existing["city"]),
             "preset_number": number or (existing and existing["preset_number"]),
+            "vk_linked": vk_linked or bool(existing and existing["vk_linked"]),
             "premium": account.get("premium") is True or bool(existing and existing["premium"]),
         }
     return [
