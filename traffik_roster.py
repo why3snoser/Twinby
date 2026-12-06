@@ -1,4 +1,4 @@
-﻿"""Synchronize the display-only Traffik roster and saved profile summaries."""
+"""Synchronize the display-only Traffik roster and saved profile summaries."""
 
 from __future__ import annotations
 
@@ -70,12 +70,15 @@ def profile_snapshots(workers: list[dict], accounts: dict, links: dict[str, str]
         profile_id = hmac.new(token.encode("utf-8"), source_id.encode("utf-8"), hashlib.sha256).hexdigest()
         name = profile_text(account.get("profile_name"), 160) or profile_text(account.get("name"), 160)
         city = profile_text(account.get("city"), 120)
+        number = account.get("preset_number")
+        number = number if type(number) is int and 0 < number <= 2_147_483_647 else None
         profiles = grouped[worker_id]
         existing = profiles.get(profile_id)
         profiles[profile_id] = {
             "id": profile_id,
             "name": name or (existing and existing["name"]) or "Анкета",
             "city": city or (existing and existing["city"]),
+            "preset_number": number or (existing and existing["preset_number"]),
             "premium": account.get("premium") is True or bool(existing and existing["premium"]),
         }
     return [
@@ -121,6 +124,29 @@ def fetch_workers(client: httpx.Client) -> list[dict]:
             return workers
 
 
+def fetch_premium_marks(client: httpx.Client) -> set[tuple[str, str]]:
+    marks = set()
+    offset = 0
+    while True:
+        response = client.get("soft_profile_premium", params={
+            "select": "worker_id,profile_id", "order": "worker_id.asc,profile_id.asc",
+            "limit": WORKER_PAGE_SIZE, "offset": offset,
+        })
+        if response.status_code == 404:
+            return set()
+        response.raise_for_status()
+        page = response.json()
+        if not isinstance(page, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("worker_id"), str)
+            or not isinstance(row.get("profile_id"), str) for row in page
+        ):
+            raise ValueError("Unexpected Premium marks response")
+        marks.update((row["worker_id"], row["profile_id"]) for row in page)
+        if len(page) < WORKER_PAGE_SIZE:
+            return marks
+        offset += len(page)
+
+
 class TraffikRoster:
     def __init__(self, data_dir: Path):
         self.accounts_path = data_dir / "accounts.json"
@@ -162,6 +188,7 @@ class TraffikRoster:
         if self.api_key.startswith("eyJ"):
             headers["Authorization"] = f"Bearer {self.api_key}"
         published = None
+        marks: set[tuple[str, str]] = set()
         with httpx.Client(base_url=f"{self.url}/rest/v1/", headers=headers, timeout=8) as client:
             while True:
                 try:
@@ -176,7 +203,17 @@ class TraffikRoster:
                     if links != previous:
                         save_links(self.links_path, links)
                     snapshots = profile_snapshots(workers, accounts, links, self.token)
-                    by_worker = {snapshot["worker_id"]: snapshot["profiles"] for snapshot in snapshots}
+                    try:
+                        marks = fetch_premium_marks(client)
+                    except (httpx.HTTPError, ValueError) as error:
+                        log.warning("Traffik Premium read will retry (%s)", type(error).__name__)
+                    by_worker = {
+                        snapshot["worker_id"]: [
+                            {**profile, "traffik_premium": (snapshot["worker_id"], profile["id"]) in marks}
+                            for profile in snapshot["profiles"]
+                        ]
+                        for snapshot in snapshots
+                    }
                     members = [
                         {"id": worker["id"], "name": worker["name"], "emoji": worker.get("emoji") or "👤",
                          "profiles": by_worker[worker["id"]]}

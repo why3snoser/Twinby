@@ -1,4 +1,4 @@
-﻿(() => {
+(() => {
   const panel = document.getElementById('traffikRoster')
   if (!panel) return
 
@@ -35,12 +35,22 @@
   let selected = null
   let opener = null
 
+  function displayName(profile) {
+    return Number.isInteger(profile.preset_number)
+      ? '№ ' + profile.preset_number + ' · ' + profile.name
+      : profile.name
+  }
+
+  function premiumLabel(profile) {
+    return profile.traffik_premium ? 'Premium · Traffik' : profile.premium ? 'Premium' : ''
+  }
+
   function showFields(member, profile) {
-    title.textContent = profile.name
+    title.textContent = displayName(profile)
     info.replaceChildren(...[
       ['Участник', member.name],
       ['Город', profile.city || '—'],
-      ['Подписка', profile.premium ? 'Premium' : 'Обычная'],
+      ['Подписка', premiumLabel(profile) || 'Обычная'],
     ].map(([label, value]) => {
       const field = item('div')
       field.append(item('dt', label), item('dd', value))
@@ -75,10 +85,11 @@
         button.type = 'button'
         button.setAttribute('aria-haspopup', 'dialog')
         const caption = item('span', '', 'traffik-profile-caption')
-        caption.append(item('b', profile.name))
+        caption.append(item('b', displayName(profile)))
         if (profile.city) caption.append(item('small', profile.city))
         button.append(caption)
-        if (profile.premium) button.append(item('small', 'Premium', 'traffik-profile-premium'))
+        const premium = premiumLabel(profile)
+        if (premium) button.append(item('small', premium, 'traffik-profile-premium'))
         const arrow = item('span', '›', 'traffik-profile-arrow')
         arrow.setAttribute('aria-hidden', 'true')
         button.append(arrow)
