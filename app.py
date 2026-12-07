@@ -5009,6 +5009,7 @@ PAGE_PRESETS = r"""
 
 <script>
 const DEFAULT_FEED_FILTER={{ default_feed_filter|tojson }};
+const PRESET_CITY_POPULATIONS={{ city_populations|tojson }};
 const FEED_GENDER_OPTIONS={{ feed_genders.items()|list|tojson }};
 let PRESETS={};
 let TRAFFIK_MEMBERS=[];
@@ -5057,11 +5058,7 @@ async function loadAccountsCache(cb){
 }
 
 function accountsForPreset(name){
-  const populations=new Map(CITIES.map(city=>[city.name.toLocaleLowerCase('ru'),city.population]));
-  for(const member of TRAFFIK_MEMBERS) for(const profile of member.profiles||[]){
-    if(profile.city && profile.population) populations.set(profile.city.toLocaleLowerCase('ru'),profile.population);
-  }
-  const population=account=>populations.get(String(account.city||'').toLocaleLowerCase('ru'))||0;
+  const population=account=>PRESET_CITY_POPULATIONS[String(account.city||'').toLocaleLowerCase('ru')]||0;
   return Object.entries(ACCOUNTS_CACHE).filter(([,account])=>account.preset && presetGroup(account.preset)===presetGroup(name))
     .sort(([,left],[,right])=>Number(Boolean(right.premium))-Number(Boolean(left.premium))
       || population(right)-population(left)
@@ -5792,6 +5789,7 @@ def api_traffik_roster():
 def presets_page():
     return _render(PAGE_PRESETS, "presets", None, f={},
                    preset_aliases=PRESET_ALIASES,
+                   city_populations={name.casefold(): population for name, _, _, population in RUSSIAN_CITIES},
                    default_feed_filter=_default_feed_filter(_load_onboarding_settings()))
 
 
