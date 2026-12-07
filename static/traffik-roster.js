@@ -64,7 +64,16 @@
         const changed = JSON.stringify(TRAFFIK_MEMBERS) !== JSON.stringify(roster.members)
         TRAFFIK_MEMBERS = roster.members
         await loadAccountsCache()
-        if (changed) renderPresets()
+        if (changed) {
+          const presetsResponse = await fetch('/api/presets', {cache: 'no-store'})
+          if (presetsResponse.ok) {
+            const remotePresets = await presetsResponse.json()
+          for (const [name, config] of Object.entries(remotePresets)) {
+            if (!(name in PRESETS) && TRAFFIK_MEMBERS.some(member => member.name === name)) PRESETS[name] = config
+          }
+          }
+          renderPresets()
+        }
       }
       const accountsByRef = new Map(Object.entries(ACCOUNTS_CACHE)
         .map(([label, account]) => [account.traffik_account_ref, {label, account}]))

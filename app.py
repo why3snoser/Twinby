@@ -222,7 +222,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--demo-profile"]:
 
 
 from flask import Flask, jsonify, render_template_string, request, redirect, send_from_directory
-from traffik_roster import ACCOUNT_MODERATION_BLOCKED, PRESET_ALIASES, TraffikRoster, local_account_ref, normalized_name, profile_birthday, soft_profile_id
+from traffik_roster import ACCOUNT_MODERATION_BLOCKED, PRESET_ALIASES, TraffikRoster, local_account_ref, normalized_name, profile_birthday, soft_profile_id, sync_preset_configs
 from jinja2.utils import htmlsafe_json_dumps
 from curl_cffi import requests as cffi_requests
 from curl_cffi import CurlHttpVersion
@@ -4671,6 +4671,8 @@ def my_photos():
 
 # ---- API: пресеты (server-side JSON storage) ----
 PRESETS_FILE = DATA_DIR / "presets.json"
+PRESETS_LOCK = threading.RLock()
+TRAFFIK_ROSTER.presets_lock = PRESETS_LOCK
 
 
 def _preset_worker_name(preset: str) -> str | None:
@@ -4702,15 +4704,18 @@ def _preset_config(preset: str) -> dict:
 
 
 def _load_presets():
-    if PRESETS_FILE.exists():
+    with PRESETS_LOCK:
+        if not PRESETS_FILE.exists():
+            return {}
         try:
             return json.loads(PRESETS_FILE.read_text(encoding="utf-8"))
         except Exception:
             return {}
-    return {}
+
 
 def _save_presets(data):
-    _write_json(PRESETS_FILE, data)
+    with PRESETS_LOCK:
+        _write_json(PRESETS_FILE, data)
 
 
 def _preset_delay(preset_cfg: dict, min_key: str, max_key: str,
@@ -4767,19 +4772,36 @@ def _preset_onboarding_filter(preset_cfg: dict) -> dict:
 
 @app.route("/api/presets", methods=["GET"])
 def get_presets():
-    return jsonify(_load_presets())
+    with PRESETS_LOCK:
+        return jsonify(_load_presets())
 
 @app.route("/api/presets", methods=["POST"])
 def save_presets():
-    data = request.get_json(force=True)
-    if not isinstance(data, dict) or any(not isinstance(config, dict) for config in data.values()):
-        return jsonify(ok=False, error="Некорректные настройки пресетов."), 400
-    for name, config in data.items():
-        try:
-            _preset_feed_filter(config)
-        except ValueError as exc:
-            return jsonify(ok=False, error=f"{name}: {exc}"), 400
-    _save_presets(data)
+    with PRESETS_LOCK:
+        data = request.get_json(force=True)
+        if not isinstance(data, dict) or any(not isinstance(config, dict) for config in data.values()):
+            return jsonify(ok=False, error="Некорректные настройки пресетов."), 400
+        if any(not isinstance(name, str) or not name.strip() or name.strip() != name or len(name) > 120
+               for name in data):
+            return jsonify(ok=False, error="Некорректное имя пресета."), 400
+        for name, config in data.items():
+            try:
+                _preset_feed_filter(config)
+            except ValueError as exc:
+                return jsonify(ok=False, error=f"{name}: {exc}"), 400
+        current = _load_presets()
+        members = TRAFFIK_ROSTER.view().get("members", [])
+        merged, _ = sync_preset_configs(data, members)
+        for name, config in current.items():
+            linked_member = any(
+                normalized_name(name) == normalized_name(member["name"])
+                or PRESET_ALIASES.get(normalized_name(name), normalized_name(name))
+                    == PRESET_ALIASES.get(normalized_name(member["name"]), normalized_name(member["name"]))
+                for member in members
+            )
+            if name not in data and linked_member:
+                merged[name] = config
+        _save_presets(merged)
     return jsonify({"ok": True})
 
 
@@ -4998,7 +5020,7 @@ PAGE_PRESETS = r"""
   <h3>Пресеты Traffik</h3>
   <p data-roster-status aria-live="polite">Загружаем мемберов…</p>
 </section>
-<script src="{{ url_for('static', filename='traffik-roster.js', v=3) }}" defer></script>
+<script src="{{ url_for('static', filename='traffik-roster.js', v=4) }}" defer></script>
 <div id="presetsList"></div>
 <div id="presetDetail" style="display:none"></div>
 <div id="presetLog" class="preset-log" aria-label="Журнал пресета"></div>

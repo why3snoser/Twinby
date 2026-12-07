@@ -66,6 +66,59 @@ def profile_age(account: dict, today: date) -> int | None:
     return age if 18 <= age <= 120 else None
 
 
+def ensure_workers(client: httpx.Client, accounts: dict, presets: dict, previous: dict[str, str]) -> list[dict]:
+    workers = fetch_workers(client)
+    linked = worker_links(workers, previous)
+    used_names = {normalized_name(worker["name"]) for worker in workers}
+    preset_names = sorted({name for name in (*presets.keys(), *(account.get("preset") for account in accounts.values()))
+                           if isinstance(name, str) and name.strip()}, key=lambda name: (normalized_name(name), name))
+    for name in preset_names:
+        key = normalized_name(name)
+        canonical = PRESET_ALIASES.get(key, key)
+        if linked.get(key) or linked.get(canonical):
+            continue
+        if key in PRESET_ALIASES and canonical not in used_names:
+            continue
+        if not name or name.strip() != name or len(name) > 120 or key in used_names:
+            continue
+        response = client.post("workers", json={"id": f"soft-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]}",
+                                                  "name": name, "emoji": "👤", "total_profit": 0},
+                               headers={"Prefer": "return=representation"})
+        if response.status_code == 409:
+            workers = fetch_workers(client)
+            linked = worker_links(workers, previous)
+            used_names = {normalized_name(worker["name"]) for worker in workers}
+            if key not in used_names:
+                raise ValueError(f"Worker ID collision for preset {name}")
+            continue
+        response.raise_for_status()
+        created = response.json()
+        if (not isinstance(created, list) or len(created) != 1 or not isinstance(created[0], dict)
+                or not isinstance(created[0].get("id"), str) or not isinstance(created[0].get("name"), str)):
+            raise ValueError("Unexpected worker creation response")
+        if normalized_name(created[0]["name"]) != key:
+            raise ValueError(f"Unexpected worker creation response for {name}")
+        workers.append(created[0])
+        used_names.add(key)
+        linked = worker_links(workers, {**previous, **linked})
+    return workers
+
+
+def sync_preset_configs(presets: dict, workers: list[dict]) -> tuple[dict, bool]:
+    updated = dict(presets)
+    existing = {PRESET_ALIASES.get(normalized_name(name), normalized_name(name))
+                for name, config in updated.items() if isinstance(config, dict)}
+    changed = False
+    for worker in workers:
+        name = worker["name"]
+        canonical_key = PRESET_ALIASES.get(normalized_name(name), normalized_name(name))
+        if canonical_key not in existing:
+            updated[name] = {}
+            existing.add(canonical_key)
+            changed = True
+    return updated, changed
+
+
 def worker_links(workers: list[dict], previous: dict[str, str]) -> dict[str, str]:
     ids = {worker["id"] for worker in workers}
     links = {name: worker_id for name, worker_id in previous.items() if worker_id in ids}
@@ -240,6 +293,8 @@ def fetch_premium_marks(client: httpx.Client) -> set[tuple[str, str]]:
 class TraffikRoster:
     def __init__(self, data_dir: Path, on_premium_sync=None):
         self.accounts_path = data_dir / "accounts.json"
+        self.presets_path = data_dir / "presets.json"
+        self.presets_lock = Lock()
         self.links_path = data_dir / "traffik_member_links.json"
         self.url = os.environ.get("TRAFFIK_SUPABASE_URL", "").strip().rstrip("/")
         self.api_key = os.environ.get("TRAFFIK_SUPABASE_ANON_KEY", "").strip()
@@ -288,13 +343,24 @@ class TraffikRoster:
         with httpx.Client(base_url=f"{self.url}/rest/v1/", headers=headers, timeout=8) as client:
             while True:
                 try:
-                    workers = fetch_workers(client)
                     accounts = read_object(self.accounts_path)
+                    with self.presets_lock:
+                        presets = read_object(self.presets_path)
+                    if any(not isinstance(config, dict) for config in presets.values()):
+                        raise ValueError("Invalid presets.json")
                     if any(not isinstance(record, dict) for record in accounts.values()):
                         raise ValueError("Invalid accounts.json")
                     previous = read_object(self.links_path)
                     if any(not isinstance(value, str) for value in previous.values()):
                         raise ValueError("Invalid member links")
+                    workers = ensure_workers(client, accounts, presets, previous)
+                    with self.presets_lock:
+                        latest = read_object(self.presets_path)
+                        if any(not isinstance(config, dict) for config in latest.values()):
+                            raise ValueError("Invalid presets.json")
+                        merged_presets, changed = sync_preset_configs(latest, workers)
+                        if changed:
+                            save_links(self.presets_path, merged_presets)
                     links = worker_links(workers, previous)
                     if links != previous:
                         save_links(self.links_path, links)
