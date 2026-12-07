@@ -18,6 +18,9 @@ import unicodedata
 
 import httpx
 
+from cities import RUSSIAN_CITIES, canonical_city_name
+
+CITY_POPULATIONS = {name.casefold(): population for name, _, _, population in RUSSIAN_CITIES}
 
 PRESET_ALIASES = {
     "мамфик": "mamfik",
@@ -88,6 +91,12 @@ def local_account_ref(label: str, token: str) -> str:
     return hmac.new(token.encode("utf-8"), b"local-account:" + label.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def profile_order(profile: dict, premium: bool = False) -> tuple:
+    city = canonical_city_name(profile.get("city") or "").casefold()
+    return (not premium, -CITY_POPULATIONS.get(city, 0),
+            profile.get("preset_number") or float("inf"), profile["id"])
+
+
 def profile_snapshots(
     workers: list[dict], accounts: dict, links: dict[str, str], token: str,
     local_refs: dict[tuple[str, str], str] | None = None,
@@ -124,6 +133,7 @@ def profile_snapshots(
             "source_name": name,
             "age": profile_age(account, today) or (existing and existing["age"]),
             "city": city or (existing and existing["city"]),
+            "population": CITY_POPULATIONS.get(canonical_city_name(city or (existing and existing["city"]) or "").casefold(), 0),
             "preset_number": number or (existing and existing["preset_number"]),
             "vk_linked": vk_linked or bool(existing and existing["vk_linked"]),
             "blocked": account.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED or bool(existing and existing["blocked"]),
@@ -133,7 +143,7 @@ def profile_snapshots(
         {"worker_id": worker["id"], "profiles": sorted(
             ({key: value for key, value in profile.items() if key != "source_name"}
              for profile in grouped[worker["id"]].values()),
-            key=lambda profile: (profile["name"].casefold(), profile["id"])
+            key=lambda profile: profile_order(profile, profile["premium"])
         )}
         for worker in workers
     ]
@@ -273,6 +283,7 @@ class TraffikRoster:
         republish_at = 0.0
         marks: set[tuple[str, str]] = set()
         subscription_emails: dict[tuple[str, str], str] = {}
+        occupied_emails: set[str] = set()
         premium_ready = False
         with httpx.Client(base_url=f"{self.url}/rest/v1/", headers=headers, timeout=8) as client:
             while True:
@@ -315,7 +326,8 @@ class TraffikRoster:
                     }
                     members = [
                         {"id": worker["id"], "name": worker["name"], "emoji": worker.get("emoji") or "👤",
-                         "profiles": by_worker[worker["id"]]}
+                        "profiles": sorted(by_worker[worker["id"]], key=lambda profile: profile_order(
+                            profile, profile["premium"] or profile["traffik_premium"]))}
                         for worker in sorted(workers, key=lambda worker: worker["name"].casefold())
                     ]
                     self.set_state("publishing", members)

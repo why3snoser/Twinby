@@ -5057,9 +5057,15 @@ async function loadAccountsCache(cb){
 }
 
 function accountsForPreset(name){
+  const populations=new Map(CITIES.map(city=>[city.name.toLocaleLowerCase('ru'),city.population]));
+  for(const member of TRAFFIK_MEMBERS) for(const profile of member.profiles||[]){
+    if(profile.city && profile.population) populations.set(profile.city.toLocaleLowerCase('ru'),profile.population);
+  }
+  const population=account=>populations.get(String(account.city||'').toLocaleLowerCase('ru'))||0;
   return Object.entries(ACCOUNTS_CACHE).filter(([,account])=>account.preset && presetGroup(account.preset)===presetGroup(name))
     .sort(([,left],[,right])=>Number(Boolean(right.premium))-Number(Boolean(left.premium))
-      || left.preset_number-right.preset_number);
+      || population(right)-population(left)
+      || (left.preset_number||Infinity)-(right.preset_number||Infinity));
 }
 
 function reorderPresetAccounts(){
