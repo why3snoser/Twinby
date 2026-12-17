@@ -440,14 +440,28 @@ def _patch_mp4_atoms(data: bytearray, debug_print=None) -> bytearray:
     debug_print(f"  free {old_free_size}→{target_free_size}")
 
     # === 11. wide atom с twpd (antibot verification payload) ===
-    # twpd — зашифрованный антибот-токен внутри wide atom.
-    # Формат: wide(8) + twpd_box(168) = 176 байт
-    # twpd_box: header(8) + payload(160)
-    # payload: format(2) + version(2) + flags(2) + crypto_blob(150) + wide_size(4)
-    # Крипто-блоб зашифрован AES-GCM ключом из Firebase Remote Config
-    # (abot_signing_sha256), который не извлекается из APK статически.
-    # Этот twpd взят из верифицированного эталона (franken3.mp4, Result: true).
-    _TWPD_WIDE = bytes.fromhex(
+    # ВАЖНО (обновлено): twpd — НЕ отдельный AES-GCM блоб с ключом из Remote
+    # Config, это была неверная гипотеза. Эмпирически подтверждено (декабрь
+    # 2026): twpd кэшируется на уровне ОДНОГО ЗАПУСКА приложения (процесса),
+    # не привязан к конкретному видео и не привязан к конкретному аккаунту —
+    # один и тот же twpd работает для любого аккаунта, залогиненного в рамках
+    # одного и того же живого запуска Twinby на устройстве.
+    #
+    # Поэтому вместо хардкода тут автоматически подхватывается самый свежий
+    # twpd, пойманный mitmproxy-аддоном auto_capture_twpd.py (файл
+    # latest_twpd.bin рядом с этим скриптом). Чтобы это работало:
+    #   1. На устройстве с Twinby подними Frida TLS-bypass + mitmdump:
+    #        mitmdump --mode reverse:https://twinby.ru --listen-port 443 \
+    #                  -s auto_capture_twpd.py
+    #   2. Один раз пройди реальную verification в приложении (любым
+    #      аккаунтом) — addon сам сохранит latest_twpd.bin.
+    #   3. Дальше все вызовы convert_for_liveness()/send_liveness() в этом
+    #      процессе будут сами брать свежий twpd оттуда, без твоего участия,
+    #      пока жив тот же запуск приложения на устройстве.
+    _TWPD_LATEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "latest_twpd.bin")
+    # Старый хардкод — используется только как fallback, если latest_twpd.bin
+    # ещё не появился (устарел, почти наверняка даст "Invalid verification payload").
+    _TWPD_WIDE_FALLBACK = bytes.fromhex(
         "000000b077696465"           # wide atom header: size=176, tag="wide"
         "000000a874777064"           # twpd box header: size=168, tag="twpd"
         "002400010001"               # format=0x24, version=1, flags=1
@@ -469,7 +483,20 @@ def _patch_mp4_atoms(data: bytearray, debug_print=None) -> bytearray:
         "f2d548ce"                   # AES-GCM ciphertext + tag
         "000000b0"                   # wide atom size echo (176)
     )
-    data += bytearray(_TWPD_WIDE)
+    twpd_wide = None
+    if os.path.exists(_TWPD_LATEST_PATH):
+        try:
+            with open(_TWPD_LATEST_PATH, "rb") as f:
+                candidate = f.read()
+            if candidate[4:8] == b"wide":
+                twpd_wide = candidate
+                debug_print(f"  twpd: свежий из {_TWPD_LATEST_PATH} ({len(candidate)} б)")
+        except OSError:
+            pass
+    if twpd_wide is None:
+        debug_print("  twpd: latest_twpd.bin не найден/битый, использую устаревший fallback (ждать 422)")
+        twpd_wide = _TWPD_WIDE_FALLBACK
+    data += bytearray(twpd_wide)
 
     return data
 

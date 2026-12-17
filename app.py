@@ -1021,6 +1021,9 @@ CHAT_MESSAGES_PATH_TMPL = "/api/chats/chat/{chat_id}/message/"  # GET ?page=&siz
 # эндпоинтом ниже, формат ответа такой же (results[]), но без lastMessage —
 # вместо него есть interlocutor/compatibility/distance/isNew.
 EMPTY_CHATS_PATH = "/api/chats/chat/empty/v2/"   # GET ?size=&page= → {count,newEmptyChats,results:[{id,createdAt,interlocutor,compatibility,distance,isNew}]}
+# Удаление чата — подтверждено трафиком пользователя 2026-12-17 (mitmproxy/Reqable):
+# DELETE .../api/chats/chat/{id}/ → 204 No Content.
+CHAT_DELETE_PATH_TMPL = "/api/chats/chat/{chat_id}/"
 
 # Хранилище аккаунтов — файл, переживает рестарт. Формат: {label: {vk_token, jwt, user_id, name}}
 ACCOUNTS_FILE = DATA_DIR / "accounts.json"
@@ -3314,6 +3317,20 @@ PAGE_SETTINGS = r"""
   </form>
 </fieldset>
 
+<fieldset id="banwords">
+  <legend>Бановорды</legend>
+  <p class="hint">Один общий список на все анкеты и пресеты. Формат — одно слово/фраза на строку
+    (без учёта регистра, проверяется вхождение подстроки). Пока у анкеты запущена рассылка, софт на
+    каждом опросе чатов (раз в ~20 сек, тот же цикл, что уже опрашивает чаты для рассылки) проверяет
+    последнее входящее сообщение каждого чата; при совпадении чат сразу удаляется
+    (DELETE /api/chats/chat/&lt;id&gt;/).</p>
+  {% if banwords_saved %}<p class="ok">Сохранено бановорд: {{ f.banwords|length }}.</p>{% endif %}
+  <form method="post" action="/settings/banwords">
+    <textarea name="banwords_bulk" placeholder="например:&#10;скам&#10;переводи деньги">{{ f.banwords|join('\n') }}</textarea>
+    <button class="go" type="submit">Сохранить бановорды</button>
+  </form>
+</fieldset>
+
 <fieldset>
   <legend>Города</legend>
   <p class="hint">При регистрации анкета получает выбранный город и случайную свободную точку в нём.</p>
@@ -3609,7 +3626,7 @@ DEFAULTS = dict(token="", profile_only=False, name="", birthday="", gender="m",
                 about="", height="", city_id="", city_name="", latitude="", longitude="", religion_id="",
                 education="", children="", alcohol="", smoking="",
                 language=[], interest=[], cities=[], zodiac=True, zodiac_touch=False, dry_run=False,
-                action_user_id="", fetch_count=10, filter_gender="")
+                action_user_id="", fetch_count=10, filter_gender="", banwords=[])
 
 
 def _default_feed_filter(settings: dict) -> dict:
@@ -6029,7 +6046,9 @@ def settings_page():
         f["zodiac"] = bool(request.form.get("zodiac"))
         f["zodiac_touch"] = bool(request.form.get("zodiac_touch"))
         if f["filter_gender"] in FEED_GENDERS:
-            _save_onboarding_settings({key: f[key] for key in (*SETTING_TEXT_FIELDS, "language", "interest", "cities", "zodiac", "zodiac_touch")})
+            # banwords сюда не входят в SETTING_TEXT_FIELDS/форму — берём текущее сохранённое
+            # значение из f, иначе эта полная перезапись файла стёрла бы список бановорд.
+            _save_onboarding_settings({key: f[key] for key in (*SETTING_TEXT_FIELDS, "language", "interest", "cities", "zodiac", "zodiac_touch", "banwords")})
             saved = True
         else:
             error = "Выбери, кого искать."
@@ -6057,6 +6076,23 @@ def settings_cities_save():
     s["cities"] = valid
     _save_onboarding_settings(s)
     return jsonify({"ok": True, "count": len(valid)})
+
+
+@app.route("/settings/banwords", methods=["POST"])
+def settings_banwords_save():
+    """Сохраняет общий список бановорд (по одному слову/фразе на строку, без учёта регистра).
+    Используется из _check_banwords_and_delete() во время работающей рассылки — см. ту функцию."""
+    raw = request.form.get("banwords_bulk", "")
+    words = list(dict.fromkeys(line.strip() for line in raw.splitlines() if line.strip()))
+    s = _load_onboarding_settings()
+    s["banwords"] = words
+    _save_onboarding_settings(s)
+
+    f = dict(DEFAULTS)
+    f.update(_load_onboarding_settings())
+    return _render(PAGE_SETTINGS, "settings", None, f=f, saved=False, vk_added=None,
+                   vk_stats=_vk_pool_stats(), proxy_added=None, proxy_stats=_proxy_pool_stats(),
+                   banwords_saved=True)
 
 
 @app.route("/settings/vk-pool", methods=["POST"])
@@ -7683,6 +7719,59 @@ def _broadcast_pages(request_chat, path: str, size: int):
     raise ValueError(f"Достигнут предел пагинации Twinby в {BROADCAST_MAX_PAGES} страниц.")
 
 
+def _load_banwords() -> list[str]:
+    """Общий список бановорд (один на все анкеты/пресеты), настраивается на /settings."""
+    words = _load_onboarding_settings().get("banwords")
+    if not isinstance(words, list):
+        return []
+    return [w.strip().casefold() for w in words if isinstance(w, str) and w.strip()]
+
+
+def _banword_hit(text: str, words: list[str]) -> str | None:
+    if not text or not words:
+        return None
+    low = text.casefold()
+    return next((w for w in words if w in low), None)
+
+
+def _check_banwords_and_delete(request_chat, chats: dict, my_id: str, label: str, tee) -> set[str]:
+    """Вызывается из _broadcast_loop_for_account() на каждом опросе, пока у анкеты крутится
+    рассылка. chats — уже сделанный на этом же проходе дамп CHATS_LIST_PATH+EMPTY_CHATS_PATH
+    (без лишнего запроса). Проверяет lastMessage каждого чата: если последнее сообщение входящее
+    (не от нас) и содержит бановорд — чат удаляется через DELETE {CHAT_DELETE_PATH_TMPL}.
+    Намеренно смотрит только lastMessage (не всю историю) — это бесплатно по запросам и ловит
+    бановорд сразу в сообщении, которое его принесло; старое плохое сообщение в середине истории,
+    после которого человек написал что-то безобидное, этим не ловится — компромисс в пользу
+    скорости и нулевой лишней нагрузки, по просьбе пользователя."""
+    words = _load_banwords()
+    if not words:
+        return set()
+    deleted = set()
+    for chat_id, chat in chats.items():
+        last = chat.get("lastMessage")
+        if not isinstance(last, dict):
+            continue
+        msg = _chat_view_message(last, my_id)
+        if msg["direction"] != "incoming":
+            continue
+        hit = _banword_hit(msg["text"], words)
+        if not hit:
+            continue
+        try:
+            request_chat("DELETE", CHAT_DELETE_PATH_TMPL.format(chat_id=chat_id))
+        except (_WebClientResponseError, httpx.RequestError, ValueError) as exc:
+            status = exc.status_code if isinstance(exc, _WebClientResponseError) else None
+            if status not in (404, 410):
+                tee(f"[{label}] бановорд «{hit}» в чате {chat_id}, но удалить не удалось: {exc}")
+                continue
+        with BROADCAST_PENDING_LOCK:
+            _save_broadcast_pending(chat_id, None)
+            BROADCAST_ACTIVE_CHATS.discard(chat_id)
+        deleted.add(chat_id)
+        tee(f"[{label}] бановорд «{hit}» → чат {chat_id} удалён")
+    return deleted
+
+
 def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: threading.Event, tee, report,
                                 delay_min: float = 0.5, delay_max: float = 1.5, *, timings: PresetTimings) -> dict:
     """Сохраняет найденные чаты и сверяет историю перед отправкой."""
@@ -7761,8 +7850,11 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                     pending = _queue_broadcast_chats(label, my_id, chats)
 
                 checked += len(chats)
+                banned_now = _check_banwords_and_delete(request_chat, chats, my_id, label, tee)
                 unidentified_recipients = 0
                 for chat_id, entry in pending.items():
+                    if chat_id in banned_now:
+                        continue
                     if stop_event.is_set():
                         break
                     if not _claim_broadcast_chat(chat_id, entry):

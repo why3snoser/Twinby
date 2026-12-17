@@ -86,7 +86,8 @@ def build_headers(token: str, body_len: int, boundary: str):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--token", required=True, help="JWT токен аккаунта (без 'JWT ' спереди)")
+    ap.add_argument("--token", help="JWT токен аккаунта (без 'JWT ' спереди)")
+    ap.add_argument("--token-file", help="путь к текстовому файлу с JWT токеном (вместо --token, надёжнее в cmd)")
     ap.add_argument("--video", required=True, help="путь к видеофайлу")
     ap.add_argument("--proxy", default="", help="прокси accounts.json-формата (опционально)")
     ap.add_argument("--no-convert", action="store_true",
@@ -94,6 +95,12 @@ def main():
     ap.add_argument("--vflip", action="store_true", help="передать vflip=True в convert_for_liveness")
     ap.add_argument("--mitm", default="", help="адрес mitmproxy, напр. http://127.0.0.1:8080 (отключает проверку TLS-сертификата, перебивает --proxy)")
     args = ap.parse_args()
+
+    if args.token_file:
+        args.token = open(args.token_file, "r", encoding="utf-8").read().strip()
+    if not args.token:
+        print("[!] нужен --token или --token-file", file=sys.stderr)
+        sys.exit(1)
 
     with open(args.video, "rb") as f:
         raw_bytes = f.read()
