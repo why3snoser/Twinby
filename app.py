@@ -1356,6 +1356,47 @@ def _save_vk_pool(data: list[dict]) -> None:
 
 VK_POOL: list[dict] = _load_vk_pool()
 
+# ---- Дневная статистика по пресетам (вкладка «Статистика») --------------------------------
+# Файл: {"18.12.2026": {"мамфик": {"likes": 0, "skips": 0, "messages_sent": 0,
+#                                  "registered": 0, "like_active_sec": 0.0, "broadcast_active_sec": 0.0}}}
+DAILY_STATS_FILE = DATA_DIR / "daily_stats.json"
+_DAILY_STATS_LOCK = threading.Lock()
+
+
+def _today_key() -> str:
+    return datetime.now().strftime("%d.%m.%Y")
+
+
+def _bump_daily_stat(preset: str | None, field: str, amount: float = 1) -> None:
+    """Прибавляет значение в дневную статистику пресета. Вызывается из уже существующих мест,
+    где и так инкрементится статистика аккаунта (likes_done/skips_done/messages_sent), плюс из
+    _run_job() — там это просто таймер (старт/стоп по времени выполнения фоновой задачи
+    лайкинга/рассылки для пресета), без какого-либо вывода — только копится в DAILY_STATS_FILE."""
+    preset = (preset or "").strip() or "без пресета"
+    with _DAILY_STATS_LOCK:
+        try:
+            data = json.loads(DAILY_STATS_FILE.read_text(encoding="utf-8")) if DAILY_STATS_FILE.exists() else {}
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        day = data.setdefault(_today_key(), {})
+        if not isinstance(day, dict):
+            day = data[_today_key()] = {}
+        bucket = day.setdefault(preset, {})
+        if not isinstance(bucket, dict):
+            bucket = day[preset] = {}
+        bucket[field] = (bucket.get(field) or 0) + amount
+        _write_json(DAILY_STATS_FILE, data)
+
+
+def _load_daily_stats() -> dict:
+    try:
+        data = json.loads(DAILY_STATS_FILE.read_text(encoding="utf-8")) if DAILY_STATS_FILE.exists() else {}
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
 
 def _vk_pool_stats() -> dict:
     total = len(VK_POOL)
@@ -1609,7 +1650,7 @@ def _register_vk_token(vk_token: str, proxy: str = "", *, raise_connection_error
 
 def _page(tab: str, content: str, log: str = None, error: str = None) -> str:
     """Wrap a server-rendered page in the shared navigation and appearance."""
-    pages = {"accounts": "Аккаунты", "settings": "Настройки", "presets": "Пресеты"}
+    pages = {"accounts": "Аккаунты", "settings": "Настройки", "presets": "Пресеты", "stats": "Статистика"}
     title = "Настройки анкеты" if tab == "settings" else pages.get(tab, "Онбординг")
     links = []
     for key, label in pages.items():
@@ -5817,6 +5858,79 @@ document.addEventListener('DOMContentLoaded',()=>{loadPresets();loadVkPoolStats(
 </script>
 """
 
+PAGE_STATS = """
+<fieldset>
+  <legend>Статистика по дням</legend>
+  <p class="hint">Копится сама по себе из уже идущих процессов (лайкинг/рассылка/регистрация) —
+    ничего отдельно запускать не нужно. «Время на лайкинге/рассылке» — сколько реально шёл
+    соответствующий процесс у этого пресета за день (таймер, который просто тикает в фоне,
+    без отдельного индикатора).</p>
+  {% if not days %}<p class="hint">Пока пусто — появится после первого запуска лайкинга, рассылки
+    или регистрации анкет.</p>{% endif %}
+  {% for day in days %}
+    <h3 style="margin:18px 0 8px">{{ day.date }}</h3>
+    {% for p in day.presets %}
+    <fieldset style="margin-bottom:10px">
+      <legend>{{ p.name }}</legend>
+      <p class="hint">
+        Лайков: <b>{{ p.likes }}</b> &nbsp;·&nbsp; Скипов: <b>{{ p.skips }}</b> &nbsp;·&nbsp;
+        Сообщений отправлено: <b>{{ p.messages_sent }}</b> &nbsp;·&nbsp;
+        Анкет зарегано: <b>{{ p.registered }}</b><br>
+        Время на лайкинге: <b>{{ p.like_active }}</b> &nbsp;·&nbsp;
+        Время на рассылке: <b>{{ p.broadcast_active }}</b>
+      </p>
+    </fieldset>
+    {% endfor %}
+  {% endfor %}
+</fieldset>
+"""
+
+
+def _format_hms(seconds) -> str:
+    try:
+        total = int(seconds or 0)
+    except (TypeError, ValueError):
+        total = 0
+    h, rem = divmod(max(total, 0), 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}"
+
+
+@app.route("/stats")
+def stats_page():
+    """Дневная статистика по пресетам: лайки/скипы/сообщения/регистрации + время,
+    в течение которого у пресета реально шёл лайкинг/рассылка (см. _bump_daily_stat/_run_job)."""
+    raw = _load_daily_stats()
+
+    def _day_sort_key(day_str):
+        try:
+            return datetime.strptime(day_str, "%d.%m.%Y")
+        except ValueError:
+            return datetime.min
+
+    days = []
+    for day_key in sorted(raw.keys(), key=_day_sort_key, reverse=True):
+        presets = raw.get(day_key)
+        if not isinstance(presets, dict):
+            continue
+        rows = []
+        for preset_name in sorted(presets.keys(), key=str.casefold):
+            s = presets[preset_name]
+            if not isinstance(s, dict):
+                continue
+            rows.append({
+                "name": preset_name,
+                "likes": int(s.get("likes") or 0),
+                "skips": int(s.get("skips") or 0),
+                "messages_sent": int(s.get("messages_sent") or 0),
+                "registered": int(s.get("registered") or 0),
+                "like_active": _format_hms(s.get("like_active_sec")),
+                "broadcast_active": _format_hms(s.get("broadcast_active_sec")),
+            })
+        days.append({"date": day_key, "presets": rows})
+    return _render(PAGE_STATS, "stats", None, days=days)
+
+
 @app.get("/api/traffik-roster")
 def api_traffik_roster():
     response = jsonify(TRAFFIK_ROSTER.view())
@@ -5920,6 +6034,7 @@ def api_bulk_register():
         entry["name"] = r.get("name", "")
         entry["error"] = None
         registered += 1
+        _bump_daily_stat(label_prefix, "registered")
 
         log_lines: list = []
         tee = lambda m: log_lines.append(m)
@@ -6852,7 +6967,20 @@ def _preset_job_accounts(preset: str) -> tuple[list[tuple[str, int]], list[str],
     return active, dead, blocked
 
 
+# Единая точка запуска фоновых пресет-задач (лайкинг/рассылка) — заодно тут просто
+# тикает таймер активности на весь срок run(*args), без какого-либо вывода:
+# по завершении прибавляет прошедшее время в дневную статистику пресета
+# ({preset}.{kind}_active_sec в DAILY_STATS_FILE). preset — всегда args[0].
+_JOB_KIND_BY_RUNNER = {
+    "_run_preset_like_job": "like",
+    "_run_preset_broadcast_job": "broadcast",
+}
+
+
 def _run_job(job: dict, lock, run, *args) -> None:
+    kind = _JOB_KIND_BY_RUNNER.get(getattr(run, "__name__", ""))
+    preset = args[0] if args else None
+    started = time.monotonic()
     try:
         run(*args)
     except Exception as exc:
@@ -6860,6 +6988,10 @@ def _run_job(job: dict, lock, run, *args) -> None:
     finally:
         with lock:
             job["running"] = False
+        if kind:
+            elapsed = time.monotonic() - started
+            if elapsed > 0:
+                _bump_daily_stat(preset, f"{kind}_active_sec", elapsed)
 
 
 def _preset_job_status(jobs: dict, lock):
@@ -7151,6 +7283,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                         handled_candidates.add(candidate_id)
                         liked += 1
                         _increment_account_stat(label, acc, "likes_done", tee, timings=timings)
+                        _bump_daily_stat(preset, "likes")
                         if resume_after_limit:
                             tee(f"Лайкинг возобновлён · лайков за запуск {liked}")
                             resume_after_limit = False
@@ -7162,6 +7295,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                     new_skips = len(skipped_candidate_ids) - unique_skipped_before
                     if new_skips:
                         _increment_account_stat(label, acc, "skips_done", tee, timings=timings, amount=new_skips)
+                        _bump_daily_stat(preset, "skips", new_skips)
                     if 0 < conflicts_in_batch and conflict_streak < LIKE_CONFLICTS_BEFORE_RELOAD:
                         tee(f"HTTP 400 Conflict · отложено кандидатов {conflicts_in_batch}")
 
@@ -7945,6 +8079,7 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                         })
                         sent += 1
                         _increment_account_stat(label, acc, "messages_sent", tee, timings=timings)
+                        _bump_daily_stat(preset, "messages_sent")
                         _save_broadcast_pending(chat_id, None)
                         tee(f"Отправлено сообщений за запуск {sent}")
                         report(sent=sent)
