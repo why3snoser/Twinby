@@ -3368,10 +3368,25 @@ PAGE_SETTINGS = r"""
     каждом опросе чатов (раз в ~20 сек, тот же цикл, что уже опрашивает чаты для рассылки) проверяет
     последнее входящее сообщение каждого чата; при совпадении чат сразу удаляется
     (DELETE /api/chats/chat/&lt;id&gt;/).</p>
-  {% if banwords_saved %}<p class="ok">Сохранено бановорд: {{ f.banwords|length }}.</p>{% endif %}
+  <p class="hint">Новые слова дописываются к списку, повторы (без учёта регистра) пропускаются.</p>
+  {% if bw_msg %}<p class="ok">{{ bw_msg }}</p>{% endif %}
   <form method="post" action="/settings/banwords">
-    <textarea name="banwords_bulk" placeholder="например:&#10;скам&#10;переводи деньги">{{ f.banwords|join('\n') }}</textarea>
-    <button class="go" type="submit">Сохранить бановорды</button>
+    <textarea name="banwords_bulk" placeholder="например:&#10;скам&#10;переводи деньги"></textarea>
+    <button class="go" type="submit">Добавить бановорды</button>
+  </form>
+  {% if f.banwords %}
+  <p class="hint" style="margin-top:14px">В списке сейчас: {{ f.banwords|length }}. Нажми на слово, чтобы удалить его.</p>
+  <div style="display:flex;flex-wrap:wrap;gap:6px">
+    {% for w in f.banwords %}
+    <form method="post" action="/settings/banwords/delete" style="margin:0">
+      <input type="hidden" name="word" value="{{ w }}">
+      <button type="submit" class="copy-btn" title="Удалить">{{ w }} ✕</button>
+    </form>
+    {% endfor %}
+  </div>
+  {% endif %}
+  <form method="post" action="/settings/banwords/clear" style="margin-top:10px" onsubmit="return confirm('Очистить весь список бановорд?');">
+    <button class="go danger" type="submit">Очистить бановорды</button>
   </form>
 </fieldset>
 
@@ -6170,9 +6185,11 @@ def settings_page():
             saved = True
         else:
             error = "Выбери, кого искать."
+    f["banwords"] = _banwords_list(f)
     page = _render(PAGE_SETTINGS, "settings", None, error=error, f=f, saved=saved,
                    vk_added=None, vk_stats=_vk_pool_stats(), proxy_added=None,
-                   proxy_stats=_proxy_pool_stats(), proxy_cleared=request.args.get("proxy_cleared") == "1")
+                   proxy_stats=_proxy_pool_stats(), proxy_cleared=request.args.get("proxy_cleared") == "1",
+                   bw_msg=_banwords_message(request.args))
     return page, 400 if error else 200
 
 
@@ -6196,21 +6213,73 @@ def settings_cities_save():
     return jsonify({"ok": True, "count": len(valid)})
 
 
+_BANWORDS_LOCK = threading.Lock()
+
+
+def _banwords_list(settings: dict) -> list[str]:
+    raw = settings.get("banwords")
+    if not isinstance(raw, list):
+        return []
+    return [w.strip() for w in raw if isinstance(w, str) and w.strip()]
+
+
+def _banwords_message(args) -> str | None:
+    try:
+        if "bw_added" in args:
+            return f"Добавлено новых бановорд: {int(args['bw_added'])}. Всего в списке: {int(args.get('bw_total', 0))}."
+    except ValueError:
+        return None
+    if args.get("bw_removed") == "1":
+        return "Бановорд удалён."
+    if args.get("bw_cleared") == "1":
+        return "Список бановорд очищен."
+    return None
+
+
 @app.route("/settings/banwords", methods=["POST"])
 def settings_banwords_save():
-    """Сохраняет общий список бановорд (по одному слову/фразе на строку, без учёта регистра).
-    Используется из _check_banwords_and_delete() во время работающей рассылки — см. ту функцию."""
+    """Дописывает бановорды (по одному слову/фразе на строку) к общему списку, как пул прокси:
+    повторы без учёта регистра пропускаются. Список используется из _check_banwords_and_delete()
+    во время работающей рассылки — см. ту функцию."""
     raw = request.form.get("banwords_bulk", "")
-    words = list(dict.fromkeys(line.strip() for line in raw.splitlines() if line.strip()))
-    s = _load_onboarding_settings()
-    s["banwords"] = words
-    _save_onboarding_settings(s)
+    with _BANWORDS_LOCK:
+        s = _load_onboarding_settings()
+        words = _banwords_list(s)
+        seen = {w.casefold() for w in words}
+        added = 0
+        for line in raw.splitlines():
+            word = line.strip()
+            if not word or word.casefold() in seen:
+                continue
+            words.append(word)
+            seen.add(word.casefold())
+            added += 1
+        if added:
+            s["banwords"] = words
+            _save_onboarding_settings(s)
+    return redirect(f"/settings?bw_added={added}&bw_total={len(words)}#banwords", code=303)
 
-    f = dict(DEFAULTS)
-    f.update(_load_onboarding_settings())
-    return _render(PAGE_SETTINGS, "settings", None, f=f, saved=False, vk_added=None,
-                   vk_stats=_vk_pool_stats(), proxy_added=None, proxy_stats=_proxy_pool_stats(),
-                   banwords_saved=True)
+
+@app.route("/settings/banwords/delete", methods=["POST"])
+def settings_banwords_delete():
+    target = request.form.get("word", "").strip().casefold()
+    with _BANWORDS_LOCK:
+        s = _load_onboarding_settings()
+        words = _banwords_list(s)
+        kept = [w for w in words if w.casefold() != target]
+        if len(kept) != len(words):
+            s["banwords"] = kept
+            _save_onboarding_settings(s)
+    return redirect("/settings?bw_removed=1#banwords", code=303)
+
+
+@app.route("/settings/banwords/clear", methods=["POST"])
+def settings_banwords_clear():
+    with _BANWORDS_LOCK:
+        s = _load_onboarding_settings()
+        s["banwords"] = []
+        _save_onboarding_settings(s)
+    return redirect("/settings?bw_cleared=1#banwords", code=303)
 
 
 @app.route("/settings/vk-pool", methods=["POST"])
