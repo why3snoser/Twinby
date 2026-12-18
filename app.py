@@ -4527,6 +4527,7 @@ _preset_request_limiter = PresetRequestLimiter()
 class _PresetClient:
     def __init__(self, token, proxy, stop_event, tee, timings: PresetTimings, *, label: str, account: dict):
         self._client = None
+        self._client_lock = threading.Lock()
         self._label = label
         self._account = account
         self._stop_event = stop_event
@@ -4559,9 +4560,11 @@ class _PresetClient:
     def _request(self, method, path, **kwargs):
         if ACCOUNTS.get(self._label) is not self._account:
             raise PresetRequestStopped
-        if self._client is None:
-            self._client = _make_web_client(self._token, False, self._tee, proxy=self._proxy, log_requests=False)
-        return self._client.call(method, path, **kwargs)
+        with self._client_lock:
+            if self._client is None:
+                self._client = _make_web_client(self._token, False, self._tee, proxy=self._proxy, log_requests=False)
+            client = self._client
+        return client.call(method, path, **kwargs)
 
     def close(self):
         if self._client is not None:
@@ -5768,6 +5771,7 @@ function renderPresetDetail(){
   html+='<div style="margin-top:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
     +'<div><label class="l">Пауза лайков, сек (от)</label><input type="number" step="0.1" min="0" id="likeDelayMin" value="'+esc(pcfg.like_delay_min||'0.5')+'" style="max-width:90px" onchange="saveDelaySetting(\'like_delay_min\',\'likeDelayMin\')"></div>'
     +'<div><label class="l">до</label><input type="number" step="0.1" min="0" id="likeDelayMax" value="'+esc(pcfg.like_delay_max||'1.5')+'" style="max-width:90px" onchange="saveDelaySetting(\'like_delay_max\',\'likeDelayMax\')"></div>'
+    +'<div><label class="l">Лайков одновременно (1-8)</label><input type="number" step="1" min="1" max="8" id="likeParallel" value="'+esc(pcfg.like_parallel||'1')+'" style="max-width:90px" onchange="saveDelaySetting(\'like_parallel\',\'likeParallel\')"></div>'
     +'</div>';
   html+='<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
     +'<button type="button" class="go alt" id="likeBtn" onclick="startPresetLike()" style="margin-top:0">Лайкать</button>'
@@ -7418,6 +7422,16 @@ LIKE_CONFLICT_DEFER_SEC = 60
 LIKE_CONFLICTS_BEFORE_RELOAD = 3
 LIKE_SKIPPED_BATCH_PAUSE_SEC = 1
 LIKE_LOG_MAX_LINES = 3000
+LIKE_PARALLEL_MAX = 8
+
+
+def _preset_like_parallel(preset_cfg: dict) -> int:
+    """Сколько лайков одна анкета шлёт одновременно (1..LIKE_PARALLEL_MAX)."""
+    try:
+        value = int(float(preset_cfg.get("like_parallel", 1)))
+    except (TypeError, ValueError):
+        value = 1
+    return max(1, min(LIKE_PARALLEL_MAX, value))
 
 LIKE_JOBS_LOCK = threading.Lock()
 LIKE_JOBS: dict[str, dict] = {}  # preset -> {"running","stop_event","log","accounts"}
@@ -7621,9 +7635,11 @@ def _like_limit_delay(error: _WebClientResponseError) -> int | None:
 
 def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                            delay_min: float = 0.5, delay_max: float = 1.5, *,
-                           timings: PresetTimings, feed_filter: dict | None = None, report=None) -> dict:
+                           timings: PresetTimings, feed_filter: dict | None = None, report=None,
+                           parallel: int = 1) -> dict:
     """Проверяет ленту одной анкеты до остановки или отказа в доступе."""
     import random
+    from concurrent.futures import ThreadPoolExecutor
 
     acc = ACCOUNTS.get(label)
     if not acc or not acc.get("jwt"):
@@ -7647,6 +7663,38 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
     deferred_candidates: dict[str, float] = {}
     conflict_streak = 0
     resume_after_limit = False
+    parallel = max(1, min(LIKE_PARALLEL_MAX, parallel))
+    pool = ThreadPoolExecutor(max_workers=parallel) if parallel > 1 else None
+
+    def send_like(candidate_id):
+        try:
+            c.call("POST", DATING_ACTION_PATH, json={"user": candidate_id, "type": 0})
+        except _WebClientResponseError as exc:
+            payload = _web_error_payload(exc) if exc.status_code in (400, 403) else {}
+            if exc.status_code == 400 and any(
+                isinstance(message, str) and message.strip().casefold() == "conflict"
+                for message in (payload.get("Message"), payload.get("message"))
+            ):
+                return "conflict"
+            hidden_candidate = payload.get("reason") == "user is exist and (user is invisible or user is not active)"
+            if exc.status_code not in (404, 410) and not hidden_candidate:
+                raise
+            return "hidden"
+        return "ok"
+
+    def send_likes(ids):
+        """Шлёт лайки пачкой параллельно; возвращает исход или исключение для каждого id."""
+        if pool is None or len(ids) == 1:
+            futures = None
+        else:
+            futures = [pool.submit(send_like, candidate_id) for candidate_id in ids]
+        outcomes = []
+        for index, candidate_id in enumerate(ids):
+            try:
+                outcomes.append(send_like(candidate_id) if futures is None else futures[index].result())
+            except Exception as exc:
+                outcomes.append(exc)
+        return outcomes
 
     def publish(state, *, reason="", next_check_at=""):
         if report is not None:
@@ -7717,6 +7765,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                 deferred_candidates = {candidate_id: until for candidate_id, until in deferred_candidates.items()
                                        if until > now}
                 try:
+                    todo = []
+                    seen_in_batch = set()
                     for candidate in batch:
                         if stop_event.is_set():
                             break
@@ -7727,48 +7777,56 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                             skipped_candidate_ids.add(candidate_id)
                             skipped += 1
                             continue
-                        if candidate_id in handled_candidates:
+                        if candidate_id in handled_candidates or candidate_id in seen_in_batch:
                             skipped += 1
                             skipped_candidate_ids.add(candidate_id)
                             continue
                         if deferred_candidates.get(candidate_id, 0) > time.monotonic():
                             deferred_in_batch += 1
                             continue
-                        try:
-                            c.call("POST", DATING_ACTION_PATH, json={"user": candidate_id, "type": 0})
-                        except _WebClientResponseError as exc:
-                            payload = _web_error_payload(exc) if exc.status_code in (400, 403) else {}
-                            if exc.status_code == 400 and any(
-                                isinstance(message, str) and message.strip().casefold() == "conflict"
-                                for message in (payload.get("Message"), payload.get("message"))
-                            ):
+                        seen_in_batch.add(candidate_id)
+                        todo.append(candidate_id)
+
+                    for chunk_start in range(0, len(todo), parallel):
+                        if stop_event.is_set():
+                            break
+                        chunk = todo[chunk_start:chunk_start + parallel]
+                        outcomes = send_likes(chunk)
+                        pending_error = None
+                        liked_in_chunk = 0
+                        for candidate_id, outcome in zip(chunk, outcomes):
+                            if isinstance(outcome, BaseException):
+                                if pending_error is None:
+                                    pending_error = outcome
+                                continue
+                            if outcome == "conflict":
                                 errors += 1
                                 conflict_streak += 1
                                 deferred_candidates[candidate_id] = time.monotonic() + LIKE_CONFLICT_DEFER_SEC
                                 deferred_in_batch += 1
                                 conflicts_in_batch += 1
-                                if conflict_streak >= LIKE_CONFLICTS_BEFORE_RELOAD:
-                                    break
                                 continue
                             conflict_streak = 0
-                            hidden_candidate = payload.get("reason") == "user is exist and (user is invisible or user is not active)"
-                            if exc.status_code not in (404, 410) and not hidden_candidate:
-                                raise
-                            errors += 1
+                            if outcome == "hidden":
+                                errors += 1
+                                handled_candidates.add(candidate_id)
+                                skipped_candidate_ids.add(candidate_id)
+                                skipped += 1
+                                continue
                             handled_candidates.add(candidate_id)
-                            skipped_candidate_ids.add(candidate_id)
-                            skipped += 1
-                            continue
-                        conflict_streak = 0
-                        handled_candidates.add(candidate_id)
-                        liked += 1
-                        _increment_account_stat(label, acc, "likes_done", tee, timings=timings)
-                        _bump_daily_stat(preset, "likes")
-                        if resume_after_limit:
-                            tee(f"Лайкинг возобновлён · лайков за запуск {liked}")
-                            resume_after_limit = False
-                        publish("liking")
-                        if stop_event.wait(random.uniform(delay_min, delay_max)):
+                            liked += 1
+                            liked_in_chunk += 1
+                            _increment_account_stat(label, acc, "likes_done", tee, timings=timings)
+                            _bump_daily_stat(preset, "likes")
+                            if resume_after_limit:
+                                tee(f"Лайкинг возобновлён · лайков за запуск {liked}")
+                                resume_after_limit = False
+                            publish("liking")
+                        if pending_error is not None:
+                            raise pending_error
+                        if conflict_streak >= LIKE_CONFLICTS_BEFORE_RELOAD:
+                            break
+                        if liked_in_chunk and stop_event.wait(random.uniform(delay_min, delay_max)):
                             break
                 finally:
                     skipped_in_batch = skipped - skipped_before
@@ -7871,6 +7929,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
         if ACCOUNTS.get(label) is not acc:
             stopped_reason = "анкета удалена или заменена"
     finally:
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
         c.close()
 
     return {"liked": liked, "skipped": skipped, "unique_skipped": len(skipped_candidate_ids),
@@ -7893,6 +7953,7 @@ def _run_preset_like_job(preset: str) -> None:
     preset_cfg = _preset_config(preset)
     feed_filter = _preset_feed_filter(preset_cfg)
     delay_min, delay_max = _preset_delay(preset_cfg, "like_delay_min", "like_delay_max", 0.5, 1.5)
+    parallel = _preset_like_parallel(preset_cfg)
 
     def log(message):
         with LIKE_JOBS_LOCK:
@@ -7903,7 +7964,7 @@ def _run_preset_like_job(preset: str) -> None:
                 job["log_offset"] = job.get("log_offset", 0) + excess
 
     timings = PresetTimings("like", preset, len(accs), on_report=log)
-    job["log"].append(f"Старт: {len(accs)} анкет(ы), лайкаю параллельно (пауза {delay_min}-{delay_max} сек)...")
+    job["log"].append(f"Старт: {len(accs)} анкет(ы), лайкаю параллельно (пауза {delay_min}-{delay_max} сек, одновременно с анкеты: {parallel})...")
     with LIKE_JOBS_LOCK:
         job["accounts"] = {
             label: {"state": "polling", "liked": 0, "skipped": 0, "unique_skipped": 0} for label, _ in accs
@@ -7921,7 +7982,8 @@ def _run_preset_like_job(preset: str) -> None:
 
         try:
             res = _like_loop_for_account(label, stop_event, tee, delay_min=delay_min, delay_max=delay_max,
-                                         feed_filter=feed_filter, report=report, timings=timings)
+                                         feed_filter=feed_filter, report=report, timings=timings,
+                                         parallel=parallel)
         except Exception as exc:
             reason = f"Ошибка фоновой задачи: {exc}"
             report(state="stopped", stopped_reason=reason, next_check_at="")
