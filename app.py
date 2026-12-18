@@ -3905,7 +3905,11 @@ def _write_account_location(client, label: str, account: dict, city: str, point:
     with ACCOUNTS_LOCK:
         if ACCOUNTS.get(label) is not account:
             raise RuntimeError("Анкета изменилась при назначении города.")
-        account.update(city=city, city_point=point)
+        history = [name for name in (account.get("city_history") or []) if isinstance(name, str)]
+        for name in (account.get("city"), city):
+            if isinstance(name, str) and name and canonical_city_name(name) not in history:
+                history.append(canonical_city_name(name))
+        account.update(city=city, city_point=point, city_history=history)
         _save_accounts(ACCOUNTS)
 
 
@@ -5772,6 +5776,7 @@ function renderPresetDetail(){
     +'<div><label class="l">Пауза лайков, сек (от)</label><input type="number" step="0.1" min="0" id="likeDelayMin" value="'+esc(pcfg.like_delay_min||'0.5')+'" style="max-width:90px" onchange="saveDelaySetting(\'like_delay_min\',\'likeDelayMin\')"></div>'
     +'<div><label class="l">до</label><input type="number" step="0.1" min="0" id="likeDelayMax" value="'+esc(pcfg.like_delay_max||'1.5')+'" style="max-width:90px" onchange="saveDelaySetting(\'like_delay_max\',\'likeDelayMax\')"></div>'
     +'<div><label class="l">Лайков одновременно (1-8)</label><input type="number" step="1" min="1" max="8" id="likeParallel" value="'+esc(pcfg.like_parallel||'1')+'" style="max-width:90px" onchange="saveDelaySetting(\'like_parallel\',\'likeParallel\')"></div>'
+    +'<div><label class="l">Менять город, если кончились люди</label><label style="display:flex;gap:6px;align-items:center;height:38px"><input type="checkbox" id="likeAutoCity" '+(String(pcfg.like_auto_city)==='1'?'checked ':'')+'onchange="saveAutoCity()"> после <input type="number" step="1" min="2" max="60" id="likeAutoCityAfter" value="'+esc(pcfg.like_auto_city_after||'5')+'" style="max-width:70px" onchange="saveAutoCity()"> пустых проверок</label></div>'
     +'</div>';
   html+='<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
     +'<button type="button" class="go alt" id="likeBtn" onclick="startPresetLike()" style="margin-top:0">Лайкать</button>'
@@ -5826,6 +5831,14 @@ function saveBroadcastMessages(){
   if(!PRESETS[OPEN_PRESET]) PRESETS[OPEN_PRESET]={};
   PRESETS[OPEN_PRESET].messages=document.getElementById('broadcastMessages').value;
   return savePresets();
+}
+
+function saveAutoCity(){
+  if(!OPEN_PRESET)return;
+  if(!PRESETS[OPEN_PRESET]) PRESETS[OPEN_PRESET]={};
+  PRESETS[OPEN_PRESET].like_auto_city=document.getElementById('likeAutoCity').checked?'1':'0';
+  PRESETS[OPEN_PRESET].like_auto_city_after=document.getElementById('likeAutoCityAfter').value||'5';
+  savePresets();
 }
 
 function saveDelaySetting(key,inputId){
@@ -7425,6 +7438,47 @@ LIKE_LOG_MAX_LINES = 3000
 LIKE_PARALLEL_MAX = 8
 
 
+def _pick_replacement_city(settings: dict, preset: str | None, account: dict) -> tuple[str, dict] | None:
+    """Свободный город из пула настроек: не текущий, не бывший у анкеты раньше и не занятый другой анкетой пресета."""
+    import random
+
+    pool = [name for name in dict.fromkeys(settings.get("cities") or [])
+            if isinstance(name, str) and name in _CITY_BY_NAME]
+    history = {canonical_city_name(name) for name in (account.get("city_history") or []) if isinstance(name, str)}
+    current = account.get("city")
+    if isinstance(current, str) and current:
+        history.add(canonical_city_name(current))
+    taken = {canonical_city_name(other["city"]) for other in ACCOUNTS.copy().values()
+             if other is not account and preset and other.get("preset") == preset
+             and isinstance(other.get("city"), str) and other["city"]}
+    eligible = [name for name in pool if name not in history and name not in taken]
+    if not eligible:
+        return None
+    city = min(eligible, key=lambda name: (-_CITY_BY_NAME[name]["population"], name))
+    points = _city_points(city) or [dict(name=city, lat=_CITY_BY_NAME[city]["lat"], lon=_CITY_BY_NAME[city]["lon"])]
+    return city, random.choice(points)
+
+
+def _preset_auto_city_after(preset_cfg: dict) -> int:
+    """0 — смена города выключена, иначе число пустых проверок ленты до смены."""
+    if str(preset_cfg.get("like_auto_city", "0")).strip().lower() not in ("1", "true", "on"):
+        return 0
+    try:
+        value = int(float(preset_cfg.get("like_auto_city_after", 5)))
+    except (TypeError, ValueError):
+        value = 5
+    return max(2, min(60, value))
+
+
+def _is_transient_like_error(exc: BaseException) -> bool:
+    if isinstance(exc, httpx.RequestError):
+        return True
+    if isinstance(exc, _WebClientResponseError):
+        status = exc.status_code
+        return status == 408 or (type(status) is int and status >= 500)
+    return False
+
+
 def _preset_like_parallel(preset_cfg: dict) -> int:
     """Сколько лайков одна анкета шлёт одновременно (1..LIKE_PARALLEL_MAX)."""
     try:
@@ -7636,7 +7690,7 @@ def _like_limit_delay(error: _WebClientResponseError) -> int | None:
 def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                            delay_min: float = 0.5, delay_max: float = 1.5, *,
                            timings: PresetTimings, feed_filter: dict | None = None, report=None,
-                           parallel: int = 1) -> dict:
+                           parallel: int = 1, auto_city_after: int = 0) -> dict:
     """Проверяет ленту одной анкеты до остановки или отказа в доступе."""
     import random
     from concurrent.futures import ThreadPoolExecutor
@@ -7665,6 +7719,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
     resume_after_limit = False
     parallel = max(1, min(LIKE_PARALLEL_MAX, parallel))
     pool = ThreadPoolExecutor(max_workers=parallel) if parallel > 1 else None
+    empty_feed_streak = 0
+    auto_city_next_try = 0.0
 
     def send_like(candidate_id):
         try:
@@ -7712,8 +7768,42 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
             tee(f"{reason} · повтор через {seconds} сек.")
         return stop_event.wait(seconds)
 
+    def change_city() -> str:
+        """Переезд анкеты в свободный город из пула. 'ok' | 'none' | 'error'."""
+        old_city = acc.get("city") or "?"
+        try:
+            with CITY_ASSIGNMENT_LOCK:
+                selected = _pick_replacement_city(_load_onboarding_settings(), preset, acc)
+                if selected is None:
+                    return "none"
+                city, point = selected
+                _write_account_location(c, label, acc, city, point)
+        except (PresetRequestStopped, _AccountBlockedError):
+            raise
+        except Exception as exc:
+            tee(f"Не удалось сменить город: {type(exc).__name__}: {str(exc)[:150]}")
+            return "error"
+        tee(f"Кончились люди в ленте · город сменён: {old_city} → {city} ({point['name']})")
+        return "ok"
+
     def wait_for_feed(reason):
-        nonlocal feed_recheck
+        nonlocal feed_recheck, empty_feed_streak, auto_city_next_try, filter_pending
+        empty_feed_streak += 1
+        if auto_city_after and empty_feed_streak >= auto_city_after and time.monotonic() >= auto_city_next_try:
+            outcome = change_city()
+            if outcome == "ok":
+                empty_feed_streak = 0
+                feed_recheck = LIKE_FEED_RECHECK_SEC
+                handled_candidates.clear()
+                deferred_candidates.clear()
+                no_progress_batches.clear()
+                filter_pending = bool(feed_filter)
+                return stop_event.is_set()
+            if outcome == "none":
+                tee("Кончились люди в ленте, но в пуле городов нет свободного, который ещё не использовала анкета")
+                auto_city_next_try = time.monotonic() + 600
+            else:
+                auto_city_next_try = time.monotonic() + 120
         delay = feed_recheck
         feed_recheck = min(feed_recheck * 2, LIKE_FEED_RECHECK_MAX_SEC)
         return wait_for_check("waiting_feed", reason, delay)
@@ -7794,8 +7884,16 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                         outcomes = send_likes(chunk)
                         pending_error = None
                         liked_in_chunk = 0
+                        transient_failures = 0
                         for candidate_id, outcome in zip(chunk, outcomes):
                             if isinstance(outcome, BaseException):
+                                if (len(chunk) > 1 and _is_transient_like_error(outcome)
+                                        and any(not isinstance(other, BaseException) for other in outcomes)):
+                                    # Сбой одного запроса из пачки (прокси/сеть) не останавливает анкету:
+                                    # кандидат придёт в ленте снова, остальные лайки уже прошли.
+                                    transient_failures += 1
+                                    errors += 1
+                                    continue
                                 if pending_error is None:
                                     pending_error = outcome
                                 continue
@@ -7822,6 +7920,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                                 tee(f"Лайкинг возобновлён · лайков за запуск {liked}")
                                 resume_after_limit = False
                             publish("liking")
+                        if transient_failures:
+                            tee(f"Сбой сети/прокси у {transient_failures} из {len(chunk)} запросов пачки · пропущены, повторю позже")
                         if pending_error is not None:
                             raise pending_error
                         if conflict_streak >= LIKE_CONFLICTS_BEFORE_RELOAD:
@@ -7909,6 +8009,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
             if liked > liked_before:
                 feed_recheck = LIKE_FEED_RECHECK_SEC
                 no_progress_batches.clear()
+                if liked - liked_before >= 3:
+                    empty_feed_streak = 0
                 continue
 
             candidate_ids = frozenset(candidate["id"] for candidate in batch)
@@ -7954,6 +8056,7 @@ def _run_preset_like_job(preset: str) -> None:
     feed_filter = _preset_feed_filter(preset_cfg)
     delay_min, delay_max = _preset_delay(preset_cfg, "like_delay_min", "like_delay_max", 0.5, 1.5)
     parallel = _preset_like_parallel(preset_cfg)
+    auto_city_after = _preset_auto_city_after(preset_cfg)
 
     def log(message):
         with LIKE_JOBS_LOCK:
@@ -7964,7 +8067,8 @@ def _run_preset_like_job(preset: str) -> None:
                 job["log_offset"] = job.get("log_offset", 0) + excess
 
     timings = PresetTimings("like", preset, len(accs), on_report=log)
-    job["log"].append(f"Старт: {len(accs)} анкет(ы), лайкаю параллельно (пауза {delay_min}-{delay_max} сек, одновременно с анкеты: {parallel})...")
+    job["log"].append(f"Старт: {len(accs)} анкет(ы), лайкаю параллельно (пауза {delay_min}-{delay_max} сек, одновременно с анкеты: {parallel}"
+                      + (f", смена города после {auto_city_after} пустых проверок" if auto_city_after else "") + ")...")
     with LIKE_JOBS_LOCK:
         job["accounts"] = {
             label: {"state": "polling", "liked": 0, "skipped": 0, "unique_skipped": 0} for label, _ in accs
@@ -7983,7 +8087,7 @@ def _run_preset_like_job(preset: str) -> None:
         try:
             res = _like_loop_for_account(label, stop_event, tee, delay_min=delay_min, delay_max=delay_max,
                                          feed_filter=feed_filter, report=report, timings=timings,
-                                         parallel=parallel)
+                                         parallel=parallel, auto_city_after=auto_city_after)
         except Exception as exc:
             reason = f"Ошибка фоновой задачи: {exc}"
             report(state="stopped", stopped_reason=reason, next_check_at="")
