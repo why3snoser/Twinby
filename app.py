@@ -357,6 +357,15 @@ if not PHOTO_POOL_DIR.exists() and legacy_photo_dir.is_dir():
             if not PHOTO_POOL_DIR.is_dir():
                 raise
 PHOTO_POOL_DIR.mkdir(exist_ok=True)
+# Отдельный пул доп. фото (природа и т.п.): главное фото берётся только из PHOTO_POOL_DIR (там должно быть лицо),
+# доп. фото — только отсюда. Сколько доп. фото ставить в анкету — настройка extra_photo_count (0..EXTRA_PHOTO_MAX).
+EXTRA_PHOTO_POOL_DIR = DATA_DIR / "extra_photo_pool"
+EXTRA_PHOTO_POOL_DIR.mkdir(exist_ok=True)
+EXTRA_PHOTO_MAX = 6
+# Аватар грузится с order=PHOTO_ORDER ("0"), доп. фото идут следом: 1, 2, ... НЕ проверено на сервере — по тому же
+# соглашению /my-photos (avatar.order по умолчанию 0) и /upload-photo (order по умолчанию 1). Ответ сервера на каждое
+# доп. фото пишется в журнал регистрации (order/id), чтобы это можно было сверить.
+EXTRA_PHOTO_FIRST_ORDER = 1
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 VIDEO_POOL_DIR = Path(__file__).parent / "video_pool"
 VIDEO_POOL_DIR.mkdir(exist_ok=True)
@@ -3457,6 +3466,117 @@ document.addEventListener('DOMContentLoaded', loadCities);
 </fieldset>
 
 <fieldset>
+  <legend>Пул доп. фото для анкет</legend>
+  <p class="hint">Главное фото берётся из пула выше — там должно быть нормальное лицо. Доп. фото берутся только из этого
+    пула (можно природу и что угодно): при регистрации сразу после главного софт ставит выбранное число разных
+    случайных фото; если сервер не примет («Bad photo») — берёт следующее.</p>
+  <label class="l" for="extraPhotoCount">Сколько доп. фото ставить в анкету</label>
+  <select id="extraPhotoCount" onchange="saveExtraPhotoCount()" style="max-width:220px">
+    {% for n in range(0, 7) %}<option value="{{ n }}"{% if (f.extra_photo_count|int) == n %} selected{% endif %}>{{ n if n else "0 — не добавлять" }}</option>{% endfor %}
+  </select>
+  <div id="extraPhotoCountLog" role="status" style="margin:4px 0 10px;font-size:13px"></div>
+  <input type="file" id="extraPhotoPoolFiles" multiple accept="image/*">
+  <button type="button" class="go" onclick="uploadExtraPhotoPool()" style="margin-top:6px">Добавить доп. фото в пул</button>
+  <button type="button" class="go danger" id="extraPhotoPoolClear" onclick="clearExtraPhotoPool()" style="margin-top:6px" disabled>Очистить пул доп. фото</button>
+  <div id="extraPhotoPoolLog" role="status" style="margin-top:6px;font-size:13px"></div>
+  <div id="extraPhotoPoolGrid" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"></div>
+</fieldset>
+
+<script>
+(function(){
+  let names=[];
+  let clearing=false;
+  let listRequest=0;
+  const $=id=>document.getElementById(id);
+
+  function render(files){
+    names=files;
+    const grid=$('extraPhotoPoolGrid');
+    grid.replaceChildren();
+    for(const name of files){
+      const tile=document.createElement('div');
+      tile.style.cssText='position:relative;width:70px;height:70px;border-radius:8px;overflow:hidden;border:1px solid var(--line)';
+      const image=document.createElement('img');
+      image.src='/extra-photo-pool-file/'+encodeURIComponent(name);
+      image.alt=name;
+      image.style.cssText='width:100%;height:100%;object-fit:cover';
+      const remove=document.createElement('button');
+      remove.type='button';
+      remove.textContent='✕';
+      remove.setAttribute('aria-label','Удалить '+name);
+      remove.style.cssText='position:absolute;top:0;right:0;border:0;background:rgba(0,0,0,.7);color:var(--danger);cursor:pointer;padding:2px 5px;font-size:11px';
+      remove.addEventListener('click',()=>removeOne(name));
+      tile.append(image,remove);
+      grid.appendChild(tile);
+    }
+    $('extraPhotoPoolClear').disabled=clearing || !files.length;
+  }
+  function load(){
+    const requestNumber=++listRequest;
+    return fetch('/api/extra-photo-pool',{cache:'no-store'})
+      .then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
+      .then(d=>{
+        if(requestNumber!==listRequest) return;
+        render(d.files||[]);
+        $('extraPhotoPoolLog').innerText='В пуле доп. фото: '+names.length;
+      })
+      .catch(e=>{ if(requestNumber===listRequest) $('extraPhotoPoolLog').innerText='Ошибка загрузки пула: '+e.message; });
+  }
+  function removeOne(name){
+    if(!confirm('Удалить фото из пула?')) return;
+    fetch('/settings/extra-photo-pool/'+encodeURIComponent(name),{method:'DELETE'}).then(r=>r.json()).then(()=>load());
+  }
+  window.uploadExtraPhotoPool=function(){
+    const files=$('extraPhotoPoolFiles').files;
+    if(!files.length){alert('Выбери файлы');return;}
+    const fd=new FormData();
+    for(let i=0;i<files.length;i++) fd.append('photos',files[i]);
+    $('extraPhotoPoolLog').innerText='Загружаю...';
+    fetch('/settings/extra-photo-pool',{method:'POST',body:fd})
+      .then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
+      .then(d=>{
+        $('extraPhotoPoolLog').innerText='Добавлено: '+d.added+(d.skipped?', пропущено: '+d.skipped:'')+'. Всего в пуле: '+d.total;
+        $('extraPhotoPoolFiles').value='';
+        load();
+      })
+      .catch(e=>{ $('extraPhotoPoolLog').innerText='Ошибка загрузки: '+e.message; });
+  };
+  window.clearExtraPhotoPool=async function(){
+    const files=names;
+    if(clearing || !files.length || !confirm('Удалить все доп. фото из пула? Количество: '+files.length+'.')) return;
+    clearing=true;
+    $('extraPhotoPoolClear').disabled=true;
+    try{
+      const response=await fetch('/settings/extra-photo-pool',{
+        method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify(files)
+      });
+      const result=await response.json();
+      if(!response.ok) throw new Error(result.error||('HTTP '+response.status));
+      ++listRequest;
+      render(result.files||[]);
+      $('extraPhotoPoolLog').innerText='Удалено: '+result.deleted+(result.failed?', не удалось: '+result.failed:'')+'. В пуле доп. фото: '+names.length;
+    }catch(e){
+      $('extraPhotoPoolLog').innerText='Ошибка очистки: '+e.message;
+      await load();
+    }finally{
+      clearing=false;
+      $('extraPhotoPoolClear').disabled=!names.length;
+    }
+  };
+  window.saveExtraPhotoCount=function(){
+    const select=$('extraPhotoCount');
+    const log=$('extraPhotoCountLog');
+    log.innerText='Сохраняю...';
+    fetch('/settings/extra-photo-count',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({count:parseInt(select.value,10)})})
+      .then(r=>r.json().then(d=>{ if(!r.ok) throw new Error(d.error||('HTTP '+r.status)); return d; }))
+      .then(d=>{ log.innerText=d.count?('Сохранено: '+d.count+' доп. фото в каждую новую анкету.'):'Сохранено: доп. фото не добавляются.'; })
+      .catch(e=>{ log.innerText='Ошибка сохранения: '+e.message; });
+  };
+  document.addEventListener('DOMContentLoaded',load);
+})();
+</script>
+
+<fieldset>
   <legend>Пул видео для верификации</legend>
   <p class="hint">Загрузи видео как для верификации лица в приложении. При регистрации софт случайно
     пробует до 3 видео из пула; если ни одно не прошло — анкета всё равно регистрируется, просто без
@@ -3685,7 +3805,7 @@ DEFAULTS = dict(token="", profile_only=False, name="", birthday="", gender="m",
                 about="", height="", city_id="", city_name="", latitude="", longitude="", religion_id="",
                 education="", children="", alcohol="", smoking="",
                 language=[], interest=[], cities=[], zodiac=True, zodiac_touch=False, dry_run=False,
-                action_user_id="", fetch_count=10, filter_gender="", banwords=[])
+                action_user_id="", fetch_count=10, filter_gender="", banwords=[], extra_photo_count=0)
 
 
 def _default_feed_filter(settings: dict) -> dict:
@@ -3840,6 +3960,63 @@ def _try_random_photo(c, tee) -> bool:
     return False
 
 
+def _list_extra_photo_pool() -> list[str]:
+    if not EXTRA_PHOTO_POOL_DIR.exists():
+        return []
+    return sorted(p.name for p in EXTRA_PHOTO_POOL_DIR.iterdir() if p.is_file() and p.suffix.lower() in MIME)
+
+
+def _extra_photo_count(settings: dict) -> int:
+    try:
+        count = int(settings.get("extra_photo_count") or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(EXTRA_PHOTO_MAX, count))
+
+
+def _upload_extra_photos(c, settings: dict, tee) -> int:
+    """После главного фото ставит в анкету extra_photo_count РАЗНЫХ случайных фото из пула доп. фото.
+    Отклонённое сервером («Bad photo») пропускается и берётся следующее случайное. Если подходящих
+    не хватило — анкета остаётся с тем, что приняли (регистрация из-за этого не падает)."""
+    import random
+    wanted = _extra_photo_count(settings)
+    if not wanted:
+        return 0
+    files = _list_extra_photo_pool()
+    if not files:
+        tee("  пул доп. фото пуст — доп. фото не добавлены")
+        return 0
+    random.shuffle(files)
+    accepted = 0
+    for fname in files:
+        if accepted >= wanted:
+            break
+        path = EXTRA_PHOTO_POOL_DIR / fname
+        try:
+            data = path.read_bytes()
+        except OSError as e:
+            tee(f"  не смог прочитать доп. фото {fname}: {e}")
+            continue
+        mime = MIME.get(path.suffix.lower())
+        if not mime or not data:
+            continue
+        order = EXTRA_PHOTO_FIRST_ORDER + accepted
+        try:
+            result = c.call("POST", tw.API["photo"], data={"order": str(order), "type": "photo"},
+                            files={"file": (fname, data, mime)})
+        except _AccountBlockedError:
+            raise
+        except RuntimeError as e:
+            tee(f"  доп. фото отклонено ({fname}): {e}")
+            continue
+        accepted += 1
+        answer = result if isinstance(result, dict) else {}
+        tee(f"  доп. фото {accepted}/{wanted} принято: {fname} (order={order}; сервер вернул order={answer.get('order')}, id={answer.get('id')})")
+    if accepted < wanted:
+        tee(f"  доп. фото: добавлено {accepted} из {wanted} — в пуле не хватило подходящих")
+    return accepted
+
+
 def _send_liveness_bytes(c, raw_bytes: bytes, tee) -> bool:
     """Шлёт одно видео из пула на верификацию. Возвращает True при успехе
     (статус < 400), False если сервер отклонил — без исключения, чтобы
@@ -3979,6 +4156,12 @@ def _run_full_onboarding(c, settings: dict, tee, *, preset: str, label: str, fee
 
     if not _try_random_photo(c, tee):
         return {"ok": False, "error": "Ни одно фото из пула не было принято сервером (или пул пуст)."}
+    try:
+        _upload_extra_photos(c, settings, tee)
+    except (PresetRequestStopped, _AccountBlockedError):
+        raise
+    except Exception as e:
+        tee(f"  доп. фото не добавлены: {e}")
 
     c.call("PATCH", tw.API["me"], json={"onboardingStep": 5})
     c.call("PATCH", tw.API["me"], json={"onboardingStep": 6})
@@ -6181,7 +6364,7 @@ def settings_page():
         if f["filter_gender"] in FEED_GENDERS:
             # banwords сюда не входят в SETTING_TEXT_FIELDS/форму — берём текущее сохранённое
             # значение из f, иначе эта полная перезапись файла стёрла бы список бановорд.
-            _save_onboarding_settings({key: f[key] for key in (*SETTING_TEXT_FIELDS, "language", "interest", "cities", "zodiac", "zodiac_touch", "banwords")})
+            _save_onboarding_settings({key: f[key] for key in (*SETTING_TEXT_FIELDS, "language", "interest", "cities", "zodiac", "zodiac_touch", "banwords", "extra_photo_count")})
             saved = True
         else:
             error = "Выбери, кого искать."
@@ -6213,7 +6396,7 @@ def settings_cities_save():
     return jsonify({"ok": True, "count": len(valid)})
 
 
-_BANWORDS_LOCK = threading.Lock()
+_SETTINGS_WRITE_LOCK = threading.Lock()
 
 
 def _banwords_list(settings: dict) -> list[str]:
@@ -6242,7 +6425,7 @@ def settings_banwords_save():
     повторы без учёта регистра пропускаются. Список используется из _check_banwords_and_delete()
     во время работающей рассылки — см. ту функцию."""
     raw = request.form.get("banwords_bulk", "")
-    with _BANWORDS_LOCK:
+    with _SETTINGS_WRITE_LOCK:
         s = _load_onboarding_settings()
         words = _banwords_list(s)
         seen = {w.casefold() for w in words}
@@ -6263,7 +6446,7 @@ def settings_banwords_save():
 @app.route("/settings/banwords/delete", methods=["POST"])
 def settings_banwords_delete():
     target = request.form.get("word", "").strip().casefold()
-    with _BANWORDS_LOCK:
+    with _SETTINGS_WRITE_LOCK:
         s = _load_onboarding_settings()
         words = _banwords_list(s)
         kept = [w for w in words if w.casefold() != target]
@@ -6275,7 +6458,7 @@ def settings_banwords_delete():
 
 @app.route("/settings/banwords/clear", methods=["POST"])
 def settings_banwords_clear():
-    with _BANWORDS_LOCK:
+    with _SETTINGS_WRITE_LOCK:
         s = _load_onboarding_settings()
         s["banwords"] = []
         _save_onboarding_settings(s)
@@ -6434,6 +6617,86 @@ def settings_photo_pool_delete(filename):
 @app.route("/photo-pool-file/<path:filename>", methods=["GET"])
 def photo_pool_file(filename):
     return send_from_directory(PHOTO_POOL_DIR, Path(filename).name)
+
+
+@app.route("/api/extra-photo-pool", methods=["GET"])
+def api_extra_photo_pool_list():
+    return jsonify({"files": _list_extra_photo_pool()})
+
+
+@app.route("/settings/extra-photo-pool", methods=["POST"])
+def settings_extra_photo_pool_upload():
+    added, skipped = 0, 0
+    for f in request.files.getlist("photos"):
+        if not f or not f.filename:
+            continue
+        suffix = Path(f.filename).suffix.lower()
+        if suffix not in MIME:
+            skipped += 1
+            continue
+        dest_name = Path(f.filename).name
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=EXTRA_PHOTO_POOL_DIR, delete=False) as file:
+                temp = Path(file.name)
+                f.save(file)
+            try:
+                os.link(temp, EXTRA_PHOTO_POOL_DIR / dest_name)
+            except FileExistsError:
+                os.link(temp, EXTRA_PHOTO_POOL_DIR / f"{uuid.uuid4().hex[:8]}_{dest_name}")
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+        added += 1
+    return jsonify({"ok": True, "added": added, "skipped": skipped, "total": len(_list_extra_photo_pool())})
+
+
+@app.route("/settings/extra-photo-pool", methods=["DELETE"])
+def settings_extra_photo_pool_clear():
+    confirmed_files = request.get_json(silent=True)
+    if not isinstance(confirmed_files, list) or any(not isinstance(name, str) for name in confirmed_files):
+        return jsonify({"error": "Ожидается список фото для удаления"}), 400
+    names = set(confirmed_files)
+    deleted, failed = 0, 0
+    for name in _list_extra_photo_pool():
+        if name not in names:
+            continue
+        try:
+            (EXTRA_PHOTO_POOL_DIR / name).unlink()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            failed += 1
+        else:
+            deleted += 1
+    return jsonify({"deleted": deleted, "failed": failed, "files": _list_extra_photo_pool()})
+
+
+@app.route("/settings/extra-photo-pool/<path:filename>", methods=["DELETE"])
+def settings_extra_photo_pool_delete(filename):
+    dest = EXTRA_PHOTO_POOL_DIR / Path(filename).name
+    if dest.exists() and dest.is_file():
+        dest.unlink()
+        return jsonify({"ok": True})
+    return jsonify({"ok": False, "error": "не найдено"})
+
+
+@app.route("/extra-photo-pool-file/<path:filename>", methods=["GET"])
+def extra_photo_pool_file(filename):
+    return send_from_directory(EXTRA_PHOTO_POOL_DIR, Path(filename).name)
+
+
+@app.route("/settings/extra-photo-count", methods=["POST"])
+def settings_extra_photo_count_save():
+    data = request.get_json(silent=True)
+    value = data.get("count") if isinstance(data, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= EXTRA_PHOTO_MAX:
+        return jsonify({"ok": False, "error": f"Нужно целое число от 0 до {EXTRA_PHOTO_MAX}"}), 400
+    with _SETTINGS_WRITE_LOCK:
+        s = _load_onboarding_settings()
+        s["extra_photo_count"] = value
+        _save_onboarding_settings(s)
+    return jsonify({"ok": True, "count": value})
 
 
 @app.route("/api/video-pool", methods=["GET"])
