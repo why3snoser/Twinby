@@ -5064,6 +5064,44 @@ def save_presets():
     return jsonify({"ok": True})
 
 
+def _preset_has_traffik_member(name: str, members: list[dict]) -> bool:
+    key = normalized_name(name)
+    canonical = PRESET_ALIASES.get(key, key)
+    return any(PRESET_ALIASES.get(normalized_name(member["name"]), normalized_name(member["name"])) == canonical
+               for member in members)
+
+
+@app.post("/api/presets/cleanup")
+def api_presets_cleanup():
+    """Убирает из списка пресеты, у которых нет ни мембера в Traffik, ни анкет. dry_run (по умолчанию) только
+    показывает, что будет убрано. Анкеты и мемберы Traffik не трогаются. Без свежего списка мемберов не работает:
+    иначе пресеты реальных мемберов выглядели бы «лишними»."""
+    data = request.get_json(silent=True)
+    dry_run = bool(data.get("dry_run", True)) if isinstance(data, dict) else True
+    roster = TRAFFIK_ROSTER.view()
+    if roster.get("status") not in ("ready", "summary_only", "publishing"):
+        return jsonify(ok=False, error="Traffik сейчас недоступен: не знаю, каких мемберов там нет. Попробуй позже."), 409
+    members = roster.get("members", [])
+
+    with ACCOUNTS_LOCK:
+        owners = [owner for owner in (_preset_number_owner(account) for account in ACCOUNTS.values())
+                  if isinstance(owner, str) and owner]
+
+    with PRESETS_LOCK:
+        presets = _load_presets()
+        removed, kept_with_accounts = [], []
+        for name in presets:
+            if _preset_has_traffik_member(name, members):
+                continue
+            if any(_same_preset_group(owner, name) for owner in owners):
+                kept_with_accounts.append(name)
+            else:
+                removed.append(name)
+        if removed and not dry_run:
+            _save_presets({name: config for name, config in presets.items() if name not in removed})
+    return jsonify(ok=True, dry_run=dry_run, removed=removed, kept_with_accounts=kept_with_accounts)
+
+
 @app.post("/api/presets/remove-blocked")
 def api_preset_remove_blocked():
     data = request.get_json(silent=True)
@@ -5280,6 +5318,8 @@ PAGE_PRESETS = r"""
   <p data-roster-status aria-live="polite">Загружаем мемберов…</p>
 </section>
 <script src="{{ url_for('static', filename='traffik-roster.js', v=4) }}" defer></script>
+<button type="button" class="go danger" onclick="cleanupPresets()" style="margin-bottom:6px">Убрать пресеты без мембера и без анкет</button>
+<div id="presetCleanupLog" class="hint" role="status" style="margin-bottom:10px"></div>
 <div id="presetsList"></div>
 <div id="presetDetail" style="display:none"></div>
 <div id="presetLog" class="preset-log" aria-label="Журнал пресета"></div>
@@ -5518,6 +5558,35 @@ function savePresets(cb){
 }
 
 function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+
+async function postPresetCleanup(dryRun){
+  const response=await fetch('/api/presets/cleanup',{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dry_run:dryRun})
+  });
+  const data=await response.json();
+  if(!response.ok||!data.ok) throw new Error(data.error||('HTTP '+response.status));
+  return data;
+}
+async function cleanupPresets(){
+  const log=document.getElementById('presetCleanupLog');
+  log.innerText='Проверяю...';
+  try{
+    const preview=await postPresetCleanup(true);
+    const kept=preview.kept_with_accounts.length
+      ?' Остаются из-за анкет ('+preview.kept_with_accounts.length+'): '+preview.kept_with_accounts.join(', ')+'.':'';
+    if(!preview.removed.length){ log.innerText='Нечего убирать.'+kept; return; }
+    if(!confirm('Убрать пресеты ('+preview.removed.length+'): '+preview.removed.join(', ')+'?\nАнкеты и мемберы Traffik не затрагиваются.')){
+      log.innerText='';
+      return;
+    }
+    const done=await postPresetCleanup(false);
+    if(OPEN_PRESET && done.removed.includes(OPEN_PRESET)){OPEN_PRESET=null;document.getElementById('presetDetail').style.display='none';}
+    log.innerText='Убрано пресетов: '+done.removed.length+'.'+kept;
+    loadPresets();
+  }catch(e){
+    log.innerText='Ошибка: '+e.message;
+  }
+}
 
 function deletePreset(name){
   if(!confirm('Удалить пресет "'+name+'"? Уже зарегистрированные анкеты останутся во вкладке «Аккаунты».'))return;
