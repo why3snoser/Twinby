@@ -1597,6 +1597,12 @@ def _was_messaged(chat_id: str, recipient_id: str = "") -> bool:
         return chat_id in MESSAGED_CHATS or recipient_id in MESSAGED_RECIPIENTS
 
 
+def _recipient_was_messaged(recipient_id: str) -> bool:
+    """Писал ли уже кому-то из анкет софта этому человеку (любой анкетой, хранится в messaged_chats.json)."""
+    with _messaged_chats_lock:
+        return bool(recipient_id) and recipient_id in MESSAGED_RECIPIENTS
+
+
 def _backfill_messaged_recipients(recipients: dict[str, str]) -> None:
     with _messaged_chats_lock:
         updates = {
@@ -7715,6 +7721,12 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                         if stop_event.is_set():
                             break
                         candidate_id = candidate["id"]
+                        if candidate_id not in handled_candidates and _recipient_was_messaged(candidate_id):
+                            # Лайкаем всех подряд, кроме тех, кому софт уже писал (любой анкетой).
+                            handled_candidates.add(candidate_id)
+                            skipped_candidate_ids.add(candidate_id)
+                            skipped += 1
+                            continue
                         if candidate_id in handled_candidates:
                             skipped += 1
                             skipped_candidate_ids.add(candidate_id)
