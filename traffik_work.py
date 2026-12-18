@@ -196,7 +196,7 @@ class TraffikWorkClock:
             except httpx.HTTPError as exc:
                 log.warning("Traffik work clock: send failed: %s", exc)
                 return False
-            if response.status_code >= 500 or response.status_code in (408, 429):
+            if response.status_code >= 500 or response.status_code in (404, 408, 429):   # 404: SQL not applied yet
                 log.warning("Traffik work clock: server answered %s", response.status_code)
                 return False
             if response.status_code >= 400:
