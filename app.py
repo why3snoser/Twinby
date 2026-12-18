@@ -223,6 +223,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--demo-profile"]:
 
 from flask import Flask, jsonify, render_template_string, request, redirect, send_from_directory
 from traffik_roster import ACCOUNT_MODERATION_BLOCKED, PRESET_ALIASES, TraffikRoster, local_account_ref, normalized_name, profile_birthday, soft_profile_id, sync_preset_configs
+from traffik_work import TraffikWorkClock
 from jinja2.utils import htmlsafe_json_dumps
 from curl_cffi import requests as cffi_requests
 from curl_cffi import CurlHttpVersion
@@ -1028,6 +1029,8 @@ CHAT_DELETE_PATH_TMPL = "/api/chats/chat/{chat_id}/"
 # Хранилище аккаунтов — файл, переживает рестарт. Формат: {label: {vk_token, jwt, user_id, name}}
 ACCOUNTS_FILE = DATA_DIR / "accounts.json"
 TRAFFIK_ROSTER = TraffikRoster(DATA_DIR)
+# Время работы лайкинга/рассылки уходит в Traffik (work_record) из этого процесса — вкладка Traffik не нужна.
+TRAFFIK_WORK = TraffikWorkClock(DATA_DIR)
 SETTINGS_FILE = DATA_DIR / "onboarding_settings.json"
 # Пул сырых VK access token'ов, вставленных в Настройках списком. Формат: список
 # {"token": str, "used": bool, "user_id": str, "name": str, "error": str|None}.
@@ -6981,6 +6984,8 @@ def _run_job(job: dict, lock, run, *args) -> None:
     kind = _JOB_KIND_BY_RUNNER.get(getattr(run, "__name__", ""))
     preset = args[0] if args else None
     started = time.monotonic()
+    if kind:
+        TRAFFIK_WORK.job_started()
     try:
         run(*args)
     except Exception as exc:
@@ -6989,6 +6994,7 @@ def _run_job(job: dict, lock, run, *args) -> None:
         with lock:
             job["running"] = False
         if kind:
+            TRAFFIK_WORK.job_finished()
             elapsed = time.monotonic() - started
             if elapsed > 0:
                 _bump_daily_stat(preset, f"{kind}_active_sec", elapsed)
