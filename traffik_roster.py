@@ -30,6 +30,10 @@ PRESET_ALIASES = {
 SYNC_INTERVAL = 15
 WORKER_PAGE_SIZE = 200
 ACCOUNT_MODERATION_BLOCKED = 3
+# Traffik may refuse to create a member (a database rule or trigger, 4xx). Such a name is not retried for a while,
+# and it must not abort the whole sync.
+REFUSED_RETRY_SECONDS = 600
+_refused_until: dict[str, float] = {}
 log = logging.getLogger(__name__)
 
 
@@ -81,6 +85,8 @@ def ensure_workers(client: httpx.Client, accounts: dict, presets: dict, previous
             continue
         if not name or name.strip() != name or len(name) > 120 or key in used_names:
             continue
+        if _refused_until.get(key, 0.0) > time.monotonic():
+            continue
         response = client.post("workers", json={"id": f"soft-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]}",
                                                   "name": name, "emoji": "👤", "total_profit": 0},
                                headers={"Prefer": "return=representation"})
@@ -91,8 +97,19 @@ def ensure_workers(client: httpx.Client, accounts: dict, presets: dict, previous
             if key not in used_names:
                 raise ValueError(f"Worker ID collision for preset {name}")
             continue
+        if 400 <= response.status_code < 500:
+            _refused_until[key] = time.monotonic() + REFUSED_RETRY_SECONDS
+            log.warning("Traffik refused to create a member for preset %r (HTTP %s); skipped for %d s",
+                        name, response.status_code, REFUSED_RETRY_SECONDS)
+            continue
         response.raise_for_status()
         created = response.json()
+        if isinstance(created, list) and not created:
+            # The row was silently skipped (for example by a trigger that retires this member).
+            _refused_until[key] = time.monotonic() + REFUSED_RETRY_SECONDS
+            log.warning("Traffik did not create a member for preset %r (empty response); skipped for %d s",
+                        name, REFUSED_RETRY_SECONDS)
+            continue
         if (not isinstance(created, list) or len(created) != 1 or not isinstance(created[0], dict)
                 or not isinstance(created[0].get("id"), str) or not isinstance(created[0].get("name"), str)):
             raise ValueError("Unexpected worker creation response")
