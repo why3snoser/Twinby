@@ -11,8 +11,8 @@ import httpx
 _MIB = 1024 * 1024
 _MEMORY_BUDGET = 900 * _MIB
 _REQUEST_HEADROOM = 4 * _MIB
-_MAX_REQUESTS = 24
-_START_REQUESTS = 8
+_MAX_REQUESTS = 96
+_START_REQUESTS = 96
 
 
 @lru_cache(maxsize=1)
