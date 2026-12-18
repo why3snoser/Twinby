@@ -5102,6 +5102,49 @@ def api_presets_cleanup():
     return jsonify(ok=True, dry_run=dry_run, removed=removed, kept_with_accounts=kept_with_accounts)
 
 
+@app.post("/api/presets/delete-with-accounts")
+def api_preset_delete_with_accounts():
+    """Удаляет пресет вместе с анкетами, которые сейчас в нём (поле preset; отвязанные previous_preset не трогаются).
+    Анкеты удаляются из софта безвозвратно. Мемберов Traffik это не касается: пресет с мембером не удаляется."""
+    data = request.get_json(silent=True)
+    preset = data.get("preset") if isinstance(data, dict) else None
+    expected = data.get("expected_accounts") if isinstance(data, dict) else None
+    if not isinstance(preset, str) or not preset:
+        return jsonify(ok=False, error="Укажи пресет."), 400
+    roster = TRAFFIK_ROSTER.view()
+    if roster.get("status") not in ("ready", "summary_only", "publishing"):
+        return jsonify(ok=False, error="Traffik сейчас недоступен: не знаю, какие пресеты — мемберы. Попробуй позже."), 409
+    if _preset_has_traffik_member(preset, roster.get("members", [])):
+        return jsonify(ok=False, error="Это мембер Traffik. Сначала удали его в Traffik."), 409
+    with LIKE_JOBS_LOCK:
+        like_job = LIKE_JOBS.get(preset)
+    with BROADCAST_JOBS_LOCK:
+        broadcast_job = BROADCAST_JOBS.get(preset)
+    if any(job and job.get("running") for job in (like_job, broadcast_job)):
+        return jsonify(ok=False, error="У пресета идут лайки или рассылка. Останови их."), 409
+
+    with ACCOUNTS_LOCK:
+        labels = [label for label, account in ACCOUNTS.items() if _same_preset_group(account.get("preset"), preset)]
+        if isinstance(expected, int) and expected != len(labels):
+            return jsonify(ok=False, error=f"Число анкет изменилось ({len(labels)}, а не {expected}). Обнови страницу."), 409
+        if labels:
+            try:
+                _save_accounts({label: account for label, account in ACCOUNTS.items() if label not in labels})
+            except OSError:
+                app.logger.exception("Не удалось удалить анкеты пресета.")
+                return jsonify(ok=False, error="Не удалось сохранить список анкет."), 500
+            for label in labels:
+                del ACCOUNTS[label]
+
+    def group(name: str) -> str:
+        key = normalized_name(name)
+        return PRESET_ALIASES.get(key, key)
+    with PRESETS_LOCK:
+        presets = _load_presets()
+        _save_presets({name: config for name, config in presets.items() if group(name) != group(preset)})
+    return jsonify(ok=True, removed_accounts=len(labels))
+
+
 @app.post("/api/presets/remove-blocked")
 def api_preset_remove_blocked():
     data = request.get_json(silent=True)
@@ -5588,7 +5631,25 @@ async function cleanupPresets(){
   }
 }
 
+async function deletePresetWithAccounts(name,count){
+  if(!confirm('Удалить пресет "'+name+'" ВМЕСТЕ с анкетами: '+count+' шт.?\nАнкеты будут удалены из софта безвозвратно.'))return;
+  try{
+    const response=await fetch('/api/presets/delete-with-accounts',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset:name,expected_accounts:count})
+    });
+    const data=await response.json();
+    if(!response.ok||!data.ok) throw new Error(data.error||('HTTP '+response.status));
+    if(OPEN_PRESET===name){OPEN_PRESET=null;document.getElementById('presetDetail').style.display='none';}
+    document.getElementById('presetCleanupLog').innerText='Удалён пресет "'+name+'" и анкет: '+data.removed_accounts+'.';
+    loadPresets();
+  }catch(e){
+    alert('Не удалось удалить: '+e.message);
+  }
+}
+
 function deletePreset(name){
+  const accountCount=accountsForPreset(name).length;
+  if(accountCount){ deletePresetWithAccounts(name,accountCount); return; }
   if(!confirm('Удалить пресет "'+name+'"? Уже зарегистрированные анкеты останутся во вкладке «Аккаунты».'))return;
   delete PRESETS[name];
   if(OPEN_PRESET===name){OPEN_PRESET=null;document.getElementById('presetDetail').style.display='none';}
