@@ -7338,12 +7338,17 @@ def api_downloader_pending():
     if denied is not None:
         return denied
     rows = []
+    stats = {"total": 0, "unverified": 0, "no_vk_login": 0}
     with ACCOUNTS_LOCK:
         items = [(label, account.copy()) for label, account in ACCOUNTS.items()]
     for label, account in items:
         phone, password = _phone_digits(account.get("vk_id")), account.get("vk_pass")
-        if (account.get("verified") or account.get("dead") or _account_is_blocked(account)
-                or len(phone) < 8 or not isinstance(password, str) or not password):
+        stats["total"] += 1
+        if account.get("verified") or account.get("dead") or _account_is_blocked(account):
+            continue
+        stats["unverified"] += 1
+        if len(phone) < 8 or not isinstance(password, str) or not password:
+            stats["no_vk_login"] += 1
             continue
         birthday = profile_birthday(account.get("profile_birthday"))
         age = 0
@@ -7354,7 +7359,7 @@ def api_downloader_pending():
                      "preset": str(account.get("preset") or ""),
                      "name": account.get("profile_name") or account.get("name") or "",
                      "age": age if 18 <= age <= 80 else 0})
-    return jsonify(ok=True, accounts=rows)
+    return jsonify(ok=True, accounts=rows, stats=stats)
 
 
 @app.route("/api/downloader/verified", methods=["POST"])
