@@ -2063,6 +2063,8 @@ button:disabled { opacity: .5; cursor: default; }
 .chip input:disabled + span { opacity: .48; cursor: default; }
 .acct-card { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin: 9px 0; padding: 16px 18px; transition: border-color .22s; }
 .acct-card > .info { min-width: 0; flex: 1 1 210px; }
+.preset-avatar { flex: none; display: grid; place-items: center; width: 46px; height: 46px; overflow: hidden; border-radius: 50%; border: 1px solid var(--line); background: var(--field); font-size: 22px; cursor: pointer; }
+.preset-avatar img { width: 100%; height: 100%; object-fit: cover; }
 .acct-card[data-account-label] { cursor: pointer; }
 #presetAccountList .acct-card[data-account-premium="true"] {
   --premium-outline: #b59860; --premium-ink: #f2d394;
@@ -5373,6 +5375,102 @@ def api_preset_remove_blocked():
     return jsonify(ok=True, removed=list(detached))
 
 
+PRESET_AVATARS_FILE = DATA_DIR / "preset_avatars.json"
+PRESET_AVATARS_LOCK = threading.Lock()
+PRESET_AVATAR_MAX_CHARS = 250_000
+_AVATAR_DATA_URL = re.compile(r"data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+")
+
+
+def _load_preset_avatars() -> dict:
+    with PRESET_AVATARS_LOCK:
+        try:
+            data = json.loads(PRESET_AVATARS_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(data, dict) else {}
+
+
+@app.get("/api/preset-avatars")
+def api_preset_avatars_get():
+    response = jsonify(_load_preset_avatars())
+    response.cache_control.no_store = True
+    return response
+
+
+@app.post("/api/preset-avatars")
+def api_preset_avatars_set():
+    """Аватарка пресета (локально, квадрат ~128 px, data URL). Пустая строка — убрать."""
+    data = request.get_json(silent=True)
+    name = data.get("name") if isinstance(data, dict) else None
+    image = data.get("image") if isinstance(data, dict) else None
+    if not isinstance(name, str) or not name.strip() or len(name) > 120 or not isinstance(image, str):
+        return jsonify(ok=False, error="Укажи пресет и картинку."), 400
+    if image and (len(image) > PRESET_AVATAR_MAX_CHARS or not _AVATAR_DATA_URL.fullmatch(image)):
+        return jsonify(ok=False, error="Картинка должна быть png, jpeg или webp не больше ~180 КБ."), 400
+    with PRESET_AVATARS_LOCK:
+        try:
+            current = json.loads(PRESET_AVATARS_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            current = {}
+        if not isinstance(current, dict):
+            current = {}
+        if image:
+            current[name] = image
+        else:
+            current.pop(name, None)
+        try:
+            _write_json(PRESET_AVATARS_FILE, current)
+        except OSError:
+            return jsonify(ok=False, error="Не удалось сохранить аватарку."), 500
+    return jsonify(ok=True)
+
+
+@app.post("/api/presets/broadcast-preview")
+def api_presets_broadcast_preview():
+    """Сколько человек получит сообщение, если запустить рассылку прямо сейчас:
+    мэтчи без переписки (EMPTY_CHATS_PATH), которым ещё не писали. Только чтение, ничего не отправляет."""
+    data = request.get_json(silent=True)
+    preset = data.get("preset") if isinstance(data, dict) else None
+    if not isinstance(preset, str) or not preset.strip():
+        return jsonify(ok=False, error="Укажи пресет."), 400
+    active, _dead, _blocked = _preset_job_accounts(preset)
+    if not active:
+        return jsonify(ok=False, error="В пресете нет активных анкет с JWT."), 409
+    from concurrent.futures import ThreadPoolExecutor
+
+    def count_one(item):
+        label, number = item
+        with ACCOUNTS_LOCK:
+            account = ACCOUNTS.get(label)
+            jwt, proxy, my_id = ((account.get("jwt"), account.get("proxy", ""), str(account.get("user_id") or ""))
+                                 if account else ("", "", ""))
+        row = {"number": number, "free": 0, "total": 0, "error": ""}
+        if not jwt:
+            row["error"] = "нет JWT"
+            return row
+        client = None
+        try:
+            client = _make_web_client(jwt, False, lambda message: None, proxy=proxy, log_requests=False)
+            for chat in _broadcast_pages(client.call, EMPTY_CHATS_PATH, _CHAT_LIST_PAGE_SIZE):
+                row["total"] += 1
+                chat_id = str(chat.get("id") or "")
+                if not _was_messaged(chat_id, _chat_recipient_id(chat, my_id)):
+                    row["free"] += 1
+        except Exception as exc:
+            row["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+        finally:
+            if client is not None:
+                try:
+                    client.http.close()
+                except Exception:
+                    pass
+        return row
+
+    with ThreadPoolExecutor(max_workers=min(8, len(active))) as pool:
+        rows = sorted(pool.map(count_one, active), key=lambda row: row["number"])
+    return jsonify(ok=True, free=sum(r["free"] for r in rows), total=sum(r["total"] for r in rows), accounts=rows)
+
+
 @app.post("/api/presets/refresh-proxies")
 def api_preset_refresh_proxies():
     data = request.get_json(silent=True)
@@ -5582,6 +5680,7 @@ const DEFAULT_FEED_FILTER={{ default_feed_filter|tojson }};
 const PRESET_CITY_POPULATIONS={{ city_populations|tojson }};
 const FEED_GENDER_OPTIONS={{ feed_genders.items()|list|tojson }};
 let PRESETS={};
+let PRESET_AVATARS={};
 let TRAFFIK_MEMBERS=[];
 let PRESET_ALIASES={{ preset_aliases|tojson }};
 function presetWorker(name){
@@ -5785,9 +5884,70 @@ function logSavedAccount(account){
     +(account.city?' · '+account.city:''));
 }
 
+function pickPresetAvatar(name, event){
+  if(!name) return;
+  if(event && event.shiftKey){
+    fetch('/api/preset-avatars',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,image:''})})
+      .then(()=>{delete PRESET_AVATARS[name];renderPresets();});
+    return;
+  }
+  const input=document.createElement('input');
+  input.type='file'; input.accept='image/png,image/jpeg,image/webp';
+  input.onchange=()=>{
+    const file=input.files&&input.files[0];
+    if(!file) return;
+    const img=new Image();
+    const url=URL.createObjectURL(file);
+    img.onload=async()=>{
+      URL.revokeObjectURL(url);
+      const size=128, canvas=document.createElement('canvas');
+      canvas.width=canvas.height=size;
+      const side=Math.min(img.width,img.height);
+      canvas.getContext('2d').drawImage(img,(img.width-side)/2,(img.height-side)/2,side,side,0,0,size,size);
+      let image=canvas.toDataURL('image/webp',0.86);
+      if(!image.startsWith('data:image/webp')) image=canvas.toDataURL('image/jpeg',0.86);
+      try{
+        const response=await fetch('/api/preset-avatars',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,image})});
+        const data=await response.json();
+        if(!response.ok||!data.ok) throw new Error(data.error||'Не удалось сохранить аватарку.');
+        PRESET_AVATARS[name]=image; renderPresets();
+      }catch(error){ logMsg(error.message); }
+    };
+    img.onerror=()=>{URL.revokeObjectURL(url);logMsg('Не удалось открыть картинку.');};
+    img.src=url;
+  };
+  input.click();
+}
+
+async function previewPresetBroadcast(button){
+  const preset=OPEN_PRESET;
+  if(!preset) return;
+  const line=document.getElementById('broadcastStatusLine');
+  button.disabled=true; button.textContent='Считаю…'; if(line) line.textContent='';
+  try{
+    const response=await fetch('/api/presets/broadcast-preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset})});
+    const data=await response.json();
+    if(!response.ok||!data.ok) throw new Error(data.error||'Не удалось посчитать.');
+    const parts=data.accounts.map(a=>'№'+a.number+': '+(a.error?'ошибка':a.free)).join(' · ');
+    const text='Рассылка сейчас достанется '+data.free+' чел. (мэтчей без переписки: '+data.total+') · '+parts;
+    if(line) line.textContent=text;
+    logMsg('['+preset+'] '+text);
+    data.accounts.filter(a=>a.error).forEach(a=>logMsg('['+preset+'] №'+a.number+': '+a.error));
+  }catch(error){
+    if(line) line.textContent=error.message;
+    logMsg('['+preset+'] '+error.message);
+  }finally{
+    button.disabled=false; button.textContent='Сколько напишу сейчас';
+  }
+}
+
 function loadPresets(){
-  fetch('/api/presets').then(r=>r.json()).then(data=>{
+  Promise.all([
+    fetch('/api/presets').then(r=>r.json()),
+    fetch('/api/preset-avatars').then(r=>r.ok?r.json():{}).catch(()=>({}))
+  ]).then(([data,avatars])=>{
     PRESETS=data||{};
+    PRESET_AVATARS=avatars||{};
     return loadAccountsCache(renderPresets);
   }).catch(error=>logMsg(error.message));
 }
@@ -5876,9 +6036,12 @@ function renderPresets(){
     const cnt=accountsForPreset(name).length;
     const cls=OPEN_PRESET===name?'border-color:var(--quiet)':'';
     const member=TRAFFIK_MEMBERS.find(item=>item.name===name);
-    html+='<div class="acct-card" style="cursor:pointer;'+cls+'" onclick="openPreset(\''+esc(name)+'\')">'
-      +'<div class="info"><b>'+esc(member?member.emoji+' '+name:name)+'</b>'
-      +'<br><span style="font-size:12px;color:var(--muted)">Анкет: '+cnt+'</span></div>'
+    const avatar=PRESET_AVATARS[name];
+    const face='<span class="preset-avatar" title="Клик — сменить аватарку, Shift+клик — убрать" onclick="event.stopPropagation();pickPresetAvatar(this.closest(\'[data-preset-card]\').dataset.presetCard,event)">'
+      +(avatar?'<img src="'+esc(avatar)+'" alt="">':esc(member?member.emoji:'👤'))+'</span>';
+    html+='<div class="acct-card" data-preset-card="'+esc(name)+'" style="cursor:pointer;'+cls+'" onclick="openPreset(\''+esc(name)+'\')">'
+      +'<div class="info" style="display:flex;align-items:center;gap:12px">'+face+'<div><b>'+esc(name)+'</b>'
+      +'<br><span style="font-size:12px;color:var(--muted)">Анкет: '+cnt+'</span></div></div>'
       +'<div style="display:flex;gap:6px;align-items:center">'
       +(member?'':'<button class="copy-btn" onclick="event.stopPropagation();deletePreset(\''+esc(name)+'\')" style="color:var(--danger);border-color:var(--line)">X</button>')
       +'</div></div>';
@@ -5987,6 +6150,8 @@ function renderPresetDetail(){
   html+='<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
     +'<button type="button" class="go alt" id="broadcastBtn" onclick="startPresetBroadcast()" style="margin-top:0">Рассылка</button>'
     +'<button type="button" class="go danger" id="stopBroadcastBtn" onclick="stopPresetBroadcast()" style="margin-top:0;display:none">Стоп</button>'
+    +'<button type="button" class="copy-btn" onclick="previewPresetBroadcast(this)"'
+    +(accs.length?'':' disabled')+'>Сколько напишу сейчас</button>'
     +'<button type="button" class="copy-btn" onclick="refreshPresetProxies(this)"'
     +(accs.length?'':' disabled')+'>Обновить прокси</button>'
     +'<span class="hint" id="broadcastStatusLine"></span>'
