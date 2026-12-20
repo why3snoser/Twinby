@@ -7312,6 +7312,79 @@ def api_accounts_set_flags(label):
     return jsonify(ok=True)
 
 
+# ---- Связь с TWINBY DOWNLOADER (эмуляторы BlueStacks) ----
+# Включается переменной окружения TWINBY_DOWNLOADER_KEY (не короче 16 символов); без неё эндпоинты отвечают 404.
+# Downloader шлёт ключ в заголовке X-Downloader-Key.
+def _downloader_gate():
+    import hmac
+
+    expected = os.environ.get("TWINBY_DOWNLOADER_KEY", "").strip()
+    if len(expected) < 16:
+        return jsonify(ok=False, error="Связь с downloader не включена."), 404
+    given = request.headers.get("X-Downloader-Key", "")
+    if not hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8")):
+        return jsonify(ok=False, error="Неверный ключ."), 401
+    return None
+
+
+def _phone_digits(value: object) -> str:
+    return re.sub(r"\D", "", value) if isinstance(value, str) else ""
+
+
+@app.route("/api/downloader/pending", methods=["GET"])
+def api_downloader_pending():
+    """Анкеты без верификации с номером и паролем VK — их downloader раздаёт новым эмуляторам."""
+    denied = _downloader_gate()
+    if denied is not None:
+        return denied
+    rows = []
+    with ACCOUNTS_LOCK:
+        items = [(label, account.copy()) for label, account in ACCOUNTS.items()]
+    for label, account in items:
+        phone, password = _phone_digits(account.get("vk_id")), account.get("vk_pass")
+        if (account.get("verified") or account.get("dead") or _account_is_blocked(account)
+                or len(phone) < 8 or not isinstance(password, str) or not password):
+            continue
+        birthday = profile_birthday(account.get("profile_birthday"))
+        age = 0
+        if birthday:
+            born, today = datetime.fromisoformat(birthday).date(), datetime.now().date()
+            age = today.year - born.year - ((today.month, today.day) < (born.month, born.day))
+        rows.append({"label": label, "phone": phone, "password": password,
+                     "preset": str(account.get("preset") or ""),
+                     "name": account.get("profile_name") or account.get("name") or "",
+                     "age": age if 18 <= age <= 80 else 0})
+    return jsonify(ok=True, accounts=rows)
+
+
+@app.route("/api/downloader/verified", methods=["POST"])
+def api_downloader_verified():
+    """Downloader сообщает, что на эмуляторе верификация этого номера пройдена."""
+    denied = _downloader_gate()
+    if denied is not None:
+        return denied
+    data = request.get_json(silent=True)
+    phones = data.get("phones") if isinstance(data, dict) else None
+    if isinstance(data, dict) and isinstance(data.get("phone"), str):
+        phones = [data["phone"]]
+    wanted = {_phone_digits(item) for item in phones} if isinstance(phones, list) else set()
+    wanted.discard("")
+    if not wanted or len(wanted) > 200:
+        return jsonify(ok=False, error="Укажи номер или список номеров."), 400
+    with ACCOUNTS_LOCK:
+        matched = [label for label, account in ACCOUNTS.items() if _phone_digits(account.get("vk_id")) in wanted]
+        updated = {label: {**ACCOUNTS[label], "verified": True} for label in matched}
+        if updated:
+            try:
+                _save_accounts({**ACCOUNTS, **updated})
+            except OSError:
+                return jsonify(ok=False, error="Не удалось сохранить статус анкет."), 500
+            for label in updated:
+                ACCOUNTS[label]["verified"] = True
+    found = {_phone_digits(ACCOUNTS[label].get("vk_id")) for label in matched}
+    return jsonify(ok=True, updated=len(matched), unknown=sorted(wanted - found))
+
+
 @app.route("/api/accounts/onboarding-status", methods=["POST"])
 def api_accounts_check_onboarding():
     """Сверяет локальный статус онбординга с профилем в Twinby."""
