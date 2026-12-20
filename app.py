@@ -4273,7 +4273,52 @@ def _randomize_profile_settings(settings: dict, gender: str, tee) -> dict:
     return profile
 
 
+_TRANSIENT_MARKERS = ("timed out", "timeout", "disconnected", "proxyerror", "unexpected_eof", "eof occurred",
+                      "connection reset", "connecterror", "502", "503", "504", "истекло время",
+                      "результат последнего шага неизвестен", "сетевая ошибка", "429", "too many")
+
+
+def _is_transient_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(marker in low for marker in _TRANSIENT_MARKERS)
+
+
+ONBOARDING_ATTEMPTS = 3
+
+
 def _run_full_onboarding(c, settings: dict, tee, *, preset: str, label: str, feed_filter: dict) -> dict:
+    """Полный онбординг с повтором при таймаутах/сетевых сбоях прокси (до ONBOARDING_ATTEMPTS раз).
+    Если все попытки упали, спрашивает у Twinby реальный статус: onboardingCompleted=true → считаем пройденным."""
+    last_error = ""
+    for attempt in range(1, ONBOARDING_ATTEMPTS + 1):
+        try:
+            res = _run_full_onboarding_once(c, settings, tee, preset=preset, label=label, feed_filter=feed_filter)
+        except _AccountBlockedError:
+            raise
+        except Exception as exc:
+            res, last_error = None, str(exc)
+        else:
+            if res.get("ok"):
+                return res
+            last_error = str(res.get("error") or "")
+        if not _is_transient_text(last_error):
+            if res is not None:
+                return res
+            raise RuntimeError(last_error)
+        if attempt < ONBOARDING_ATTEMPTS:
+            tee(f"  онбординг: сбой сети/таймаут ({last_error[:120]}), повтор {attempt + 1}/{ONBOARDING_ATTEMPTS}")
+            time.sleep(4 * attempt)
+    try:
+        profile = c.call("GET", tw.API["me"])
+        if isinstance(profile, dict) and profile.get("onboardingCompleted") is True:
+            tee("  онбординг: Twinby подтвердил onboardingCompleted=true, считаю пройденным")
+            return {"ok": True, "video_verified": False, "city": None, "birthday": None}
+    except Exception:
+        pass
+    return {"ok": False, "error": last_error or "Онбординг не завершился."}
+
+
+def _run_full_onboarding_once(c, settings: dict, tee, *, preset: str, label: str, feed_filter: dict) -> dict:
     """Полная регистрация анкеты (как раньше делала вкладка «Онбординг»),
     но данные берутся из Settings (одинаковые для всех анкет пресета), фото —
     случайное из пула с ретраями, видео-верификация — тоже из пула, до 3
@@ -6500,10 +6545,18 @@ def api_bulk_register():
         if known is None:
             proxy = _get_next_proxy()  # закрепляется за аккаунтом навсегда
 
-            r = _register_vk_token(token, proxy=proxy)
+            for attempt in range(1, 4):
+                r = _register_vk_token(token, proxy=proxy)
+                err = str(r.get("error") or "")
+                busy = _is_transient_text(err) or any(w in err.lower() for w in ("занят", "busy", "conflict", " 409", " 423"))
+                if r.get("ok") or not busy or attempt == 3:
+                    break
+                time.sleep(4 * attempt)
+                proxy = _get_next_proxy() or proxy
             if not r.get("ok"):
                 entry["error"] = r.get("error")
-                entry["used"] = True  # плохой/протухший токен — больше не пробуем его повторно
+                if not busy:
+                    entry["used"] = True  # плохой/протухший токен — больше не пробуем его повторно
                 results.append({"ok": False, "error": r.get("error"), "token": token[:24] + "..."})
                 continue
             known = _find_saved_account(user_id=r.get("user_id"))
