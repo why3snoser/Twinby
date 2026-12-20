@@ -1050,7 +1050,8 @@ VK_POOL_FILE = DATA_DIR / "vk_pool.json"
 
 FEED_GENDERS = {"n": "Мужчины и женщины", "f": "Только женщины", "m": "Только мужчины"}
 SETTING_TEXT_FIELDS = ("name", "birthday", "gender", "filter_gender", "target_id", "interview_id", "about", "height",
-                      "city_id", "city_name", "religion_id", "education", "children", "alcohol", "smoking")
+                      "city_id", "city_name", "religion_id", "education", "children", "alcohol", "smoking",
+                      "age_min", "age_max", "height_min", "height_max")
 
 def _load_onboarding_settings() -> dict:
     try:
@@ -3753,12 +3754,49 @@ document.addEventListener('DOMContentLoaded',()=>{loadPhotoPool();loadVideoPool(
     <div class="chips" id="settingsLangs">{% for lid,lname in languages %}<label class="chip" data-n="{{ lname|lower }}"><input type="checkbox" name="language" value="{{ lid }}" {{ 'checked' if lid in f.language }}><span>{{ lname }}</span></label>{% endfor %}</div>
     <label class="l">Интересы <span class="hint">(максимум 5)</span></label><div id="settingsInterests">{% for group,items in groups.items() %}<h4>{{ group }}</h4><div class="chips">{% for iid,iname in items %}<label class="chip"><input type="checkbox" name="interest" value="{{ iid }}" {{ 'checked' if iid in f.interest }}><span>{{ iname }}</span></label>{% endfor %}</div>{% endfor %}</div>
   </fieldset>
+  <fieldset><legend>Случайный профиль для каждой анкеты</legend>
+    <p class="hint">Для каждой новой анкеты значения выбираются заново. Пустые поля «от — до» значат: брать обычное значение из блока «Основное» выше.</p>
+    <label class="l">Возраст, лет (от — до). Число и месяц рождения у каждой анкеты случайные, но возраст всегда целый и в этих пределах</label>
+    <div class="rangepair" data-lo="18" data-hi="60" style="max-width:420px">
+      <div style="display:flex;gap:8px;align-items:center">
+        <input type="number" name="age_min" min="18" max="99" value="{{ f.age_min }}" style="max-width:90px"><span>—</span>
+        <input type="number" name="age_max" min="18" max="99" value="{{ f.age_max }}" style="max-width:90px">
+      </div>
+      <input type="range" class="rp-lo" step="1" style="width:100%"><input type="range" class="rp-hi" step="1" style="width:100%">
+    </div>
+    <label class="l">Рост, см (от — до)</label>
+    <div class="rangepair" data-lo="140" data-hi="220" style="max-width:420px">
+      <div style="display:flex;gap:8px;align-items:center">
+        <input type="number" name="height_min" min="{{ hmin }}" max="{{ hmax }}" value="{{ f.height_min }}" style="max-width:90px"><span>—</span>
+        <input type="number" name="height_max" min="{{ hmin }}" max="{{ hmax }}" value="{{ f.height_max }}" style="max-width:90px">
+      </div>
+      <input type="range" class="rp-lo" step="1" style="width:100%"><input type="range" class="rp-hi" step="1" style="width:100%">
+    </div>
+    <label class="l"><input type="checkbox" name="random_profile" value="1" {{ 'checked' if f.random_profile }}> Случайные интересы, религия, языки, дети, алкоголь и курение для каждой анкеты</label>
+    <p class="hint">Интересы: 5 случайных из набора по полу (мужской: спортзал, бокс, бег, рыбалка, путешествия, видеоигры…; женский: макияж, музыка, пилатес, йога, танцы…). Религия: Православие или Атеизм. Языки: всегда Русский, иногда плюс 1–2 из английского, французского, испанского. Дети: «Нет» или «Нет, но хотелось бы». Алкоголь и курение: «Резко негативно» или «Нейтрально». Образование берётся из настроек выше. При включённой галочке выбранные выше религия, языки, интересы, дети, алкоголь и курение не используются.</p>
+  </fieldset>
   <fieldset><legend>Дополнительно</legend>
     <label class="l"><input type="checkbox" name="zodiac_touch" value="1" {{ 'checked' if f.zodiac_touch }}> Отправлять настройку знака зодиака</label>
     <label class="l"><input type="checkbox" name="zodiac" value="1" {{ 'checked' if f.zodiac }}> Показывать знак зодиака</label>
   </fieldset>
   <button class="go" type="submit">Сохранить настройки</button>
 </form>
+<script>
+document.querySelectorAll('.rangepair').forEach(function(box){
+  var nums=box.querySelectorAll('input[type=number]'), lo=box.querySelector('.rp-lo'), hi=box.querySelector('.rp-hi');
+  var min=+box.dataset.lo, max=+box.dataset.hi;
+  [lo,hi].forEach(function(r){r.min=min;r.max=max;});
+  function sync(){ lo.value=nums[0].value||min; hi.value=nums[1].value||max; }
+  function fix(changed){
+    var a=nums[0].value===''?null:+nums[0].value, b=nums[1].value===''?null:+nums[1].value;
+    if(a!==null&&b!==null&&a>b){ if(changed===0) nums[1].value=a; else nums[0].value=b; }
+  }
+  lo.addEventListener('input',function(){nums[0].value=lo.value;fix(0);sync();});
+  hi.addEventListener('input',function(){nums[1].value=hi.value;fix(1);sync();});
+  nums.forEach(function(n,i){n.addEventListener('input',function(){fix(i);sync();});});
+  sync();
+});
+</script>
 <script>document.getElementById('settingsLangFilter').addEventListener('input',e=>{const q=e.target.value.trim().toLowerCase();document.querySelectorAll('#settingsLangs .chip').forEach(x=>x.style.display=x.dataset.n.includes(q)?'':'none')})</script>
 <script>
 (function(){
@@ -3811,7 +3849,8 @@ DEFAULTS = dict(token="", profile_only=False, name="", birthday="", gender="m",
                 about="", height="", city_id="", city_name="", latitude="", longitude="", religion_id="",
                 education="", children="", alcohol="", smoking="",
                 language=[], interest=[], cities=[], zodiac=True, zodiac_touch=False, dry_run=False,
-                action_user_id="", fetch_count=10, filter_gender="", banwords=[], extra_photo_count=0)
+                action_user_id="", fetch_count=10, filter_gender="", banwords=[], extra_photo_count=0,
+                age_min="", age_max="", height_min="", height_max="", random_profile=False)
 
 
 def _default_feed_filter(settings: dict) -> dict:
@@ -4129,6 +4168,111 @@ class _DictForm:
         return v if isinstance(v, list) else []
 
 
+# Случайный профиль для каждой новой анкеты. Названия берутся из списков сайта выше (INTEREST_GROUPS,
+# RELIGIONS, LANGUAGES), id подставляются по названию; число-коды детей/алкоголя/курения — из CHILDREN/HABIT.
+RANDOM_PROFILE_INTERESTS = {
+    "m": ("Спортзал", "Боевые искусства", "Бокс", "Бег", "Рыбалка", "Путешествия", "Видеоигры", "Футбол",
+          "Баскетбол", "Хоккей", "Плавание", "Велоспорт", "Автомобили и мотоциклы", "Настольные игры", "Кино",
+          "Музыка", "Технологии", "Программирование", "Инвестиции", "Шахматы", "Хайкинг", "Сноуборд", "Лыжи",
+          "Теннис", "Бильярд", "Сериалы", "Чтение", "Концерты", "Нейросети", "Рок-музыка", "Суши и роллы",
+          "Кофейный эксперт", "Тур по барам", "Прогулки с собаками", "Трейдинг"),
+    "f": ("Макияж", "Музыка", "Пилатес", "Йога", "Танцы", "Стретчинг", "Путешествия", "Фотография", "Мода",
+          "Кино", "Сериалы", "Чтение", "Живопись", "Пение", "Прогулки с собаками", "Любитель кошек",
+          "Приготовление блюд", "Любитель сладкого", "Кофейный эксперт", "Концерты", "Выставки", "Психология",
+          "Астрология", "Караоке", "Поп-музыка", "Дизайн интерьеров", "Флористика", "Посещение музеев", "Театр",
+          "Изучение языков", "Медитация", "Плавание", "Выращивание растений", "Литература", "Рукоделие"),
+}
+RANDOM_PROFILE_INTEREST_COUNT = 5
+RANDOM_PROFILE_RELIGIONS = ("Православие", "Атеизм")
+RANDOM_PROFILE_EXTRA_LANGUAGES = ("Английский", "Французский", "Испанский")
+RANDOM_PROFILE_CHILDREN = ("0", "1")     # Нет / Нет, но хотелось бы
+RANDOM_PROFILE_ALCOHOL = ("0", "1")      # Резко негативно / Нейтрально
+RANDOM_PROFILE_SMOKING = ("0", "1")      # Резко негативно / Нейтрально
+
+
+def _id_by_name(pairs, name: str) -> str | None:
+    return next((str(item_id) for item_id, item_name in pairs if item_name == name), None)
+
+
+def _all_interest_pairs() -> list:
+    return [(item_id, item_name) for group in INTEREST_GROUPS.values() for item_id, item_name in group]
+
+
+def _setting_int_range(settings: dict, lo_key: str, hi_key: str, lo_limit: int, hi_limit: int):
+    """(от, до) из двух полей настроек; одно пустое поле значит «ровно это число», оба пустых — None."""
+    def parse(key):
+        raw = str(settings.get(key) or "").strip()
+        return max(lo_limit, min(hi_limit, int(raw))) if raw.isdigit() else None
+
+    lo, hi = parse(lo_key), parse(hi_key)
+    if lo is None and hi is None:
+        return None
+    lo = hi if lo is None else lo
+    hi = lo if hi is None else hi
+    return (lo, hi) if lo <= hi else (hi, lo)
+
+
+def _years_before(day, years: int):
+    try:
+        return day.replace(year=day.year - years)
+    except ValueError:               # 29 февраля
+        return day.replace(year=day.year - years, day=28)
+
+
+def _random_birthday_for_age(age_min: int, age_max: int, today=None) -> str:
+    """Случайная дата рождения YYYY-MM-DD, при которой сегодня человеку ровно age лет (age в [age_min, age_max])."""
+    import random
+    from datetime import date as _date
+
+    today = today or _date.today()
+    age = random.randint(age_min, age_max)
+    newest = _years_before(today, age)
+    oldest = _years_before(today, age + 1) + timedelta(days=1)
+    return (oldest + timedelta(days=random.randint(0, (newest - oldest).days))).isoformat()
+
+
+def _randomize_profile_settings(settings: dict, gender: str, tee) -> dict:
+    """Копия настроек со случайными значениями профиля для одной анкеты (рост по диапазону; при галочке
+    «случайный профиль» — интересы по полу, религия, языки, дети, алкоголь, курение)."""
+    import random
+
+    profile = dict(settings)
+    notes = []
+    height_range = _setting_int_range(settings, "height_min", "height_max", HEIGHT_MIN, HEIGHT_MAX)
+    if height_range:
+        profile["height"] = str(random.randint(*height_range))
+        notes.append(f"рост {profile['height']}")
+    if settings.get("random_profile"):
+        religion = random.choice(RANDOM_PROFILE_RELIGIONS)
+        religion_id = _id_by_name(RELIGIONS, religion)
+        if religion_id:
+            profile["religion_id"] = religion_id
+            notes.append(f"религия {religion}")
+
+        russian_id = _id_by_name(LANGUAGES, "Русский")
+        if russian_id:
+            roll = random.random()
+            extra = 0 if roll < 0.35 else 1 if roll < 0.75 else 2
+            names = ["Русский", *random.sample(RANDOM_PROFILE_EXTRA_LANGUAGES, extra)]
+            profile["language"] = [lang_id for lang_id in (_id_by_name(LANGUAGES, name) for name in names) if lang_id]
+            notes.append("языки " + "+".join(names))
+
+        profile["children"] = random.choice(RANDOM_PROFILE_CHILDREN)
+        profile["alcohol"] = random.choice(RANDOM_PROFILE_ALCOHOL)
+        profile["smoking"] = random.choice(RANDOM_PROFILE_SMOKING)
+
+        pairs = _all_interest_pairs()
+        pool_ids = [interest_id for interest_id in (_id_by_name(pairs, name)
+                    for name in RANDOM_PROFILE_INTERESTS["f" if gender == "f" else "m"]) if interest_id]
+        if pool_ids:
+            chosen = random.sample(pool_ids, min(RANDOM_PROFILE_INTEREST_COUNT, len(pool_ids)))
+            profile["interest"] = chosen
+            notes.append("интересов " + str(len(chosen)))
+    if notes:
+        tee("  случайный профиль: " + ", ".join(notes))
+    return profile
+
+
 def _run_full_onboarding(c, settings: dict, tee, *, preset: str, label: str, feed_filter: dict) -> dict:
     """Полная регистрация анкеты (как раньше делала вкладка «Онбординг»),
     но данные берутся из Settings (одинаковые для всех анкет пресета), фото —
@@ -4139,8 +4283,12 @@ def _run_full_onboarding(c, settings: dict, tee, *, preset: str, label: str, fee
     gender = (settings.get("gender") or "m").strip()
     target_id = (settings.get("target_id") or "").strip()
     interview_id = (settings.get("interview_id") or "").strip()
+    age_range = _setting_int_range(settings, "age_min", "age_max", 18, 99)
+    if age_range:
+        birthday_raw = _random_birthday_for_age(*age_range)
+        tee(f"  дата рождения (случайная в пределах {age_range[0]}–{age_range[1]} лет): {birthday_raw}")
     if not name or not birthday_raw:
-        return {"ok": False, "error": "В Настройках не заданы имя и/или дата рождения."}
+        return {"ok": False, "error": "В Настройках не заданы имя и/или дата рождения (или возраст от/до)."}
     if not target_id or not interview_id:
         return {"ok": False, "error": "В Настройках не заданы target_id/interview_id."}
     try:
@@ -4182,13 +4330,13 @@ def _run_full_onboarding(c, settings: dict, tee, *, preset: str, label: str, fee
     c.call("POST", tw.API["answers"], json={"test": [{"question": q["id"], "answer": 4} for q in qs]})
     _finish_onboarding(c, {**_default_feed_filter(settings), **feed_filter}, tee)
 
-    profile_settings = {**settings, "city_id": ""} if city else settings
+    profile_settings = _randomize_profile_settings({**settings, "city_id": ""} if city else settings, gender, tee)
     fill_profile(c, _DictForm(profile_settings), tee)
 
     video_ok = _try_random_video(c, tee, max_attempts=3)
     tee("  видео-верификация: " + ("пройдена" if video_ok else "не пройдена/пропущена (не критично)"))
 
-    return {"ok": True, "video_verified": video_ok, "city": city}
+    return {"ok": True, "video_verified": video_ok, "city": city, "birthday": birthday_raw}
 
 
 def _finish_onboarding(c, filter_body: dict, tee) -> None:
@@ -6412,7 +6560,7 @@ def api_bulk_register():
         ACCOUNTS[label]["video_verified"] = video_ok
         if onboard_ok:
             ACCOUNTS[label]["profile_name"] = _profile_name(settings.get("name"))
-            ACCOUNTS[label]["profile_birthday"] = profile_birthday(settings.get("birthday"))
+            ACCOUNTS[label]["profile_birthday"] = profile_birthday(res.get("birthday") or settings.get("birthday"))
         city_name = city_name or ACCOUNTS[label].get("city")
         if city_name:
             ACCOUNTS[label]["city"] = city_name
@@ -6514,10 +6662,11 @@ def settings_page():
         f["interest"] = request.form.getlist("interest")
         f["zodiac"] = bool(request.form.get("zodiac"))
         f["zodiac_touch"] = bool(request.form.get("zodiac_touch"))
+        f["random_profile"] = bool(request.form.get("random_profile"))
         if f["filter_gender"] in FEED_GENDERS:
             # banwords сюда не входят в SETTING_TEXT_FIELDS/форму — берём текущее сохранённое
             # значение из f, иначе эта полная перезапись файла стёрла бы список бановорд.
-            _save_onboarding_settings({key: f[key] for key in (*SETTING_TEXT_FIELDS, "language", "interest", "cities", "zodiac", "zodiac_touch", "banwords", "extra_photo_count")})
+            _save_onboarding_settings({key: f[key] for key in (*SETTING_TEXT_FIELDS, "language", "interest", "cities", "zodiac", "zodiac_touch", "banwords", "extra_photo_count", "random_profile")})
             saved = True
         else:
             error = "Выбери, кого искать."
@@ -7340,7 +7489,8 @@ def _redo_onboarding_worker(label: str, job: dict) -> None:
         onboard_error = "" if onboard_ok else (result.get("error") or "Онбординг не завершился.")
         video_ok = bool(result.get("video_verified"))
         city_name = result.get("city")
-        _store_redo_result(label, onboard_ok, onboard_error, video_ok, city_name, settings)
+        _store_redo_result(label, onboard_ok, onboard_error, video_ok, city_name,
+                           {**settings, "birthday": result.get("birthday") or settings.get("birthday")})
         job["onboarded"] = onboard_ok
         job["error"] = onboard_error
         job["video_verified"] = video_ok
