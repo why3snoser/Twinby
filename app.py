@@ -7557,27 +7557,42 @@ def api_downloader_pending():
         return denied
     rows = []
     stats = {"total": 0, "unverified": 0, "no_vk_login": 0}
+
+    def canonical(name: object) -> str:
+        return (_preset_worker_name(name) or name) if isinstance(name, str) and name else ""
+
+    preset_stats = {}
+    for member in TRAFFIK_ROSTER.view().get("members", []):
+        preset_stats.setdefault(member["name"], {"name": member["name"], "unverified": 0, "ready": 0, "total": 0})
+    for saved_name in _load_presets():
+        preset_stats.setdefault(canonical(saved_name), {"name": canonical(saved_name), "unverified": 0, "ready": 0, "total": 0})
     with ACCOUNTS_LOCK:
         items = [(label, account.copy()) for label, account in ACCOUNTS.items()]
     for label, account in items:
         phone, password = _phone_digits(account.get("vk_id")), account.get("vk_pass")
         stats["total"] += 1
+        group = canonical(account.get("preset"))
+        entry = preset_stats.setdefault(group or "—", {"name": group or "—", "unverified": 0, "ready": 0, "total": 0})
+        entry["total"] += 1
         if account.get("verified") or account.get("dead") or _account_is_blocked(account):
             continue
         stats["unverified"] += 1
+        entry["unverified"] += 1
         if len(phone) < 8 or not isinstance(password, str) or not password:
             stats["no_vk_login"] += 1
             continue
+        entry["ready"] += 1
         birthday = profile_birthday(account.get("profile_birthday"))
         age = 0
         if birthday:
             born, today = datetime.fromisoformat(birthday).date(), datetime.now().date()
             age = today.year - born.year - ((today.month, today.day) < (born.month, born.day))
         rows.append({"label": label, "phone": phone, "password": password,
-                     "preset": str(account.get("preset") or ""),
+                     "preset": group or "—",
                      "name": account.get("profile_name") or account.get("name") or "",
                      "age": age if 18 <= age <= 80 else 0})
-    return jsonify(ok=True, accounts=rows, stats=stats)
+    presets = sorted(preset_stats.values(), key=lambda item: (-item["ready"], item["name"].casefold()))
+    return jsonify(ok=True, accounts=rows, stats=stats, presets=presets)
 
 
 @app.route("/api/downloader/verified", methods=["POST"])
