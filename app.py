@@ -3389,6 +3389,7 @@ PAGE_SETTINGS = r"""
     <label class="l">Продавался мной <select id="gv_was_on_sale"><option value="">неважно</option><option value="0">нет</option><option value="1">да</option></select></label>
     <label class="l">Продавался раз от <input type="number" id="gv_sold_from" min="0"></label>
     <label class="l">Продавался раз до <input type="number" id="gv_sold_to" min="0"></label>
+    <label class="l">Вход в веб <select id="gv_login_type"><option value="">любой</option><option value="password_token">по паролю и токену</option><option value="token">по токену</option><option value="password">по паролю</option><option value="cookies">по кукам</option></select></label>
     <label class="l">Сортировка <select id="gv_sort"><option value="cheap">дешевле</option><option value="expensive">дороже</option><option value="new">новее</option><option value="old">старее</option></select></label>
     <label class="l">Штук за одну покупку <input type="number" id="gv_batch_size" min="1" max="100"></label>
     <label class="l">Лимит трат за сутки, ₽ <input type="number" id="gv_daily_cap" min="0"></label>
@@ -3435,6 +3436,7 @@ PAGE_SETTINGS = r"""
     TRI.forEach(function(k){$('gv_'+k).value=(c[k]===null||c[k]===undefined)?'':(c[k]?'1':'0');});
     NUM.forEach(function(k){$('gv_'+k).value=(c[k]===null||c[k]===undefined)?'':c[k];});
     CHK.forEach(function(k){$('gv_'+k).checked=!!c[k];});
+    $('gv_login_type').value=(c.login_types&&c.login_types[0])||'';
     SEL.concat(TXT).forEach(function(k){var v=c[k]; $('gv_'+k).value=Array.isArray(v)?v.join(', '):(v||'');});
   }
   function read(){
@@ -3442,6 +3444,7 @@ PAGE_SETTINGS = r"""
     TRI.forEach(function(k){var v=$('gv_'+k).value; c[k]=v===''?null:v==='1';});
     NUM.forEach(function(k){var v=$('gv_'+k).value; c[k]=v===''?null:Number(v);});
     CHK.forEach(function(k){c[k]=$('gv_'+k).checked;});
+    c.login_types=$('gv_login_type').value?[$('gv_login_type').value]:[];
     SEL.concat(TXT).forEach(function(k){c[k]=$('gv_'+k).value;});
     return c;
   }
