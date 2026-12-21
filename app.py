@@ -3348,16 +3348,13 @@ PAGE_SETTINGS = r"""
 
 <fieldset>
   <legend>VK аккаунты (пул для регистрации)</legend>
-  <p class="hint">Формат — одна строка на аккаунт: <b>id:pass:token</b> (id и пароль пока не используются,
-    регистрация идёт по готовому VK access token; формат на будущее, если добавим вход по логину+паролю).
-    Можно вставлять и просто токен без id/pass.</p>
   {% if vk_added is not none %}<p class="ok">Добавлено новых аккаунтов в пул: {{ vk_added }}.</p>{% endif %}
   {% if vk_existing %}<p class="hint">Уже сохранены в исходных пресетах: {{ vk_existing }}.</p>{% endif %}
   {% if vk_cleared %}<p class="ok">Пул очищен, удалено токенов: {{ vk_cleared }}.</p>{% endif %}
   <p class="hint">В пуле сейчас: {{ vk_stats.total }} всего · {{ vk_stats.available }} доступно ·
     {{ vk_stats.used }} использовано.</p>
   <form method="post" action="/settings/vk-pool">
-    <textarea name="vk_tokens_bulk" placeholder="Введите VK-аккаунты"></textarea>
+    <textarea name="vk_tokens_bulk"></textarea>
     <button class="go" type="submit">Добавить VK аккаунты</button>
   </form>
   <form method="post" action="/settings/vk-pool/clear" style="margin-top:10px" onsubmit="return confirm('Удалить ВСЕ VK-токены из пула (включая уже использованные)? Отменить нельзя.');">
@@ -3515,14 +3512,11 @@ PAGE_SETTINGS = r"""
 
 <fieldset id="proxy-pool">
   <legend>Прокси</legend>
-  <p class="hint">Формат — одна строка: <b>ip:port:user:pass</b>. При регистрации анкеты софт берёт
-    следующий прокси из пула по кругу и закрепляет его за аккаунтом навсегда — все дальнейшие
-    действия (свайпы/лайки/профиль) идут через тот же прокси.</p>
   {% if proxy_added is not none %}<p class="ok">Добавлено новых прокси: {{ proxy_added }}.</p>{% endif %}
   {% if proxy_cleared %}<p class="ok">Пул прокси очищен.</p>{% endif %}
   <p class="hint">В пуле прокси сейчас: {{ proxy_stats.total }}.</p>
   <form method="post" action="/settings/proxy-pool">
-    <textarea name="proxies_bulk" placeholder="Введите прокси"></textarea>
+    <textarea name="proxies_bulk"></textarea>
     <button class="go" type="submit">Добавить прокси</button>
   </form>
   <form method="post" action="/settings/proxy-pool/clear" style="margin-top:10px" onsubmit="return confirm('Очистить весь пул прокси?');">
@@ -3532,15 +3526,9 @@ PAGE_SETTINGS = r"""
 
 <fieldset id="banwords">
   <legend>Бановорды</legend>
-  <p class="hint">Один общий список на все анкеты и пресеты. Формат — одно слово/фраза на строку
-    (без учёта регистра, проверяется вхождение подстроки). Пока у анкеты запущена рассылка, софт на
-    каждом опросе чатов (раз в ~20 сек, тот же цикл, что уже опрашивает чаты для рассылки) проверяет
-    последнее входящее сообщение каждого чата; при совпадении чат сразу удаляется
-    (DELETE /api/chats/chat/&lt;id&gt;/).</p>
-  <p class="hint">Новые слова дописываются к списку, повторы (без учёта регистра) пропускаются.</p>
   {% if bw_msg %}<p class="ok">{{ bw_msg }}</p>{% endif %}
   <form method="post" action="/settings/banwords">
-    <textarea name="banwords_bulk" placeholder="например:&#10;скам&#10;переводи деньги"></textarea>
+    <textarea name="banwords_bulk"></textarea>
     <button class="go" type="submit">Добавить бановорды</button>
   </form>
   {% if f.banwords %}
@@ -3967,6 +3955,35 @@ document.querySelectorAll('.rangepair').forEach(function(box){
   refresh();
 })();
 </script>
+<style>
+fieldset.fold>legend{cursor:pointer;user-select:none}
+fieldset.fold>legend::before{content:"▸";display:inline-block;width:1.1em;transition:transform .15s}
+fieldset.fold.open>legend::before{transform:rotate(90deg)}
+fieldset.fold:not(.open)>*:not(legend){display:none!important}
+</style>
+<script>
+(function(){
+  var KEY='settingsOpenTabs', OPEN_BY_DEFAULT=['govnoBox'];
+  var state={};
+  try{state=JSON.parse(localStorage.getItem(KEY)||'{}')||{};}catch(e){}
+  var boxes=[].slice.call(document.querySelectorAll('fieldset')).filter(function(f){
+    return !f.closest('form[action="/settings"]') && f.querySelector(':scope>legend');
+  });
+  boxes.forEach(function(f,idx){
+    var legend=f.querySelector(':scope>legend');
+    var id=f.id||('tab:'+legend.textContent.trim());
+    var open=(id in state)?state[id]:OPEN_BY_DEFAULT.indexOf(f.id)>=0;
+    f.classList.add('fold');
+    if(open) f.classList.add('open');
+    legend.addEventListener('click',function(){
+      var now=f.classList.toggle('open');
+      state[id]=now;
+      try{localStorage.setItem(KEY,JSON.stringify(state));}catch(e){}
+    });
+  });
+})();
+</script>
+
 """
 
 PAGE_ACCOUNTS = """
@@ -4135,7 +4152,7 @@ def _list_video_pool() -> list[str]:
     return sorted(p.name for p in VIDEO_POOL_DIR.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTS)
 
 
-def _try_random_photo(c, tee) -> bool:
+def _try_random_photo(c, tee) -> str:
     """Случайно берёт фото из пула (Настройки); если сервер отклоняет ("Bad
     photo", 403 -> RuntimeError из WebClient.call) — пробует следующее
     случайное, пока не найдёт подходящее или не исчерпает пул."""
@@ -4159,11 +4176,11 @@ def _try_random_photo(c, tee) -> bool:
             c.call("POST", tw.API["photo"], data={"order": PHOTO_ORDER},
                    files={"file": (fname, data, mime)})
             tee(f"  фото принято: {fname}")
-            return True
+            return fname
         except RuntimeError as e:
             tee(f"  фото отклонено ({fname}): {e}")
             continue
-    return False
+    return ""
 
 
 def _list_extra_photo_pool() -> list[str]:
@@ -4180,7 +4197,20 @@ def _extra_photo_count(settings: dict) -> int:
     return max(0, min(EXTRA_PHOTO_MAX, count))
 
 
-def _upload_extra_photos(c, settings: dict, tee) -> int:
+def _photo_dup_key(name: str) -> str:
+    """Имя файла без регистра и без служебного префикса «8hex_», который ставится при коллизии имён."""
+    return re.sub(r"^[0-9a-f]{8}_", "", name.lower())
+
+
+def _photo_sha1(path: Path) -> str:
+    import hashlib
+    try:
+        return hashlib.sha1(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _upload_extra_photos(c, settings: dict, tee, main_photo: str = "") -> int:
     """После главного фото ставит в анкету extra_photo_count РАЗНЫХ случайных фото из пула доп. фото.
     Отклонённое сервером («Bad photo») пропускается и берётся следующее случайное. Если подходящих
     не хватило — анкета остаётся с тем, что приняли (регистрация из-за этого не падает)."""
@@ -4192,6 +4222,17 @@ def _upload_extra_photos(c, settings: dict, tee) -> int:
     if not files:
         tee("  пул доп. фото пуст — доп. фото не добавлены")
         return 0
+    if main_photo:
+        main_key = _photo_dup_key(main_photo)
+        main_sha = _photo_sha1(PHOTO_POOL_DIR / main_photo)
+        kept = [f for f in files if _photo_dup_key(f) != main_key
+                and not (main_sha and _photo_sha1(EXTRA_PHOTO_POOL_DIR / f) == main_sha)]
+        if len(kept) != len(files):
+            tee(f"  из доп. пула исключено совпадающих с главным фото: {len(files) - len(kept)}")
+        files = kept
+        if not files:
+            tee("  в доп. пуле остались только копии главного фото — доп. фото не добавлены")
+            return 0
     random.shuffle(files)
     accepted = 0
     for fname in files:
@@ -4514,10 +4555,11 @@ def _run_full_onboarding_once(c, settings: dict, tee, *, preset: str, label: str
 
     city = _set_onboarding_city(c, settings, preset, label, tee)
 
-    if not _try_random_photo(c, tee):
+    main_photo = _try_random_photo(c, tee)
+    if not main_photo:
         return {"ok": False, "error": "Ни одно фото из пула не было принято сервером (или пул пуст)."}
     try:
-        _upload_extra_photos(c, settings, tee)
+        _upload_extra_photos(c, settings, tee, main_photo)
     except (PresetRequestStopped, _AccountBlockedError):
         raise
     except Exception as e:
