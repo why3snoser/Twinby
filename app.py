@@ -7104,6 +7104,9 @@ def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: di
                 })
                 say(("✅ " if onboard_ok else "⚠️ ") + f"{label} — {_account_display_name(ACCOUNTS[label])}"
                     + (f" · онбординг не прошёл: {onboard_error}" if not onboard_ok else " · онбординг пройден"))
+                if not onboard_ok:
+                    for ln in log_lines[-8:]:
+                        say("    " + str(ln).strip())
 
                 _save_accounts(ACCOUNTS)
                 _save_vk_pool(VK_POOL)
