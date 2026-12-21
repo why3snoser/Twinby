@@ -3956,9 +3956,12 @@ document.querySelectorAll('.rangepair').forEach(function(box){
 })();
 </script>
 <style>
-fieldset.fold>legend{cursor:pointer;user-select:none}
-fieldset.fold>legend::before{content:"▸";display:inline-block;width:1.1em;transition:transform .15s}
+fieldset.fold{padding:0 16px;overflow:hidden}
+fieldset.fold.open{padding-bottom:16px}
+fieldset.fold>legend{float:left;box-sizing:border-box;width:calc(100% + 32px);margin:0 -16px;padding:15px 16px;cursor:pointer;user-select:none;display:flex;align-items:center;gap:8px}
+fieldset.fold>legend::before{content:"▸";display:inline-block;width:1em;transition:transform .15s}
 fieldset.fold.open>legend::before{transform:rotate(90deg)}
+fieldset.fold>legend+*{clear:both}
 fieldset.fold:not(.open)>*:not(legend){display:none!important}
 </style>
 <script>
