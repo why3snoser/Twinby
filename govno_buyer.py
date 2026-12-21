@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from collections import deque
@@ -474,6 +475,7 @@ class Buyer:
         cfg = self.config()
         client = self._client()
         try:
+            self.reconcile(client)
             ids = resolve_country_ids(client, cfg)
             flt = build_filter(cfg, ids, resolve_mobile_country_ids(client, cfg))
             balance = client.balance()
@@ -501,6 +503,7 @@ class Buyer:
         self.running = True
         client = self._client()
         try:
+            self.reconcile(client)
             ids = resolve_country_ids(client, cfg)
             flt = build_filter(cfg, ids, resolve_mobile_country_ids(client, cfg))
             balance = client.balance()
@@ -556,6 +559,21 @@ class Buyer:
             self.running = False
             self._run_lock.release()
 
+    @staticmethod
+    def _bought_count(info: dict) -> int | None:
+        match = re.match(r"\s*(\d+)", str(info.get("accounts_count") if isinstance(info, dict) else ""))
+        return int(match.group(1)) if match else None
+
+    def reconcile(self, client: Client) -> None:
+        """Дозакрывает записи журнала, у которых исход был неизвестен, но магазин уже закончил покупку."""
+        for row in self.ledger.recent(50):
+            if row.get("status") in {"pending", "unknown"} and row.get("purchase_id"):
+                try:
+                    self._finish(client, row["id"], int(row["purchase_id"]), float(row.get("reserved") or 0),
+                                 int(row.get("count") or 1), wait=False)
+                except GovnoError:
+                    continue
+
     def _purchased_accounts(self, client: Client, purchase_id: int, expected: int) -> list[dict]:
         """Аккаунты именно этой покупки: через логи покупки (надёжно), запасной путь — список с локальной проверкой purchase_id."""
         ids: list[int] = []
@@ -584,24 +602,28 @@ class Buyer:
                 return found[:expected]
         return []
 
-    def _finish(self, client: Client, entry_id: str, purchase_id: int, reserved: float, expected: int = 1) -> dict:
+    def _finish(self, client: Client, entry_id: str, purchase_id: int, reserved: float, expected: int = 1,
+                wait: bool = True) -> dict:
         status = ""
-        for _ in range(60):  # до ~3 минут
+        info: dict = {}
+        for _ in range(60 if wait else 1):  # до ~3 минут
             info = ((client.request("GET", f"/account_purchases/{purchase_id}") or {}).get("data") or {})
             status = str(info.get("status") or "")
             if status in {"completed", "failed"}:
                 break
-            self._sleep(3)
+            if wait:
+                self._sleep(3)
         if status == "failed":
             reason = str((info or {}).get("reason") or "")[:200]
             self._say(f"покупка #{purchase_id} провалилась на стороне магазина: {reason}")
             # частично выполненная покупка тоже может иметь аккаунты — забираем что есть
         elif status != "completed":
-            self.ledger.update(entry_id, status="unknown", note=f"статус {status or '?'} после ожидания")
-            self._say(f"покупка #{purchase_id} ещё не завершена — нажми «Забрать» позже")
+            if wait:
+                self.ledger.update(entry_id, status="unknown", note=f"статус {status or '?'} после ожидания")
+                self._say(f"покупка #{purchase_id} ещё не завершена — нажми «Забрать» позже")
             return {"bought": 0, "purchase_id": purchase_id, "pending": True}
 
-        accounts = self._purchased_accounts(client, purchase_id, expected)
+        accounts = [] if self._bought_count(info) == 0 else self._purchased_accounts(client, purchase_id, expected)
         entries: list[dict] = []
         spent = 0
         no_token = 0
@@ -619,6 +641,9 @@ class Buyer:
         if accounts or status == "failed":
             self.ledger.update(entry_id, status="done", spent=spent,
                                note=f"получено {len(accounts)}, в пул {added}, без токена {no_token}")
+        elif self._bought_count(info) == 0:
+            # магазин сам пишет «0 из N»: ничего не куплено, деньги не списаны — резерв снимаем
+            self.ledger.update(entry_id, status="done", spent=0, note="магазин ничего не купил (0 аккаунтов)")
         else:
             self.ledger.update(entry_id, status="unknown", note="покупка завершена, но аккаунтов не вернулось")
         self._say(f"покупка #{purchase_id}: получено {len(accounts)}, в пул добавлено {added}, "
