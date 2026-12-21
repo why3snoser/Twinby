@@ -6008,41 +6008,59 @@ function createAndRegister(){
   runBulkRegister(name,count);
 }
 
+let ACTIVE_BULK_JOB=null;  // {job_id,preset} — не null, пока фоновая регистрация идёт (переживает reload)
+
+function pollBulkJob(jobId,preset,count,shown){
+  shown=shown||0;
+  fetch('/api/bulk-register/status?job_id='+encodeURIComponent(jobId)).then(r=>r.json()).then(st=>{
+    (st.log||[]).slice(shown).forEach(line=>logMsg('  '+line));
+    shown=(st.log||[]).length;
+    if(!st.done){setTimeout(()=>pollBulkJob(jobId,preset,count,shown),1500);return;}
+    const d=st.result||{};
+    logMsg('Зарегано '+(d.registered||0)+' из '+(d.requested||count||'?')+' запрошенных.');
+    if(d.bought) logMsg('Куплено новых аккаунтов: '+d.bought);
+    (d.buy_notes||[]).forEach(n=>logMsg('  ⚠️ '+n));
+    (d.results||[]).forEach(r=>{
+      if(r.existing){logSavedAccount(r);return;}
+      if(r.ok){
+        const onb=r.onboarded?'онбординг ✅':'онбординг ❌ ('+(onboardingErrorText(r.onboard_error)||'?')+')';
+        const vid=r.video_verified?'видео ✅':'видео —';
+        logMsg('  '+(r.onboarded?'✅':'⚠️')+' '+r.label+' — '+(r.name||'без имени')+' (id='+r.user_id+') · '+(r.city||'город не задан')+' · '+onb+' · '+vid+' · proxy '+(r.proxy||'—'));
+      } else {
+        logMsg('  ❌ '+(r.token||'')+' — '+(r.error||'ошибка'));
+      }
+    });
+    loadVkPoolStats();
+    void loadAccountsCache(renderPresets).catch(error=>logMsg(error.message));
+    accountImportPending=false;
+    ACTIVE_BULK_JOB=null;
+    renderPresets();
+  }).catch(e=>{logMsg('Ошибка опроса: '+e);setTimeout(()=>pollBulkJob(jobId,preset,count,shown),3000);});
+}
+
+function checkActiveBulkJob(){
+  fetch('/api/bulk-register/status').then(r=>r.json()).then(st=>{
+    if(!st.job_id||st.done){return;}
+    ACTIVE_BULK_JOB={job_id:st.job_id,preset:st.preset};
+    accountImportPending=true;
+    logMsg('--- '+(st.preset||'?')+': регистрация продолжается в фоне (началась ещё до перезагрузки страницы) ---');
+    renderPresets();
+    pollBulkJob(st.job_id,st.preset,null,0);
+  }).catch(()=>{});
+}
+
 function runBulkRegister(name,count){
   if(accountImportPending){logMsg('Добавление аккаунтов уже выполняется.');return;}
   accountImportPending=true;
   logMsg('--- '+name+': регистрирую '+count+' анкет(у) из пула VK-токенов (VK→JWT, онбординг, фото, видео) ---');
-  let shown=0;
-  const poll=(jobId)=>{
-    fetch('/api/bulk-register/status?job_id='+encodeURIComponent(jobId)).then(r=>r.json()).then(st=>{
-      (st.log||[]).slice(shown).forEach(line=>logMsg('  '+line));
-      shown=(st.log||[]).length;
-      if(!st.done){setTimeout(()=>poll(jobId),1500);return;}
-      const d=st.result||{};
-      logMsg('Зарегано '+(d.registered||0)+' из '+(d.requested||count)+' запрошенных.');
-      if(d.bought) logMsg('Куплено новых аккаунтов: '+d.bought);
-      (d.buy_notes||[]).forEach(n=>logMsg('  ⚠️ '+n));
-      (d.results||[]).forEach(r=>{
-        if(r.existing){logSavedAccount(r);return;}
-        if(r.ok){
-          const onb=r.onboarded?'онбординг ✅':'онбординг ❌ ('+(onboardingErrorText(r.onboard_error)||'?')+')';
-          const vid=r.video_verified?'видео ✅':'видео —';
-          logMsg('  '+(r.onboarded?'✅':'⚠️')+' '+r.label+' — '+(r.name||'без имени')+' (id='+r.user_id+') · '+(r.city||'город не задан')+' · '+onb+' · '+vid+' · proxy '+(r.proxy||'—'));
-        } else {
-          logMsg('  ❌ '+(r.token||'')+' — '+(r.error||'ошибка'));
-        }
-      });
-      loadVkPoolStats();
-      void loadAccountsCache(renderPresets).catch(error=>logMsg(error.message));
-      accountImportPending=false;
-    }).catch(e=>{logMsg('Ошибка опроса: '+e);setTimeout(()=>poll(jobId),3000);});
-  };
   fetch('/api/bulk-register',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({count:count,label_prefix:name})})
   .then(r=>r.json()).then(d=>{
     if(!d.ok){logMsg('Ошибка: '+(d.error||'unknown'));accountImportPending=false;return;}
     if(d.running){logMsg('Предыдущий запуск ещё выполняется.');accountImportPending=false;return;}
-    poll(d.job_id);
+    ACTIVE_BULK_JOB={job_id:d.job_id,preset:name};
+    renderPresets();
+    pollBulkJob(d.job_id,name,count,0);
   }).catch(e=>{logMsg('Ошибка запроса: '+e);accountImportPending=false;});
 }
 
@@ -6206,9 +6224,10 @@ function renderPresets(){
     const avatar=PRESET_AVATARS[name];
     const face='<span class="preset-avatar" title="Клик — сменить аватарку, Shift+клик — убрать" onclick="event.stopPropagation();pickPresetAvatar(this.closest(\'[data-preset-card]\').dataset.presetCard,event)">'
       +(avatar?'<img src="'+esc(avatar)+'" alt="">':esc(member?member.emoji:'👤'))+'</span>';
+    const regBadge=(ACTIVE_BULK_JOB&&ACTIVE_BULK_JOB.preset===name)?' · <span style="color:var(--accent)">⏳ регистрация идёт</span>':'';
     html+='<div class="acct-card" data-preset-card="'+esc(name)+'" style="cursor:pointer;'+cls+'" onclick="openPreset(\''+esc(name)+'\')">'
       +'<div class="info" style="display:flex;align-items:center;gap:12px">'+face+'<div><b>'+esc(name)+'</b>'
-      +'<br><span style="font-size:12px;color:var(--muted)">Анкет: '+cnt+'</span></div></div>'
+      +'<br><span style="font-size:12px;color:var(--muted)">Анкет: '+cnt+regBadge+'</span></div></div>'
       +'<div style="display:flex;gap:6px;align-items:center">'
       +(member?'':'<button class="copy-btn" onclick="event.stopPropagation();deletePreset(\''+esc(name)+'\')" style="color:var(--danger);border-color:var(--line)">X</button>')
       +'</div></div>';
@@ -6733,7 +6752,7 @@ async function requestPresetJob(kind, action){
   }
 }
 
-document.addEventListener('DOMContentLoaded',()=>{loadPresets();loadVkPoolStats();});
+document.addEventListener('DOMContentLoaded',()=>{loadPresets();loadVkPoolStats();checkActiveBulkJob();});
 </script>
 """
 
@@ -6865,7 +6884,7 @@ def api_bulk_register():
         return jsonify(ok=True, running=True)
 
     global BULK_REGISTER_JOB
-    job = {"id": uuid.uuid4().hex, "done": False, "log": [], "result": None}
+    job = {"id": uuid.uuid4().hex, "done": False, "log": [], "result": None, "preset": label_prefix}
     with BULK_REGISTER_JOB_LOCK:
         BULK_REGISTER_JOB = job
 
@@ -6881,12 +6900,15 @@ def api_bulk_register():
 
 @app.route("/api/bulk-register/status", methods=["GET"])
 def api_bulk_register_status():
+    """job_id не передан — используется для восстановления после перезагрузки страницы:
+    отдаёт состояние текущей/последней задачи, если она есть, какой бы ни был её id."""
     job_id = request.args.get("job_id", "")
     with BULK_REGISTER_JOB_LOCK:
         job = BULK_REGISTER_JOB
-    if not job or job["id"] != job_id:
-        return jsonify(ok=True, done=True, log=[], result=None)
-    return jsonify(ok=True, done=job["done"], log=list(job["log"]), result=job["result"])
+    if not job or (job_id and job["id"] != job_id):
+        return jsonify(ok=True, done=True, log=[], result=None, job_id="", preset="")
+    return jsonify(ok=True, done=job["done"], log=list(job["log"]), result=job["result"],
+                   job_id=job["id"], preset=job.get("preset", ""))
 
 
 def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: dict, feed_filter, buy_mode: bool) -> None:
