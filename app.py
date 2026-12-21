@@ -3364,55 +3364,50 @@ PAGE_SETTINGS = r"""
 </fieldset>
 
 <fieldset id="govnoBox">
-  <legend>Автопокупка VK-аккаунтов (govno.to)</legend>
-  <p class="hint">Софт покупает аккаунты в govno.to за баланс магазина и сам кладёт их в пул VK-токенов выше.
-    Нужна переменная <b>GOVNO_API_TOKEN</b> (токен магазина). Пароль (<b>GOVNO_BUY_KEY</b>) необязателен.
-    Критерии — те же, что в фильтре на сайте. Пока стоит галка «Пробный режим», ничего не покупается — кнопка «Проверить» только показывает, что нашлось и сколько стоило бы.</p>
-  <label class="l">Пароль (только если задан GOVNO_BUY_KEY) <input type="text" id="gvKey" name="gv-pass-x" autocomplete="off" autocapitalize="off" spellcheck="false" style="max-width:260px;-webkit-text-security:disc"></label>
-  <p class="hint" id="gvStatus">Нажми «Обновить».</p>
-  <div id="gvForm" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px 14px;margin:10px 0">
-    <label class="l">Пол <select id="gv_gender"><option value="">любой</option><option value="female">женский</option><option value="male">мужской</option></select></label>
-    <label class="l">Возраст от <input type="number" id="gv_age_from" min="14" max="99"></label>
-    <label class="l">Возраст до <input type="number" id="gv_age_to" min="14" max="99"></label>
-    <label class="l">Страна (как в govno.to) <input type="text" id="gv_country_title" placeholder="Россия"></label>
-    <label class="l">Телефон привязан <select id="gv_has_mobile"><option value="">неважно</option><option value="1">да</option><option value="0">нет</option></select></label>
-    <label class="l">Email привязан <select id="gv_has_email"><option value="">неважно</option><option value="1">да</option><option value="0">нет</option></select></label>
-    <label class="l">2FA <select id="gv_has_2fa"><option value="">неважно</option><option value="1">да</option><option value="0">нет</option></select></label>
-    <label class="l">Закрытый профиль <select id="gv_is_closed"><option value="">неважно</option><option value="1">да</option><option value="0">нет</option></select></label>
-    <label class="l">Перепродажа <select id="gv_is_resell"><option value="">неважно</option><option value="1">да</option><option value="0">нет</option></select></label>
-    <label class="l">Друзей от <input type="number" id="gv_friends_from" min="0"></label>
-    <label class="l">Цена от, ₽ (пусто = от 0) <input type="number" id="gv_price_from" min="0"></label>
-    <label class="l">Цена до, ₽ (от 10) <input type="number" id="gv_max_price" min="10"></label>
-    <label class="l">Страна телефона (через запятую) <input type="text" id="gv_mobile_countries" placeholder="Россия, Польша"></label>
-    <label class="l">После подписок/спама <select id="gv_was_used_in_services"><option value="">неважно</option><option value="0">нет</option><option value="1">да</option></select></label>
-    <label class="l">Продаётся мной <select id="gv_is_on_sale"><option value="">неважно</option><option value="0">нет</option><option value="1">да</option></select></label>
-    <label class="l">Продавался мной <select id="gv_was_on_sale"><option value="">неважно</option><option value="0">нет</option><option value="1">да</option></select></label>
-    <label class="l">Продавался раз от <input type="number" id="gv_sold_from" min="0"></label>
-    <label class="l">Продавался раз до <input type="number" id="gv_sold_to" min="0"></label>
-    <label class="l">Вход в веб <select id="gv_login_type"><option value="">любой</option><option value="password_token">по паролю и токену</option><option value="token">по токену</option><option value="password">по паролю</option><option value="cookies">по кукам</option></select></label>
-    <label class="l">Сортировка <select id="gv_sort"><option value="cheap">дешевле</option><option value="expensive">дороже</option><option value="new">новее</option><option value="old">старее</option></select></label>
-    <label class="l">Штук за одну покупку <input type="number" id="gv_batch_size" min="1" max="100"></label>
-    <label class="l">Лимит трат за сутки, ₽ <input type="number" id="gv_daily_cap" min="0"></label>
-    <label class="l">Лимит трат всего, ₽ <input type="number" id="gv_total_cap" min="0"></label>
-    <label class="l">Всегда оставлять на балансе, ₽ <input type="number" id="gv_reserve" min="0"></label>
-  </div>
-  <label class="l"><input type="checkbox" id="gv_need_token"> Только аккаунты с VK-токеном (нужны для регистрации)</label>
-  <label class="l"><input type="checkbox" id="gv_resell_enabled"> Перепродавать в govno.to после успешной регистрации в Twinby. Цена, ₽ (пусто = по цене покупки):
-    <input type="number" id="gv_resell_price" min="10" style="width:90px"> (нужны права токена на публикацию/изменение аккаунтов)</label>
-  <label class="l"><input type="checkbox" id="gv_dry_run"> Пробный режим (ничего не покупать)</label>
-  <label class="l"><input type="checkbox" id="gv_auto_enabled"> Докупать автоматически: когда свободных токенов в пуле меньше
-    <input type="number" id="gv_auto_threshold" min="0" style="width:70px"> — докупать до
-    <input type="number" id="gv_auto_target" min="1" style="width:70px"></label>
-  <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
-    <button class="go" type="button" id="gvSave">Сохранить настройки</button>
-    <button class="go" type="button" id="gvPreview">Проверить (без покупки)</button>
-    <button class="go danger" type="button" id="gvBuy">Купить сейчас</button>
-    <button class="go" type="button" id="gvCollect">Забрать последнюю покупку заново</button>
-    <button class="go" type="button" id="gvResell">Перепродать сейчас</button>
-    <button class="go" type="button" id="gvRefresh">Обновить</button>
-    <button class="go" type="button" id="gvReset">Сбросить критерии</button>
-  </div>
-  <pre id="gvOut" class="hint" style="white-space:pre-wrap;margin-top:10px"></pre>
+  <legend>Покупка аккаунтов (govno.to)</legend>
+  <label class="l"><input type="checkbox" id="gv_buy_on_register"> Регистрация сама покупает новые аккаунты и регает только их (вместо пула)</label>
+  <p class="hint" id="gvStatus">Загружаю…</p>
+  <details id="gvMore">
+    <summary style="cursor:pointer;margin:8px 0">Фильтры, лимиты, ручное управление</summary>
+    <label class="l">Пароль доступа (только если задан GOVNO_BUY_KEY) <input type="text" id="gvKey" name="gv-pass-x" autocomplete="off" autocapitalize="off" spellcheck="false" style="max-width:260px;-webkit-text-security:disc"></label>
+    <div id="gvForm" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px 14px;margin:10px 0">
+      <label class="l">Цена от, ₽ (пусто = от 0) <input type="number" id="gv_price_from" min="0"></label>
+      <label class="l">Цена до, ₽ (от 10) <input type="number" id="gv_max_price" min="10"></label>
+      <label class="l">Страна телефона (через запятую) <input type="text" id="gv_mobile_countries" placeholder="Россия, Польша"></label>
+      <label class="l">После подписок/спама <select id="gv_was_used_in_services"><option value="">неважно</option><option value="0">нет</option><option value="1">да</option></select></label>
+      <label class="l">Перепродажа <select id="gv_is_resell"><option value="">неважно</option><option value="0">нет</option><option value="1">да</option></select></label>
+      <label class="l">Продаётся мной <select id="gv_is_on_sale"><option value="">неважно</option><option value="0">нет</option><option value="1">да</option></select></label>
+      <label class="l">Продавался мной <select id="gv_was_on_sale"><option value="">неважно</option><option value="0">нет</option><option value="1">да</option></select></label>
+      <label class="l">Продавался раз от <input type="number" id="gv_sold_from" min="0"></label>
+      <label class="l">Продавался раз до <input type="number" id="gv_sold_to" min="0"></label>
+      <label class="l">Сортировка <select id="gv_sort"><option value="cheap">дешевле</option><option value="expensive">дороже</option><option value="new">новее</option><option value="old">старее</option></select></label>
+      <label class="l">Пол <select id="gv_gender"><option value="">любой</option><option value="female">женский</option><option value="male">мужской</option></select></label>
+      <label class="l">Возраст от <input type="number" id="gv_age_from" min="14" max="99"></label>
+      <label class="l">Возраст до <input type="number" id="gv_age_to" min="14" max="99"></label>
+      <label class="l">Страна аккаунта (как в govno.to) <input type="text" id="gv_country_title" placeholder="Россия"></label>
+      <label class="l">Телефон привязан <select id="gv_has_mobile"><option value="">неважно</option><option value="1">да</option><option value="0">нет</option></select></label>
+      <label class="l">Email привязан <select id="gv_has_email"><option value="">неважно</option><option value="1">да</option><option value="0">нет</option></select></label>
+      <label class="l">2FA <select id="gv_has_2fa"><option value="">неважно</option><option value="1">да</option><option value="0">нет</option></select></label>
+      <label class="l">Закрытый профиль <select id="gv_is_closed"><option value="">неважно</option><option value="1">да</option><option value="0">нет</option></select></label>
+      <label class="l">Друзей от <input type="number" id="gv_friends_from" min="0"></label>
+      <label class="l">Штук за ручную покупку <input type="number" id="gv_batch_size" min="1" max="100"></label>
+      <label class="l">Лимит трат за сутки, ₽ <input type="number" id="gv_daily_cap" min="0"></label>
+      <label class="l">Лимит трат всего, ₽ <input type="number" id="gv_total_cap" min="0"></label>
+      <label class="l">Всегда оставлять на балансе, ₽ <input type="number" id="gv_reserve" min="0"></label>
+      <label class="l">Цена перепродажи, ₽ (пусто = по цене покупки) <input type="number" id="gv_resell_price" min="10"></label>
+    </div>
+    <p class="hint">Всегда включено: покупка только аккаунтов с VK-токеном и перепродажа после успешной регистрации в Twinby.</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="go" type="button" id="gvSave">Сохранить</button>
+      <button class="go" type="button" id="gvPreview">Проверить (без покупки)</button>
+      <button class="go" type="button" id="gvBuy">Купить в пул</button>
+      <button class="go" type="button" id="gvCollect">Забрать последнюю покупку заново</button>
+      <button class="go" type="button" id="gvResell">Перепродать сейчас</button>
+      <button class="go" type="button" id="gvRefresh">Обновить</button>
+      <button class="go" type="button" id="gvReset">Сбросить фильтры</button>
+    </div>
+    <pre id="gvOut" class="hint" style="white-space:pre-wrap;margin-top:10px"></pre>
+  </details>
 </fieldset>
 <script>
 (function(){
@@ -3421,8 +3416,7 @@ PAGE_SETTINGS = r"""
   var keyEl=$('gvKey'), out=$('gvOut'), status=$('gvStatus');
   try{keyEl.value=localStorage.getItem('govnoKey')||'';}catch(e){}
   var TRI=['has_mobile','has_email','has_2fa','is_closed','is_resell','was_used_in_services','is_on_sale','was_on_sale'];
-  var NUM=['age_from','age_to','friends_from','price_from','sold_from','sold_to','max_price','batch_size','daily_cap','total_cap','reserve','auto_threshold','auto_target','resell_price'];
-  var CHK=['need_token','dry_run','auto_enabled','resell_enabled'];
+  var NUM=['age_from','age_to','friends_from','price_from','sold_from','sold_to','max_price','batch_size','daily_cap','total_cap','reserve','resell_price'];
   var SEL=['gender','sort'], TXT=['country_title','mobile_countries'];
   function call(path,body){
     try{localStorage.setItem('govnoKey',keyEl.value);}catch(e){}
@@ -3435,39 +3429,71 @@ PAGE_SETTINGS = r"""
   function fill(c){
     TRI.forEach(function(k){$('gv_'+k).value=(c[k]===null||c[k]===undefined)?'':(c[k]?'1':'0');});
     NUM.forEach(function(k){$('gv_'+k).value=(c[k]===null||c[k]===undefined)?'':c[k];});
-    CHK.forEach(function(k){$('gv_'+k).checked=!!c[k];});
-    $('gv_login_type').value=(c.login_types&&c.login_types[0])||'';
+    $('gv_buy_on_register').checked=!!c.buy_on_register;
     SEL.concat(TXT).forEach(function(k){var v=c[k]; $('gv_'+k).value=Array.isArray(v)?v.join(', '):(v||'');});
   }
   function read(){
     var c={};
     TRI.forEach(function(k){var v=$('gv_'+k).value; c[k]=v===''?null:v==='1';});
     NUM.forEach(function(k){var v=$('gv_'+k).value; c[k]=v===''?null:Number(v);});
-    CHK.forEach(function(k){c[k]=$('gv_'+k).checked;});
-    c.login_types=$('gv_login_type').value?[$('gv_login_type').value]:[];
+    c.buy_on_register=$('gv_buy_on_register').checked;
     SEL.concat(TXT).forEach(function(k){c[k]=$('gv_'+k).value;});
     return c;
   }
   function show(d){
+    var head=[];
+    if(d.balance!==undefined) head.push('баланс '+d.balance+' ₽');
+    if(d.balance_error) head.push('баланс: ошибка '+d.balance_error);
+    head.push('потрачено сегодня '+d.spent_today+' ₽');
+    head.push('в пуле свободно '+d.pool.available);
+    head.push('перепродажа: ждут '+d.resell_waiting+', выставлено '+d.resold);
+    if(d.running) head.push('идёт покупка…');
+    status.textContent=(d.token_set?'':'Не задан GOVNO_API_TOKEN. ')+head.join(' · ');
     var lines=[];
-    if(d.balance!==undefined) lines.push('Баланс магазина: '+d.balance+' ₽');
-    if(d.balance_error) lines.push('Баланс: ошибка '+d.balance_error);
-    lines.push('Потрачено: сегодня '+d.spent_today+' ₽, всего '+d.spent_total+' ₽');
-    lines.push('Пул VK-токенов: свободно '+d.pool.available+' из '+d.pool.total);
-    lines.push('Перепродажа: ждут '+d.resell_waiting+', выставлено '+d.resold);
-    if(d.running) lines.push('Сейчас идёт покупка…');
-    if(d.ledger&&d.ledger.length){lines.push('','Последние покупки:');
+    if(d.ledger&&d.ledger.length){lines.push('Последние покупки:');
       d.ledger.forEach(function(r){lines.push(' '+r.ts+' · '+r.status+' · заказано '+r.count+' · потрачено '+r.spent+' ₽'+(r.purchase_id?' · #'+r.purchase_id:'')+(r.note?' · '+r.note:''));});}
     if(d.log&&d.log.length){lines.push('','Журнал:');d.log.forEach(function(l){lines.push(' '+l);});}
     out.textContent=lines.join('\n');
   }
   function refresh(remote){
-    return call('/api/govno/state'+(remote?'?remote=1':'')).then(function(d){
-      fill(d.config); show(d);
-      status.textContent=d.token_set?'Связь с софтом есть, токен магазина задан.':'Ключ принят, но GOVNO_API_TOKEN не задан.';
-      return d;
-    }).catch(function(e){status.textContent='Ошибка: '+e.message;});
+    return call('/api/govno/state'+(remote?'?remote=1':'')).then(function(d){ fill(d.config); show(d); return d; })
+      .catch(function(e){status.textContent='Ошибка: '+e.message;});
   }
+  function save(msg){
+    return call('/api/govno/config',read()).then(function(d){fill(d.config); if(msg) status.textContent=msg; return d;});
+  }
+  $('gv_buy_on_register').onchange=function(){
+    save().then(function(){return refresh(false);}).catch(function(e){status.textContent='Ошибка: '+e.message;});
+  };
+  $('gvRefresh').onclick=function(){refresh(true);};
+  $('gvSave').onclick=function(){
+    save('Сохранено.').then(function(){return refresh(false);}).catch(function(e){status.textContent='Ошибка: '+e.message;});
+  };
+  $('gvReset').onclick=function(){
+    if(!confirm('Вернуть фильтры и лимиты к значениям по умолчанию?')) return;
+    var keep=$('gv_buy_on_register').checked;
+    call('/api/govno/config',{buy_on_register:keep}).then(function(d){fill(d.config);return refresh(false);})
+      .catch(function(e){status.textContent='Ошибка: '+e.message;});
+  };
+  $('gvPreview').onclick=function(){
+    status.textContent='Проверяю…';
+    save().then(function(){return call('/api/govno/preview',{});}).then(function(d){
+      out.textContent=['Подходит аккаунтов: '+(d.matches===null?'неизвестно':d.matches),
+        'Самые дешёвые: '+(d.sample_prices.length?d.sample_prices.join(', ')+' ₽':'нет'),
+        'Баланс: '+d.balance+' ₽',
+        'Можно купить сейчас: '+d.can_buy+' шт (максимум '+d.max_cost+' ₽)'+(d.reason?' — '+d.reason:''),
+        'Потрачено: сегодня '+d.spent_today+' ₽, всего '+d.spent_total+' ₽'].join('\n');
+      status.textContent='Проверка готова (ничего не куплено).';
+    }).catch(function(e){status.textContent='Ошибка: '+e.message;});
+  };
+  $('gvBuy').onclick=function(){
+    var n=$('gv_batch_size').value||'?';
+    if(!confirm('Купить до '+n+' аккаунтов в пул за деньги магазина? Потолок цены: '+$('gv_max_price').value+' ₽ за штуку.')) return;
+    save().then(function(){return call('/api/govno/buy',{confirm:true});}).then(function(){
+      status.textContent='Покупка запущена, смотри журнал.';
+      var t=0, iv=setInterval(function(){refresh(false).then(function(d){ if((d&&!d.running)||++t>60) clearInterval(iv);});},3000);
+    }).catch(function(e){status.textContent='Ошибка: '+e.message;});
+  };
   $('gvCollect').onclick=function(){
     call('/api/govno/state').then(function(d){
       var row=(d.ledger||[]).filter(function(r){return r.purchase_id;})[0];
@@ -3477,37 +3503,8 @@ PAGE_SETTINGS = r"""
     }).catch(function(e){status.textContent='Ошибка: '+e.message;});
   };
   $('gvResell').onclick=function(){
-    call('/api/govno/config',read()).then(function(){return call('/api/govno/resell',{});}).then(function(){
+    save().then(function(){return call('/api/govno/resell',{});}).then(function(){
       status.textContent='Перепродажа запущена, смотри журнал.'; setTimeout(function(){refresh(false);},4000);
-    }).catch(function(e){status.textContent='Ошибка: '+e.message;});
-  };
-  $('gvRefresh').onclick=function(){refresh(true);};
-  $('gvReset').onclick=function(){
-    if(!confirm('Сбросить все критерии и лимиты к значениям по умолчанию? Пробный режим включится.')) return;
-    call('/api/govno/config',{}).then(function(d){fill(d.config);status.textContent='Критерии сброшены, пробный режим включён.';return refresh(false);})
-      .catch(function(e){status.textContent='Ошибка: '+e.message;});
-  };
-  $('gvSave').onclick=function(){
-    call('/api/govno/config',read()).then(function(d){fill(d.config);status.textContent='Настройки сохранены.';return refresh(false);})
-      .catch(function(e){status.textContent='Ошибка: '+e.message;});
-  };
-  $('gvPreview').onclick=function(){
-    status.textContent='Проверяю…';
-    call('/api/govno/config',read()).then(function(){return call('/api/govno/preview',{});}).then(function(d){
-      status.textContent='Проверка готова (ничего не куплено).';
-      out.textContent=['Подходит аккаунтов: '+(d.matches===null?'неизвестно':d.matches),
-        'Самые дешёвые: '+(d.sample_prices.length?d.sample_prices.join(', ')+' ₽':'нет'),
-        'Баланс: '+d.balance+' ₽',
-        'Можно купить сейчас: '+d.can_buy+' шт (максимум '+d.max_cost+' ₽)'+(d.reason?' — '+d.reason:''),
-        'Потрачено: сегодня '+d.spent_today+' ₽, всего '+d.spent_total+' ₽'].join('\n');
-    }).catch(function(e){status.textContent='Ошибка: '+e.message;});
-  };
-  $('gvBuy').onclick=function(){
-    var n=$('gv_batch_size').value||'?';
-    if(!confirm('Купить до '+n+' аккаунтов за деньги магазина? Потолок цены: '+$('gv_max_price').value+' ₽ за штуку.')) return;
-    call('/api/govno/config',read()).then(function(){return call('/api/govno/buy',{confirm:true});}).then(function(){
-      status.textContent='Покупка запущена, смотри журнал ниже.';
-      var t=0, iv=setInterval(function(){refresh(false).then(function(d){ if((d&&!d.running)||++t>60) clearInterval(iv);});},3000);
     }).catch(function(e){status.textContent='Ошибка: '+e.message;});
   };
   refresh(true);
@@ -3878,15 +3875,12 @@ document.addEventListener('DOMContentLoaded',()=>{loadPhotoPool();loadVideoPool(
 
 {% if saved %}<p class="ok">Настройки сохранены.</p>{% endif %}
 <form method="post" action="/settings">
-  <fieldset><legend>Основное</legend>
+  <fieldset><legend>Профиль</legend>
     <label class="l">Имя</label><input type="text" name="name" value="{{ f.name }}">
-    <label class="l">Дата рождения</label><input type="date" name="birthday" value="{{ f.birthday }}">
     <label class="l">Пол</label><div class="chips">
       <label class="chip"><input type="radio" name="gender" value="m" {{ 'checked' if f.gender=='m' }}><span>Мужской</span></label>
       <label class="chip"><input type="radio" name="gender" value="f" {{ 'checked' if f.gender=='f' }}><span>Женский</span></label>
     </div>
-    <label class="l">О себе</label><textarea name="about">{{ f.about }}</textarea>
-    <label class="l">Рост, см</label><input type="number" name="height" min="50" max="250" value="{{ f.height }}">
   </fieldset>
   <fieldset><legend>Кого искать</legend>
     <div class="chips">
@@ -3895,21 +3889,8 @@ document.addEventListener('DOMContentLoaded',()=>{loadPhotoPool();loadVideoPool(
       {% endfor %}
     </div>
   </fieldset>
-  <fieldset><legend>Онбординг</legend>
-    <label class="l">Target ID</label><input type="text" name="target_id" value="{{ f.target_id }}">
-    <label class="l">Interview ID</label><input type="text" name="interview_id" value="{{ f.interview_id }}">
-  </fieldset>
-  <fieldset><legend>Религия и прочее</legend>
-    <label class="l">Религия</label><div class="chips">{% for rid,rname in religions %}<label class="chip"><input type="radio" name="religion_id" value="{{ rid }}" {{ 'checked' if f.religion_id==rid }}><span>{{ rname }}</span></label>{% endfor %}<label class="chip"><input type="radio" name="religion_id" value="" {{ 'checked' if not f.religion_id }}><span>Не менять</span></label></div>
-    {% for key,title,opts in singles %}<label class="l">{{ title }}</label><div class="chips">{% for value,label in opts %}<label class="chip"><input type="radio" name="{{ key }}" value="{{ value }}" {{ 'checked' if f[key]==value }}><span>{{ label }}</span></label>{% endfor %}<label class="chip"><input type="radio" name="{{ key }}" value="" {{ 'checked' if not f[key] }}><span>Не менять</span></label></div>{% endfor %}
-  </fieldset>
-  <fieldset><legend>Языки и интересы</legend>
-    <label class="l">Языки</label><input type="text" id="settingsLangFilter" placeholder="Поиск языка">
-    <div class="chips" id="settingsLangs">{% for lid,lname in languages %}<label class="chip" data-n="{{ lname|lower }}"><input type="checkbox" name="language" value="{{ lid }}" {{ 'checked' if lid in f.language }}><span>{{ lname }}</span></label>{% endfor %}</div>
-    <label class="l">Интересы <span class="hint">(максимум 5)</span></label><div id="settingsInterests">{% for group,items in groups.items() %}<h4>{{ group }}</h4><div class="chips">{% for iid,iname in items %}<label class="chip"><input type="checkbox" name="interest" value="{{ iid }}" {{ 'checked' if iid in f.interest }}><span>{{ iname }}</span></label>{% endfor %}</div>{% endfor %}</div>
-  </fieldset>
   <fieldset><legend>Случайный профиль для каждой анкеты</legend>
-    <p class="hint">Для каждой новой анкеты значения выбираются заново. Пустые поля «от — до» значат: брать обычное значение из блока «Основное» выше.</p>
+    <p class="hint">Для каждой новой анкеты значения выбираются заново. Пустые поля «от — до» значат: брать обычное значение из блока «Остальное» ниже.</p>
     <label class="l">Возраст, лет (от — до). Число и месяц рождения у каждой анкеты случайные, но возраст всегда целый и в этих пределах</label>
     <div class="rangepair" data-lo="18" data-hi="60" style="max-width:420px">
       <div style="display:flex;gap:8px;align-items:center">
@@ -3929,10 +3910,30 @@ document.addEventListener('DOMContentLoaded',()=>{loadPhotoPool();loadVideoPool(
     <label class="l"><input type="checkbox" name="random_profile" value="1" {{ 'checked' if f.random_profile }}> Случайные интересы, религия, языки, дети, алкоголь и курение для каждой анкеты</label>
     <p class="hint">Интересы: 5 случайных из набора по полу (мужской: спортзал, бокс, бег, рыбалка, путешествия, видеоигры…; женский: макияж, музыка, пилатес, йога, танцы…). Религия: Православие или Атеизм. Языки: всегда Русский, иногда плюс 1–2 из английского, французского, испанского. Дети: «Нет» или «Нет, но хотелось бы». Алкоголь и курение: «Резко негативно» или «Нейтрально». Образование берётся из настроек выше. При включённой галочке выбранные выше религия, языки, интересы, дети, алкоголь и курение не используются.</p>
   </fieldset>
+  <details style="margin:10px 0"><summary style="cursor:pointer">Остальное (не нужно при случайном профиле)</summary>
+  <fieldset><legend>Фиксированные значения</legend>
+    <label class="l">Дата рождения</label><input type="date" name="birthday" value="{{ f.birthday }}">
+    <label class="l">О себе</label><textarea name="about">{{ f.about }}</textarea>
+    <label class="l">Рост, см</label><input type="number" name="height" min="50" max="250" value="{{ f.height }}">
+  </fieldset>
+  <fieldset><legend>Онбординг</legend>
+    <label class="l">Target ID</label><input type="text" name="target_id" value="{{ f.target_id }}">
+    <label class="l">Interview ID</label><input type="text" name="interview_id" value="{{ f.interview_id }}">
+  </fieldset>
+  <fieldset><legend>Религия и прочее</legend>
+    <label class="l">Религия</label><div class="chips">{% for rid,rname in religions %}<label class="chip"><input type="radio" name="religion_id" value="{{ rid }}" {{ 'checked' if f.religion_id==rid }}><span>{{ rname }}</span></label>{% endfor %}<label class="chip"><input type="radio" name="religion_id" value="" {{ 'checked' if not f.religion_id }}><span>Не менять</span></label></div>
+    {% for key,title,opts in singles %}<label class="l">{{ title }}</label><div class="chips">{% for value,label in opts %}<label class="chip"><input type="radio" name="{{ key }}" value="{{ value }}" {{ 'checked' if f[key]==value }}><span>{{ label }}</span></label>{% endfor %}<label class="chip"><input type="radio" name="{{ key }}" value="" {{ 'checked' if not f[key] }}><span>Не менять</span></label></div>{% endfor %}
+  </fieldset>
+  <fieldset><legend>Языки и интересы</legend>
+    <label class="l">Языки</label><input type="text" id="settingsLangFilter" placeholder="Поиск языка">
+    <div class="chips" id="settingsLangs">{% for lid,lname in languages %}<label class="chip" data-n="{{ lname|lower }}"><input type="checkbox" name="language" value="{{ lid }}" {{ 'checked' if lid in f.language }}><span>{{ lname }}</span></label>{% endfor %}</div>
+    <label class="l">Интересы <span class="hint">(максимум 5)</span></label><div id="settingsInterests">{% for group,items in groups.items() %}<h4>{{ group }}</h4><div class="chips">{% for iid,iname in items %}<label class="chip"><input type="checkbox" name="interest" value="{{ iid }}" {{ 'checked' if iid in f.interest }}><span>{{ iname }}</span></label>{% endfor %}</div>{% endfor %}</div>
+  </fieldset>
   <fieldset><legend>Дополнительно</legend>
     <label class="l"><input type="checkbox" name="zodiac_touch" value="1" {{ 'checked' if f.zodiac_touch }}> Отправлять настройку знака зодиака</label>
     <label class="l"><input type="checkbox" name="zodiac" value="1" {{ 'checked' if f.zodiac }}> Показывать знак зодиака</label>
   </fieldset>
+  </details>
   <button class="go" type="submit">Сохранить настройки</button>
 </form>
 <script>
@@ -6015,6 +6016,8 @@ function runBulkRegister(name,count){
     if(!d.ok){logMsg('Ошибка: '+(d.error||'unknown'));return;}
     if(d.running){logMsg('Предыдущий запуск ещё выполняется.');return;}
     logMsg('Зарегано '+d.registered+' из '+d.requested+' запрошенных:');
+    if(d.bought) logMsg('Куплено новых аккаунтов: '+d.bought);
+    (d.buy_notes||[]).forEach(n=>logMsg('  ⚠️ '+n));
     (d.results||[]).forEach(r=>{
       if(r.existing){logSavedAccount(r);return;}
       if(r.ok){
@@ -6832,8 +6835,9 @@ def api_bulk_register():
     if count <= 0:
         return jsonify({"ok": False, "error": "count должен быть больше 0"})
 
+    buy_mode = bool(_govno_buyer().config().get("buy_on_register")) and bool(os.environ.get("GOVNO_API_TOKEN", "").strip())
     free_tokens = [t for t in VK_POOL if not t.get("used")]
-    if not free_tokens:
+    if not free_tokens and not buy_mode:
         return jsonify({"ok": False, "error": "В пуле нет свободных VK-токенов. Добавь их в Настройках."})
 
     settings = dict(DEFAULTS)
@@ -6853,103 +6857,125 @@ def api_bulk_register():
     # токенов закончится — плохой токен просто пропускается, идём дальше.
     results = []
     registered = 0
-    for entry in free_tokens:
-        if registered >= count:
-            break
-        token = entry["token"]
-        r = None
-        known = _find_saved_account(vk_token=token, vk_id=entry.get("id"))
-        if known is None:
-            proxy = _get_next_proxy()  # закрепляется за аккаунтом навсегда
-
-            for attempt in range(1, 4):
-                r = _register_vk_token(token, proxy=proxy)
-                err = str(r.get("error") or "")
-                busy = _is_transient_text(err) or any(w in err.lower() for w in ("занят", "busy", "conflict", " 409", " 423"))
-                if r.get("ok") or not busy or attempt == 3:
-                    break
-                time.sleep(4 * attempt)
-                proxy = _get_next_proxy() or proxy
-            if not r.get("ok"):
-                entry["error"] = r.get("error")
-                if not busy:
-                    entry["used"] = True  # плохой/протухший токен — больше не пробуем его повторно
-                results.append({"ok": False, "error": r.get("error"), "token": token[:24] + "..."})
+    buy_notes: list[str] = []
+    bought_total = 0
+    rounds = 3 if buy_mode else 1
+    for round_no in range(rounds):
+        if buy_mode:
+            need = count - registered
+            if need <= 0:
+                break
+            try:
+                bought = _govno_buyer().buy(need, relax=round_no > 0)
+            except govno_buyer.GovnoError as exc:
+                buy_notes.append(f"покупка: {exc}")
+                break
+            fresh = set(bought.get("tokens") or [])
+            bought_total += len(fresh)
+            if not fresh:
+                buy_notes.append(bought.get("reason") or "магазин ничего не продал по фильтру")
                 continue
-            known = _find_saved_account(user_id=r.get("user_id"))
-        if known is not None:
-            if r and r.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED:
-                _remember_account_blocked(*known)
-            result = _saved_account_result(known)
-            entry.update(used=True, user_id=result["user_id"], name=result["name"], error=None)
-            results.append(result)
-            continue
+            free_tokens = [t for t in VK_POOL if not t.get("used") and t.get("token") in fresh]
+            if not free_tokens:
+                continue
+        for entry in free_tokens:
+            if registered >= count:
+                break
+            token = entry["token"]
+            r = None
+            known = _find_saved_account(vk_token=token, vk_id=entry.get("id"))
+            if known is None:
+                proxy = _get_next_proxy()  # закрепляется за аккаунтом навсегда
 
-        label = _add_preset_account(f"{label_prefix}_{r.get('user_id') or uuid.uuid4().hex[:8]}", {
-            "vk_token": token,
-            "vk_id": entry.get("id", ""),
-            "vk_pass": entry.get("pass", ""),
-            "jwt": r["jwt"],
-            "moderation_status": r.get("moderation_status"),
-            "user_id": r.get("user_id", ""),
-            "name": r.get("name", ""),
-            "proxy": proxy,
-            "preset": label_prefix,
-            "verified": False,
-            "premium": False,
-            "likes_done": 0,
-            "skips_done": 0,
-            "messages_sent": 0,
-        })
-        entry["used"] = True
-        entry["user_id"] = r.get("user_id", "")
-        entry["name"] = r.get("name", "")
-        entry["error"] = None
-        registered += 1
-        _bump_daily_stat(label_prefix, "registered")
+                for attempt in range(1, 4):
+                    r = _register_vk_token(token, proxy=proxy)
+                    err = str(r.get("error") or "")
+                    busy = _is_transient_text(err) or any(w in err.lower() for w in ("занят", "busy", "conflict", " 409", " 423"))
+                    if r.get("ok") or not busy or attempt == 3:
+                        break
+                    time.sleep(4 * attempt)
+                    proxy = _get_next_proxy() or proxy
+                if not r.get("ok"):
+                    entry["error"] = r.get("error")
+                    if not busy:
+                        entry["used"] = True  # плохой/протухший токен — больше не пробуем его повторно
+                    results.append({"ok": False, "error": r.get("error"), "token": token[:24] + "..."})
+                    continue
+                known = _find_saved_account(user_id=r.get("user_id"))
+            if known is not None:
+                if r and r.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED:
+                    _remember_account_blocked(*known)
+                result = _saved_account_result(known)
+                entry.update(used=True, user_id=result["user_id"], name=result["name"], error=None)
+                results.append(result)
+                continue
 
-        log_lines: list = []
-        tee = lambda m: log_lines.append(m)
-        onboard_ok, onboard_error, video_ok, city_name = True, "", False, None
-        try:
-            if _account_is_blocked(ACCOUNTS[label]):
-                raise _AccountBlockedError(ACCOUNT_BLOCKED_MESSAGE)
-            c = _make_web_client(r["jwt"], False, tee, proxy=proxy)
-            res = _run_full_onboarding(c, settings, tee, preset=label_prefix,
-                                       label=label, feed_filter=feed_filter)
-            onboard_ok = bool(res.get("ok"))
-            onboard_error = res.get("error", "") if not onboard_ok else ""
-            video_ok = bool(res.get("video_verified"))
-            city_name = res.get("city")
-        except Exception as e:
-            onboard_ok = False
-            onboard_error = str(e)
+            label = _add_preset_account(f"{label_prefix}_{r.get('user_id') or uuid.uuid4().hex[:8]}", {
+                "vk_token": token,
+                "vk_id": entry.get("id", ""),
+                "vk_pass": entry.get("pass", ""),
+                "jwt": r["jwt"],
+                "moderation_status": r.get("moderation_status"),
+                "user_id": r.get("user_id", ""),
+                "name": r.get("name", ""),
+                "proxy": proxy,
+                "preset": label_prefix,
+                "verified": False,
+                "premium": False,
+                "likes_done": 0,
+                "skips_done": 0,
+                "messages_sent": 0,
+            })
+            entry["used"] = True
+            entry["user_id"] = r.get("user_id", "")
+            entry["name"] = r.get("name", "")
+            entry["error"] = None
+            registered += 1
+            _bump_daily_stat(label_prefix, "registered")
 
-        ACCOUNTS[label]["onboarded"] = onboard_ok
-        ACCOUNTS[label]["onboard_error"] = onboard_error
-        ACCOUNTS[label]["video_verified"] = video_ok
-        if onboard_ok:
-            ACCOUNTS[label]["profile_name"] = _profile_name(settings.get("name"))
-            ACCOUNTS[label]["profile_birthday"] = profile_birthday(res.get("birthday") or settings.get("birthday"))
-        city_name = city_name or ACCOUNTS[label].get("city")
-        if city_name:
-            ACCOUNTS[label]["city"] = city_name
-        results.append({
-            "ok": True, "label": label, "user_id": r.get("user_id"), "name": _account_display_name(ACCOUNTS[label]),
-            "onboarded": onboard_ok, "onboard_error": onboard_error, "video_verified": video_ok,
-            "city": city_name, "proxy": (proxy.split("@")[-1] if "@" in proxy else proxy),
-            "log": log_lines,
-        })
+            log_lines: list = []
+            tee = lambda m: log_lines.append(m)
+            onboard_ok, onboard_error, video_ok, city_name = True, "", False, None
+            try:
+                if _account_is_blocked(ACCOUNTS[label]):
+                    raise _AccountBlockedError(ACCOUNT_BLOCKED_MESSAGE)
+                c = _make_web_client(r["jwt"], False, tee, proxy=proxy)
+                res = _run_full_onboarding(c, settings, tee, preset=label_prefix,
+                                           label=label, feed_filter=feed_filter)
+                onboard_ok = bool(res.get("ok"))
+                onboard_error = res.get("error", "") if not onboard_ok else ""
+                video_ok = bool(res.get("video_verified"))
+                city_name = res.get("city")
+            except Exception as e:
+                onboard_ok = False
+                onboard_error = str(e)
 
-        # небольшая случайная пауза между регистрациями, чтобы не долбить одновременно
-        time.sleep(_random.uniform(1.0, 2.5))
+            ACCOUNTS[label]["onboarded"] = onboard_ok
+            ACCOUNTS[label]["onboard_error"] = onboard_error
+            ACCOUNTS[label]["video_verified"] = video_ok
+            if onboard_ok:
+                ACCOUNTS[label]["profile_name"] = _profile_name(settings.get("name"))
+                ACCOUNTS[label]["profile_birthday"] = profile_birthday(res.get("birthday") or settings.get("birthday"))
+            city_name = city_name or ACCOUNTS[label].get("city")
+            if city_name:
+                ACCOUNTS[label]["city"] = city_name
+            results.append({
+                "ok": True, "label": label, "user_id": r.get("user_id"), "name": _account_display_name(ACCOUNTS[label]),
+                "onboarded": onboard_ok, "onboard_error": onboard_error, "video_verified": video_ok,
+                "city": city_name, "proxy": (proxy.split("@")[-1] if "@" in proxy else proxy),
+                "log": log_lines,
+            })
+
+            # небольшая случайная пауза между регистрациями, чтобы не долбить одновременно
+            time.sleep(_random.uniform(1.0, 2.5))
 
     _save_accounts(ACCOUNTS)
     _save_vk_pool(VK_POOL)
 
     return jsonify({"ok": True, "registered": registered, "requested": count,
                      "results": results, "pool_stats": _vk_pool_stats(),
-                     "proxy_stats": _proxy_pool_stats()})
+                     "proxy_stats": _proxy_pool_stats(),
+                     "bought": bought_total, "buy_notes": buy_notes})
 
 
 @app.route("/api/accounts/quick-add", methods=["POST"])

@@ -29,9 +29,13 @@ import httpx
 API_BASE = "https://govno.to/api"
 MIN_PRICE = 10  # минимум для max_price по схеме API
 
+CONFIG_VERSION = 2
+
 DEFAULT_CONFIG: dict[str, Any] = {
-    "dry_run": True,          # пока True — реальные покупки запрещены
-    "auto_enabled": False,    # автодокупка по порогу (только при dry_run == False)
+    "v": CONFIG_VERSION,
+    "buy_on_register": False,  # True: «Регистрация» сама покупает новые аккаунты и регистрирует только их
+    "dry_run": False,         # пробного режима больше нет (оставлено для совместимости со старым конфигом)
+    "auto_enabled": False,    # автодокупка по порогу (в интерфейсе убрана, заменена buy_on_register)
     "auto_threshold": 5,      # докупать, когда свободных токенов в пуле меньше этого
     "auto_target": 20,        # докупать до этого числа свободных
     "auto_interval_min": 10,
@@ -52,17 +56,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "has_email": None,
     "has_2fa": None,
     "is_closed": None,
-    "is_resell": None,
+    "is_resell": False,       # «Перепродажа: нет» — меньше аккаунтов, которыми уже пользовались другие покупатели
     "need_token": True,
     "login_types": [],        # password | token | password_token | cookies | no
     "friends_from": None,
     "max_price": 44,          # «Цена до», ₽ — потолок за 1 аккаунт (не меньше 10)
     "batch_size": 10,         # максимум за одну покупку
-    "daily_cap": 300,         # потолок трат за сутки, ₽ (0 = покупки запрещены)
-    "total_cap": 1500,        # потолок трат за всё время, ₽ (0 = покупки запрещены)
+    "daily_cap": 1000,        # потолок трат за сутки, ₽ (0 = покупки запрещены)
+    "total_cap": 10000,       # потолок трат за всё время, ₽ (0 = покупки запрещены)
     "reserve": 0,             # сколько ₽ всегда оставлять на балансе
     "mark": "twinby-soft",
-    "resell_enabled": False,  # после успешной регистрации в Twinby выставлять аккаунт на продажу в govno.to
+    "resell_enabled": True,   # после успешной регистрации в Twinby всегда выставлять аккаунт на продажу в govno.to
     "resell_price": None,     # цена перепродажи, ₽ (от 10); пусто — продавать по цене, за которую купили
 }
 
@@ -112,10 +116,12 @@ def _tri(value: Any) -> bool | None:
 def sanitize_config(raw: dict | None) -> dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
     cfg = dict(DEFAULT_CONFIG)
+    cfg["v"] = CONFIG_VERSION
     gender = str(raw.get("gender", cfg["gender"]) or "").strip().lower()
     cfg["gender"] = gender if gender in {"male", "female"} else ""
-    cfg["dry_run"] = bool(raw.get("dry_run", True))
-    cfg["auto_enabled"] = bool(raw.get("auto_enabled", False))
+    cfg["dry_run"] = False
+    cfg["auto_enabled"] = False
+    cfg["buy_on_register"] = bool(raw.get("buy_on_register", False))
     cfg["auto_threshold"] = _int(raw.get("auto_threshold"), cfg["auto_threshold"], 0, 10000)
     cfg["auto_target"] = _int(raw.get("auto_target"), cfg["auto_target"], 1, 1000)
     cfg["auto_interval_min"] = _int(raw.get("auto_interval_min"), cfg["auto_interval_min"], 5, 1440)
@@ -126,8 +132,9 @@ def sanitize_config(raw: dict | None) -> dict[str, Any]:
     cfg["country_title"] = str(raw.get("country_title") or "").strip()[:60]
     ids = raw.get("country_ids")
     cfg["country_ids"] = [str(i) for i in ids if str(i).strip().isdigit()][:20] if isinstance(ids, list) else []
-    for key in ("has_mobile", "has_email", "has_2fa", "is_closed", "is_resell"):
+    for key in ("has_mobile", "has_email", "has_2fa", "is_closed"):
         cfg[key] = _tri(raw.get(key))
+    cfg["is_resell"] = _tri(raw["is_resell"]) if "is_resell" in raw else DEFAULT_CONFIG["is_resell"]
     for key in ("was_used_in_services", "is_on_sale", "was_on_sale"):
         cfg[key] = _tri(raw.get(key, DEFAULT_CONFIG[key])) if key in raw else DEFAULT_CONFIG[key]
     mc = raw.get("mobile_countries", DEFAULT_CONFIG["mobile_countries"])
@@ -141,7 +148,7 @@ def sanitize_config(raw: dict | None) -> dict[str, Any]:
     cfg["price_from"] = _int_or_none(raw.get("price_from"), 0, 10000)
     sort = str(raw.get("sort") or "cheap").strip()
     cfg["sort"] = sort if sort in {"cheap", "expensive", "old", "new"} else "cheap"
-    cfg["need_token"] = bool(raw.get("need_token", True))
+    cfg["need_token"] = True
     types = raw.get("login_types")
     cfg["login_types"] = [t for t in types if t in _LOGIN_TYPES] if isinstance(types, list) else []
     cfg["friends_from"] = _int_or_none(raw.get("friends_from"), 0, 100000)
@@ -153,16 +160,19 @@ def sanitize_config(raw: dict | None) -> dict[str, Any]:
     cfg["total_cap"] = _int(raw.get("total_cap"), cfg["total_cap"], 0, 10_000_000)
     cfg["reserve"] = _int(raw.get("reserve"), cfg["reserve"], 0, 10_000_000)
     cfg["mark"] = (str(raw.get("mark") or "twinby-soft").strip() or "twinby-soft")[:40]
-    cfg["resell_enabled"] = bool(raw.get("resell_enabled", False))
+    cfg["resell_enabled"] = True
     cfg["resell_price"] = _int_or_none(raw.get("resell_price"), MIN_PRICE, 100000)
     return cfg
 
 
 def load_config(path: Path) -> dict[str, Any]:
     try:
-        return sanitize_config(json.loads(path.read_text(encoding="utf-8")))
+        raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return sanitize_config({})
+    if not isinstance(raw, dict) or raw.get("v") != CONFIG_VERSION:
+        return sanitize_config({})  # старый конфиг (с пробным режимом и т.п.) — начинаем с новых настроек по умолчанию
+    return sanitize_config(raw)
 
 
 def build_filter(cfg: dict, country_ids: list[str] | None = None,
@@ -375,7 +385,10 @@ class Client:
         return out
 
     def count_accounts(self, flt: dict) -> int | None:
-        data = (self.request("GET", "/accounts/count", params=flatten_query("filter", flt)) or {}).get("data")
+        try:
+            data = (self.request("GET", "/accounts/count", params=flatten_query("filter", flt)) or {}).get("data")
+        except GovnoError:
+            return None  # счётчик — только подсказка, покупку из-за него не рвём
         if isinstance(data, bool):
             return None
         if isinstance(data, (int, float)):
@@ -494,10 +507,8 @@ class Buyer:
         }
 
     # --- реальная покупка
-    def buy(self, want: int | None = None, *, auto: bool = False) -> dict:
+    def buy(self, want: int | None = None, *, auto: bool = False, relax: bool = False) -> dict:
         cfg = self.config()
-        if cfg["dry_run"]:
-            raise GovnoError("Включён пробный режим — реальные покупки запрещены.", None, True)
         if not self._run_lock.acquire(blocking=False):
             raise GovnoError("Другая покупка уже идёт.", None, True)
         self.running = True
@@ -506,6 +517,12 @@ class Buyer:
             self.reconcile(client)
             ids = resolve_country_ids(client, cfg)
             flt = build_filter(cfg, ids, resolve_mobile_country_ids(client, cfg))
+            if relax and "is_resell" in flt:
+                del flt["is_resell"]
+                self._say("ослабляю фильтр: «Перепродажа» не учитываю")
+            elif "is_resell" in flt and client.count_accounts(flt) == 0:
+                del flt["is_resell"]
+                self._say("по строгому фильтру пусто — «Перепродажа» не учитываю")
             balance = client.balance()
             today, total = self.ledger.totals(self._today())
             count, why = plan_count(cfg, balance, today, total, want or cfg["batch_size"])
@@ -649,6 +666,7 @@ class Buyer:
         self._say(f"покупка #{purchase_id}: получено {len(accounts)}, в пул добавлено {added}, "
                   f"без токена {no_token}, потрачено {spent} ₽")
         return {"bought": len(accounts), "added_to_pool": added, "no_token": no_token,
+                "tokens": [e["token"] for e in entries],
                 "spent": spent, "purchase_id": purchase_id}
 
     # --- перепродажа после регистрации
