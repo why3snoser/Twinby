@@ -267,7 +267,10 @@ class Ledger:
     def counted(row: dict) -> float:
         status = row.get("status")
         if status == "done":
-            return float(row.get("spent") or 0)
+            spent = float(row.get("spent") or 0)
+            reserved = float(row.get("reserved") or 0)
+            # цена каждого аккаунта ограничена фильтром price.to, поэтому сумма не может превышать резерв
+            return min(spent, reserved) if reserved > 0 else spent
         if status in {"pending", "unknown"}:
             return float(row.get("reserved") or 0)
         return 0.0
@@ -528,31 +531,60 @@ class Buyer:
                 self.ledger.update(entry_id, status="unknown", note="нет id покупки в ответе")
                 raise GovnoError("в ответе нет id покупки — резерв удержан, проверь govno.to", None, False)
             self.ledger.update(entry_id, purchase_id=purchase_id)
-            return self._finish(client, entry_id, purchase_id, reserved)
+            return self._finish(client, entry_id, purchase_id, reserved, count)
         finally:
             client.close()
             self.running = False
             self._run_lock.release()
 
-    def collect(self, purchase_id: int) -> dict:
-        """Забрать результат уже созданной покупки (если ждать не дождались)."""
+    def collect(self, purchase_id: int, force: bool = False) -> dict:
+        """Забрать результат уже созданной покупки (если ждать не дождались или нужно перечитать)."""
         row = self.ledger.find_by_purchase(purchase_id)
         if row is None:
             raise GovnoError("такой покупки нет в журнале софта", None, True)
-        if row.get("status") == "done":
+        if row.get("status") == "done" and not force:
             raise GovnoError("эта покупка уже забрана", None, True)
         if not self._run_lock.acquire(blocking=False):
             raise GovnoError("Другая покупка уже идёт.", None, True)
         self.running = True
         client = self._client()
         try:
-            return self._finish(client, row["id"], purchase_id, float(row.get("reserved") or 0))
+            return self._finish(client, row["id"], purchase_id, float(row.get("reserved") or 0),
+                                int(row.get("count") or 1))
         finally:
             client.close()
             self.running = False
             self._run_lock.release()
 
-    def _finish(self, client: Client, entry_id: str, purchase_id: int, reserved: float) -> dict:
+    def _purchased_accounts(self, client: Client, purchase_id: int, expected: int) -> list[dict]:
+        """Аккаунты именно этой покупки: через логи покупки (надёжно), запасной путь — список с локальной проверкой purchase_id."""
+        ids: list[int] = []
+        try:
+            logs = client.request("GET", f"/account_purchases/{purchase_id}/logs") or {}
+            for row in logs.get("data") or []:
+                if isinstance(row, dict) and row.get("status") == "completed" and row.get("account_id"):
+                    ids.append(int(row["account_id"]))
+        except GovnoError:
+            ids = []
+        accounts: list[dict] = []
+        for aid in ids[:expected]:
+            resp = client.request("GET", f"/accounts/{aid}")
+            acc = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else resp
+            if isinstance(acc, dict):
+                accounts.append(acc)
+        if accounts:
+            return accounts
+        for extra_status in (None, "purchased", "sold"):
+            flt: dict[str, Any] = {"account_purchase_id": purchase_id}
+            if extra_status:
+                flt["status"] = extra_status
+            # фильтр на стороне магазина мог не сработать — берём только то, что явно принадлежит покупке
+            found = [a for a in client.list_accounts(flt, sort=None, pages=3) if a.get("purchase_id") == purchase_id]
+            if found:
+                return found[:expected]
+        return []
+
+    def _finish(self, client: Client, entry_id: str, purchase_id: int, reserved: float, expected: int = 1) -> dict:
         status = ""
         for _ in range(60):  # до ~3 минут
             info = ((client.request("GET", f"/account_purchases/{purchase_id}") or {}).get("data") or {})
@@ -569,14 +601,7 @@ class Buyer:
             self._say(f"покупка #{purchase_id} ещё не завершена — нажми «Забрать» позже")
             return {"bought": 0, "purchase_id": purchase_id, "pending": True}
 
-        accounts: list[dict] = []
-        for extra_status in (None, "purchased", "sold"):  # какой статус у купленных — документация не говорит
-            flt = {"account_purchase_id": purchase_id}
-            if extra_status:
-                flt["status"] = extra_status
-            accounts = client.list_accounts(flt, sort=None, pages=30)
-            if accounts:
-                break
+        accounts = self._purchased_accounts(client, purchase_id, expected)
         entries: list[dict] = []
         spent = 0
         no_token = 0
@@ -590,6 +615,7 @@ class Buyer:
             password = str(acc.get("password") or acc.get("original_password") or "")
             entries.append({"id": login, "pass": password, "token": token, "govno_id": acc.get("id")})
         added = self._pool_add(entries) if entries else 0
+        spent = min(spent, reserved) if reserved > 0 else spent
         if accounts or status == "failed":
             self.ledger.update(entry_id, status="done", spent=spent,
                                note=f"получено {len(accounts)}, в пул {added}, без токена {no_token}")

@@ -3406,6 +3406,7 @@ PAGE_SETTINGS = r"""
     <button class="go" type="button" id="gvSave">Сохранить настройки</button>
     <button class="go" type="button" id="gvPreview">Проверить (без покупки)</button>
     <button class="go danger" type="button" id="gvBuy">Купить сейчас</button>
+    <button class="go" type="button" id="gvCollect">Забрать последнюю покупку заново</button>
     <button class="go" type="button" id="gvResell">Перепродать сейчас</button>
     <button class="go" type="button" id="gvRefresh">Обновить</button>
     <button class="go" type="button" id="gvReset">Сбросить критерии</button>
@@ -3464,6 +3465,14 @@ PAGE_SETTINGS = r"""
       return d;
     }).catch(function(e){status.textContent='Ошибка: '+e.message;});
   }
+  $('gvCollect').onclick=function(){
+    call('/api/govno/state').then(function(d){
+      var row=(d.ledger||[]).filter(function(r){return r.purchase_id;})[0];
+      if(!row) throw new Error('Покупок ещё не было.');
+      return call('/api/govno/collect',{purchase_id:row.purchase_id,force:true}).then(function(){
+        status.textContent='Забираю покупку #'+row.purchase_id+', смотри журнал.'; setTimeout(function(){refresh(false);},4000);});
+    }).catch(function(e){status.textContent='Ошибка: '+e.message;});
+  };
   $('gvResell').onclick=function(){
     call('/api/govno/config',read()).then(function(){return call('/api/govno/resell',{});}).then(function(){
       status.textContent='Перепродажа запущена, смотри журнал.'; setTimeout(function(){refresh(false);},4000);
@@ -7878,7 +7887,7 @@ def api_govno_collect():
     buyer = _govno_buyer()
     if buyer.running:
         return jsonify(ok=False, error="Покупка уже идёт."), 409
-    _govno_background("забрать", buyer.collect, purchase_id)
+    _govno_background("забрать", buyer.collect, purchase_id, bool(data.get("force")))
     return jsonify(ok=True, started=True)
 
 
