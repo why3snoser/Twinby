@@ -3368,7 +3368,7 @@ PAGE_SETTINGS = r"""
   <p class="hint">Софт покупает аккаунты в govno.to за баланс магазина и сам кладёт их в пул VK-токенов выше.
     Нужна переменная <b>GOVNO_API_TOKEN</b> (токен магазина). Пароль (<b>GOVNO_BUY_KEY</b>) необязателен.
     Критерии — те же, что в фильтре на сайте. Пока стоит галка «Пробный режим», ничего не покупается — кнопка «Проверить» только показывает, что нашлось и сколько стоило бы.</p>
-  <label class="l">Пароль (только если задан GOVNO_BUY_KEY) <input type="password" id="gvKey" autocomplete="off" style="max-width:260px"></label>
+  <label class="l">Пароль (только если задан GOVNO_BUY_KEY) <input type="text" id="gvKey" name="gv-pass-x" autocomplete="off" autocapitalize="off" spellcheck="false" style="max-width:260px;-webkit-text-security:disc"></label>
   <p class="hint" id="gvStatus">Нажми «Обновить».</p>
   <div id="gvForm" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px 14px;margin:10px 0">
     <label class="l">Пол <select id="gv_gender"><option value="">любой</option><option value="female">женский</option><option value="male">мужской</option></select></label>
@@ -3405,6 +3405,7 @@ PAGE_SETTINGS = r"""
     <button class="go" type="button" id="gvPreview">Проверить (без покупки)</button>
     <button class="go danger" type="button" id="gvBuy">Купить сейчас</button>
     <button class="go" type="button" id="gvRefresh">Обновить</button>
+    <button class="go" type="button" id="gvReset">Сбросить критерии</button>
   </div>
   <pre id="gvOut" class="hint" style="white-space:pre-wrap;margin-top:10px"></pre>
 </fieldset>
@@ -3460,6 +3461,11 @@ PAGE_SETTINGS = r"""
     }).catch(function(e){status.textContent='Ошибка: '+e.message;});
   }
   $('gvRefresh').onclick=function(){refresh(true);};
+  $('gvReset').onclick=function(){
+    if(!confirm('Сбросить все критерии и лимиты к значениям по умолчанию? Пробный режим включится.')) return;
+    call('/api/govno/config',{}).then(function(d){fill(d.config);status.textContent='Критерии сброшены, пробный режим включён.';return refresh(false);})
+      .catch(function(e){status.textContent='Ошибка: '+e.message;});
+  };
   $('gvSave').onclick=function(){
     call('/api/govno/config',read()).then(function(d){fill(d.config);status.textContent='Настройки сохранены.';return refresh(false);})
       .catch(function(e){status.textContent='Ошибка: '+e.message;});
@@ -3483,7 +3489,7 @@ PAGE_SETTINGS = r"""
       var t=0, iv=setInterval(function(){refresh(false).then(function(d){ if((d&&!d.running)||++t>60) clearInterval(iv);});},3000);
     }).catch(function(e){status.textContent='Ошибка: '+e.message;});
   };
-  if(keyEl.value) refresh(true);
+  refresh(true);
 })();
 </script>
 
