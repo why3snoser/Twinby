@@ -4180,6 +4180,8 @@ def _try_random_photo(c, tee) -> str:
                    files={"file": (fname, data, mime)})
             tee(f"  фото принято: {fname}")
             return fname
+        except _AccountBlockedError:
+            raise
         except RuntimeError as e:
             tee(f"  фото отклонено ({fname}): {e}")
             continue
