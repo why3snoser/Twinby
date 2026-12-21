@@ -3396,6 +3396,8 @@ PAGE_SETTINGS = r"""
     <label class="l">Всегда оставлять на балансе, ₽ <input type="number" id="gv_reserve" min="0"></label>
   </div>
   <label class="l"><input type="checkbox" id="gv_need_token"> Только аккаунты с VK-токеном (нужны для регистрации)</label>
+  <label class="l"><input type="checkbox" id="gv_resell_enabled"> Перепродавать в govno.to после успешной регистрации в Twinby, цена, ₽:
+    <input type="number" id="gv_resell_price" min="10" style="width:90px"> (нужны права токена на публикацию/изменение аккаунтов)</label>
   <label class="l"><input type="checkbox" id="gv_dry_run"> Пробный режим (ничего не покупать)</label>
   <label class="l"><input type="checkbox" id="gv_auto_enabled"> Докупать автоматически: когда свободных токенов в пуле меньше
     <input type="number" id="gv_auto_threshold" min="0" style="width:70px"> — докупать до
@@ -3404,6 +3406,7 @@ PAGE_SETTINGS = r"""
     <button class="go" type="button" id="gvSave">Сохранить настройки</button>
     <button class="go" type="button" id="gvPreview">Проверить (без покупки)</button>
     <button class="go danger" type="button" id="gvBuy">Купить сейчас</button>
+    <button class="go" type="button" id="gvResell">Перепродать сейчас</button>
     <button class="go" type="button" id="gvRefresh">Обновить</button>
     <button class="go" type="button" id="gvReset">Сбросить критерии</button>
   </div>
@@ -3416,8 +3419,8 @@ PAGE_SETTINGS = r"""
   var keyEl=$('gvKey'), out=$('gvOut'), status=$('gvStatus');
   try{keyEl.value=localStorage.getItem('govnoKey')||'';}catch(e){}
   var TRI=['has_mobile','has_email','has_2fa','is_closed','is_resell','was_used_in_services','is_on_sale','was_on_sale'];
-  var NUM=['age_from','age_to','friends_from','price_from','sold_from','sold_to','max_price','batch_size','daily_cap','total_cap','reserve','auto_threshold','auto_target'];
-  var CHK=['need_token','dry_run','auto_enabled'];
+  var NUM=['age_from','age_to','friends_from','price_from','sold_from','sold_to','max_price','batch_size','daily_cap','total_cap','reserve','auto_threshold','auto_target','resell_price'];
+  var CHK=['need_token','dry_run','auto_enabled','resell_enabled'];
   var SEL=['gender','sort'], TXT=['country_title','mobile_countries'];
   function call(path,body){
     try{localStorage.setItem('govnoKey',keyEl.value);}catch(e){}
@@ -3447,6 +3450,7 @@ PAGE_SETTINGS = r"""
     if(d.balance_error) lines.push('Баланс: ошибка '+d.balance_error);
     lines.push('Потрачено: сегодня '+d.spent_today+' ₽, всего '+d.spent_total+' ₽');
     lines.push('Пул VK-токенов: свободно '+d.pool.available+' из '+d.pool.total);
+    lines.push('Перепродажа: ждут '+d.resell_waiting+', выставлено '+d.resold);
     if(d.running) lines.push('Сейчас идёт покупка…');
     if(d.ledger&&d.ledger.length){lines.push('','Последние покупки:');
       d.ledger.forEach(function(r){lines.push(' '+r.ts+' · '+r.status+' · заказано '+r.count+' · потрачено '+r.spent+' ₽'+(r.purchase_id?' · #'+r.purchase_id:'')+(r.note?' · '+r.note:''));});}
@@ -3460,6 +3464,11 @@ PAGE_SETTINGS = r"""
       return d;
     }).catch(function(e){status.textContent='Ошибка: '+e.message;});
   }
+  $('gvResell').onclick=function(){
+    call('/api/govno/config',read()).then(function(){return call('/api/govno/resell',{});}).then(function(){
+      status.textContent='Перепродажа запущена, смотри журнал.'; setTimeout(function(){refresh(false);},4000);
+    }).catch(function(e){status.textContent='Ошибка: '+e.message;});
+  };
   $('gvRefresh').onclick=function(){refresh(true);};
   $('gvReset').onclick=function(){
     if(!confirm('Сбросить все критерии и лимиты к значениям по умолчанию? Пробный режим включится.')) return;
@@ -7685,8 +7694,11 @@ def _govno_pool_add(entries: list[dict]) -> int:
                 continue
             if token in existing or (vk_id and vk_id in pending_ids):
                 continue
-            VK_POOL.append({"id": vk_id, "pass": str(item.get("pass") or ""), "token": token,
-                            "used": False, "user_id": "", "name": "", "error": None})
+            row = {"id": vk_id, "pass": str(item.get("pass") or ""), "token": token,
+                   "used": False, "user_id": "", "name": "", "error": None}
+            if item.get("govno_id"):
+                row["govno_id"] = item["govno_id"]
+            VK_POOL.append(row)
             existing.add(token)
             if vk_id:
                 pending_ids.add(vk_id)
@@ -7694,6 +7706,22 @@ def _govno_pool_add(entries: list[dict]) -> int:
         if added:
             _save_vk_pool(VK_POOL)
     return added
+
+
+def _govno_resell_candidates() -> list[dict]:
+    """Купленные в govno.to аккаунты, по которым регистрация в Twinby прошла успешно и перепродажа ещё не сделана."""
+    with ACCOUNTS_LOCK:
+        return [dict(e) for e in VK_POOL
+                if e.get("govno_id") and e.get("used") and e.get("user_id") and not e.get("error")
+                and not e.get("resold") and not e.get("resell_failed")]
+
+
+def _govno_pool_mark(govno_id, **fields) -> None:
+    with ACCOUNTS_LOCK:
+        for entry in VK_POOL:
+            if entry.get("govno_id") == govno_id:
+                entry.update(fields)
+        _save_vk_pool(VK_POOL)
 
 
 def _govno_buyer() -> "govno_buyer.Buyer":
@@ -7704,6 +7732,7 @@ def _govno_buyer() -> "govno_buyer.Buyer":
                 token=os.environ.get("GOVNO_API_TOKEN", "").strip(),
                 config_path=GOVNO_CONFIG_FILE, ledger_path=GOVNO_LEDGER_FILE,
                 pool_add=_govno_pool_add, pool_free=lambda: _vk_pool_stats()["available"],
+                pool_resell_candidates=_govno_resell_candidates, pool_mark=_govno_pool_mark,
                 today=_today_key_iso)
         return _GOVNO_BUYER
 
@@ -7733,6 +7762,7 @@ def _govno_need_token():
 def _govno_boot() -> None:
     if os.environ.get("GOVNO_API_TOKEN", "").strip():
         _govno_buyer().start_auto()
+        _govno_buyer().start_resell_loop()
 
 
 @app.route("/api/govno/state", methods=["GET"])
@@ -7745,7 +7775,9 @@ def api_govno_state():
     out = {"ok": True, "token_set": bool(os.environ.get("GOVNO_API_TOKEN", "").strip()),
            "config": buyer.config(), "pool": _vk_pool_stats(), "running": buyer.running,
            "log": list(buyer.log)[-25:], "ledger": buyer.ledger.recent(8),
-           "spent_today": today, "spent_total": total}
+           "spent_today": today, "spent_total": total,
+           "resell_waiting": len(_govno_resell_candidates()),
+           "resold": sum(1 for e in VK_POOL if e.get("resold"))}
     if request.args.get("remote") == "1" and out["token_set"]:
         try:
             client = govno_buyer.Client(os.environ["GOVNO_API_TOKEN"])
@@ -7817,6 +7849,19 @@ def api_govno_buy():
     except (TypeError, ValueError):
         want = None
     _govno_background("покупка", buyer.buy, want)
+    return jsonify(ok=True, started=True)
+
+
+@app.route("/api/govno/resell", methods=["POST"])
+def api_govno_resell():
+    denied = _govno_gate() or _govno_need_token()
+    if denied is not None:
+        return denied
+    buyer = _govno_buyer()
+    cfg = buyer.config()
+    if not cfg["resell_enabled"] or cfg["resell_price"] is None:
+        return jsonify(ok=False, error="Включи перепродажу и задай цену, затем сохрани настройки."), 400
+    _govno_background("перепродажа", buyer.resell_sweep)
     return jsonify(ok=True, started=True)
 
 

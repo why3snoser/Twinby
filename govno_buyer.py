@@ -61,6 +61,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "total_cap": 1500,        # потолок трат за всё время, ₽ (0 = покупки запрещены)
     "reserve": 0,             # сколько ₽ всегда оставлять на балансе
     "mark": "twinby-soft",
+    "resell_enabled": False,  # после успешной регистрации в Twinby выставлять аккаунт на продажу в govno.to
+    "resell_price": None,     # цена перепродажи, ₽ (от 10); пока не задана — перепродажа не работает
 }
 
 _LOGIN_TYPES = {"password", "token", "password_token", "cookies", "no"}
@@ -150,6 +152,8 @@ def sanitize_config(raw: dict | None) -> dict[str, Any]:
     cfg["total_cap"] = _int(raw.get("total_cap"), cfg["total_cap"], 0, 10_000_000)
     cfg["reserve"] = _int(raw.get("reserve"), cfg["reserve"], 0, 10_000_000)
     cfg["mark"] = (str(raw.get("mark") or "twinby-soft").strip() or "twinby-soft")[:40]
+    cfg["resell_enabled"] = bool(raw.get("resell_enabled", False))
+    cfg["resell_price"] = _int_or_none(raw.get("resell_price"), MIN_PRICE, 100000)
     return cfg
 
 
@@ -427,6 +431,8 @@ def resolve_country_ids(client: Client, cfg: dict) -> list[str]:
 class Buyer:
     def __init__(self, *, token: str, config_path: Path, ledger_path: Path,
                  pool_add: Callable[[list[dict]], int], pool_free: Callable[[], int],
+                 pool_resell_candidates: Callable[[], list[dict]] | None = None,
+                 pool_mark: Callable[..., None] | None = None,
                  transport: httpx.BaseTransport | None = None, sleep: Callable[[float], None] = time.sleep,
                  today: Callable[[], str] | None = None):
         self._token = token
@@ -434,6 +440,8 @@ class Buyer:
         self.ledger = Ledger(ledger_path)
         self._pool_add = pool_add
         self._pool_free = pool_free
+        self._pool_resell_candidates = pool_resell_candidates or (lambda: [])
+        self._pool_mark = pool_mark or (lambda govno_id, **fields: None)
         self._transport = transport
         self._sleep = sleep
         self._today = today or (lambda: datetime.now().strftime("%Y-%m-%d"))
@@ -580,7 +588,7 @@ class Buyer:
                 no_token += 1
                 continue
             password = str(acc.get("password") or acc.get("original_password") or "")
-            entries.append({"id": login, "pass": password, "token": token})
+            entries.append({"id": login, "pass": password, "token": token, "govno_id": acc.get("id")})
         added = self._pool_add(entries) if entries else 0
         if accounts or status == "failed":
             self.ledger.update(entry_id, status="done", spent=spent,
@@ -591,6 +599,55 @@ class Buyer:
                   f"без токена {no_token}, потрачено {spent} ₽")
         return {"bought": len(accounts), "added_to_pool": added, "no_token": no_token,
                 "spent": spent, "purchase_id": purchase_id}
+
+    # --- перепродажа после регистрации
+    def resell_sweep(self) -> dict:
+        """Выставляет на продажу в govno.to купленные аккаунты, которые уже успешно зарегистрированы в Twinby."""
+        cfg = self.config()
+        price = cfg["resell_price"]
+        if not cfg["resell_enabled"] or price is None:
+            return {"resold": 0, "failed": 0, "skipped": "перепродажа выключена или не задана цена"}
+        items = self._pool_resell_candidates()
+        if not items:
+            return {"resold": 0, "failed": 0}
+        client = self._client()
+        resold = failed = 0
+        try:
+            for item in items:
+                gid = item.get("govno_id")
+                if not gid:
+                    continue
+                body = {"price": price, "was_used_in_services": True, "mark": cfg["mark"]}
+                try:
+                    client.request("POST", f"/accounts/{int(gid)}/resell", body=body)
+                except GovnoError as exc:
+                    attempts = int(item.get("resell_attempts") or 0) + 1
+                    if exc.definite_failure or attempts >= 3:
+                        self._pool_mark(gid, resell_failed=True, resell_error=str(exc)[:200], resell_attempts=attempts)
+                        self._say(f"перепродажа #{gid} не удалась: {exc}")
+                    else:
+                        self._pool_mark(gid, resell_attempts=attempts)
+                    failed += 1
+                    continue
+                self._pool_mark(gid, resold=True, resold_price=price)
+                resold += 1
+                self._say(f"аккаунт #{gid} выставлен на продажу за {price} ₽")
+        finally:
+            client.close()
+        return {"resold": resold, "failed": failed}
+
+    def start_resell_loop(self) -> threading.Thread:
+        def loop() -> None:
+            while True:
+                try:
+                    self.resell_sweep()
+                except Exception as exc:
+                    self._say(f"перепродажа: ошибка {type(exc).__name__}")
+                self._sleep(60)
+
+        thread = threading.Thread(target=loop, name="govno-resell", daemon=True)
+        thread.start()
+        return thread
 
     # --- автодокупка
     def auto_tick(self) -> None:
