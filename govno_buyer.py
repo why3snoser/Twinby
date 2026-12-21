@@ -62,7 +62,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "reserve": 0,             # сколько ₽ всегда оставлять на балансе
     "mark": "twinby-soft",
     "resell_enabled": False,  # после успешной регистрации в Twinby выставлять аккаунт на продажу в govno.to
-    "resell_price": None,     # цена перепродажи, ₽ (от 10); пока не задана — перепродажа не работает
+    "resell_price": None,     # цена перепродажи, ₽ (от 10); пусто — продавать по цене, за которую купили
 }
 
 _LOGIN_TYPES = {"password", "token", "password_token", "cookies", "no"}
@@ -613,7 +613,7 @@ class Buyer:
                 no_token += 1
                 continue
             password = str(acc.get("password") or acc.get("original_password") or "")
-            entries.append({"id": login, "pass": password, "token": token, "govno_id": acc.get("id")})
+            entries.append({"id": login, "pass": password, "token": token, "govno_id": acc.get("id"), "govno_price": int(acc.get("price") or 0) or None})
         added = self._pool_add(entries) if entries else 0
         spent = min(spent, reserved) if reserved > 0 else spent
         if accounts or status == "failed":
@@ -630,9 +630,9 @@ class Buyer:
     def resell_sweep(self) -> dict:
         """Выставляет на продажу в govno.to купленные аккаунты, которые уже успешно зарегистрированы в Twinby."""
         cfg = self.config()
-        price = cfg["resell_price"]
-        if not cfg["resell_enabled"] or price is None:
-            return {"resold": 0, "failed": 0, "skipped": "перепродажа выключена или не задана цена"}
+        fixed = cfg["resell_price"]
+        if not cfg["resell_enabled"]:
+            return {"resold": 0, "failed": 0, "skipped": "перепродажа выключена"}
         items = self._pool_resell_candidates()
         if not items:
             return {"resold": 0, "failed": 0}
@@ -643,8 +643,16 @@ class Buyer:
                 gid = item.get("govno_id")
                 if not gid:
                     continue
-                body = {"price": price, "was_used_in_services": True, "mark": cfg["mark"]}
                 try:
+                    price = fixed if fixed is not None else item.get("govno_price")
+                    if price is None:  # запись без цены покупки — спросим магазин
+                        resp = client.request("GET", f"/accounts/{int(gid)}")
+                        acc = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else resp
+                        price = int((acc or {}).get("price") or 0) or None
+                    if price is None:
+                        raise GovnoError("не знаю цену покупки", None, True)
+                    price = max(MIN_PRICE, int(price))
+                    body = {"price": price, "was_used_in_services": True, "mark": cfg["mark"]}
                     client.request("POST", f"/accounts/{int(gid)}/resell", body=body)
                 except GovnoError as exc:
                     attempts = int(item.get("resell_attempts") or 0) + 1

@@ -3396,7 +3396,7 @@ PAGE_SETTINGS = r"""
     <label class="l">Всегда оставлять на балансе, ₽ <input type="number" id="gv_reserve" min="0"></label>
   </div>
   <label class="l"><input type="checkbox" id="gv_need_token"> Только аккаунты с VK-токеном (нужны для регистрации)</label>
-  <label class="l"><input type="checkbox" id="gv_resell_enabled"> Перепродавать в govno.to после успешной регистрации в Twinby, цена, ₽:
+  <label class="l"><input type="checkbox" id="gv_resell_enabled"> Перепродавать в govno.to после успешной регистрации в Twinby. Цена, ₽ (пусто = по цене покупки):
     <input type="number" id="gv_resell_price" min="10" style="width:90px"> (нужны права токена на публикацию/изменение аккаунтов)</label>
   <label class="l"><input type="checkbox" id="gv_dry_run"> Пробный режим (ничего не покупать)</label>
   <label class="l"><input type="checkbox" id="gv_auto_enabled"> Докупать автоматически: когда свободных токенов в пуле меньше
@@ -7691,6 +7691,7 @@ _GOVNO_BUYER_LOCK = threading.Lock()
 def _govno_pool_add(entries: list[dict]) -> int:
     """Кладёт купленные аккаунты (id/pass/token) в пул VK-токенов так же, как форма в Настройках."""
     added = 0
+    changed = False
     with ACCOUNTS_LOCK:
         existing = {entry.get("token") for entry in VK_POOL}
         pending_ids = {entry["id"] for entry in VK_POOL if entry.get("id") and not entry.get("used")}
@@ -7702,17 +7703,27 @@ def _govno_pool_add(entries: list[dict]) -> int:
             if _find_saved_account(vk_token=token, vk_id=vk_id) is not None:
                 continue
             if token in existing or (vk_id and vk_id in pending_ids):
+                for old in VK_POOL:  # уже в пуле: только дописываем данные магазина
+                    if old.get("token") == token:
+                        if item.get("govno_id") and not old.get("govno_id"):
+                            old["govno_id"] = item["govno_id"]
+                            changed = True
+                        if item.get("govno_price") and not old.get("govno_price"):
+                            old["govno_price"] = item["govno_price"]
+                            changed = True
                 continue
             row = {"id": vk_id, "pass": str(item.get("pass") or ""), "token": token,
                    "used": False, "user_id": "", "name": "", "error": None}
             if item.get("govno_id"):
                 row["govno_id"] = item["govno_id"]
+            if item.get("govno_price"):
+                row["govno_price"] = item["govno_price"]
             VK_POOL.append(row)
             existing.add(token)
             if vk_id:
                 pending_ids.add(vk_id)
             added += 1
-        if added:
+        if added or changed:
             _save_vk_pool(VK_POOL)
     return added
 
@@ -7868,8 +7879,8 @@ def api_govno_resell():
         return denied
     buyer = _govno_buyer()
     cfg = buyer.config()
-    if not cfg["resell_enabled"] or cfg["resell_price"] is None:
-        return jsonify(ok=False, error="Включи перепродажу и задай цену, затем сохрани настройки."), 400
+    if not cfg["resell_enabled"]:
+        return jsonify(ok=False, error="Включи перепродажу и сохрани настройки."), 400
     _govno_background("перепродажа", buyer.resell_sweep)
     return jsonify(ok=True, started=True)
 
