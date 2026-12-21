@@ -1130,6 +1130,8 @@ TRAFFIK_ROSTER.on_premium_sync = _sync_traffik_premium
 ACCOUNT_PROXY_CHANGED = threading.Condition(ACCOUNTS_LOCK)
 ACCOUNT_STAT_FIELDS = ("likes_done", "skips_done", "messages_sent")
 ACCOUNT_IMPORT_LOCK = threading.Lock()
+BULK_REGISTER_JOB_LOCK = threading.Lock()
+BULK_REGISTER_JOB: dict | None = None  # {"id","done","log","result"} — одна активная задача
 ACCOUNT_BLOCKED_MESSAGE = "Анкета заблокирована."
 ACCOUNT_MODERATION_CHECK_INTERVAL = 600
 ACCOUNT_MODERATION_CHECKS: dict[str, tuple[int, float]] = {}
@@ -6010,28 +6012,38 @@ function runBulkRegister(name,count){
   if(accountImportPending){logMsg('Добавление аккаунтов уже выполняется.');return;}
   accountImportPending=true;
   logMsg('--- '+name+': регистрирую '+count+' анкет(у) из пула VK-токенов (VK→JWT, онбординг, фото, видео) ---');
+  let shown=0;
+  const poll=(jobId)=>{
+    fetch('/api/bulk-register/status?job_id='+encodeURIComponent(jobId)).then(r=>r.json()).then(st=>{
+      (st.log||[]).slice(shown).forEach(line=>logMsg('  '+line));
+      shown=(st.log||[]).length;
+      if(!st.done){setTimeout(()=>poll(jobId),1500);return;}
+      const d=st.result||{};
+      logMsg('Зарегано '+(d.registered||0)+' из '+(d.requested||count)+' запрошенных.');
+      if(d.bought) logMsg('Куплено новых аккаунтов: '+d.bought);
+      (d.buy_notes||[]).forEach(n=>logMsg('  ⚠️ '+n));
+      (d.results||[]).forEach(r=>{
+        if(r.existing){logSavedAccount(r);return;}
+        if(r.ok){
+          const onb=r.onboarded?'онбординг ✅':'онбординг ❌ ('+(onboardingErrorText(r.onboard_error)||'?')+')';
+          const vid=r.video_verified?'видео ✅':'видео —';
+          logMsg('  '+(r.onboarded?'✅':'⚠️')+' '+r.label+' — '+(r.name||'без имени')+' (id='+r.user_id+') · '+(r.city||'город не задан')+' · '+onb+' · '+vid+' · proxy '+(r.proxy||'—'));
+        } else {
+          logMsg('  ❌ '+(r.token||'')+' — '+(r.error||'ошибка'));
+        }
+      });
+      loadVkPoolStats();
+      void loadAccountsCache(renderPresets).catch(error=>logMsg(error.message));
+      accountImportPending=false;
+    }).catch(e=>{logMsg('Ошибка опроса: '+e);setTimeout(()=>poll(jobId),3000);});
+  };
   fetch('/api/bulk-register',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({count:count,label_prefix:name})})
   .then(r=>r.json()).then(d=>{
-    if(!d.ok){logMsg('Ошибка: '+(d.error||'unknown'));return;}
-    if(d.running){logMsg('Предыдущий запуск ещё выполняется.');return;}
-    logMsg('Зарегано '+d.registered+' из '+d.requested+' запрошенных:');
-    if(d.bought) logMsg('Куплено новых аккаунтов: '+d.bought);
-    (d.buy_notes||[]).forEach(n=>logMsg('  ⚠️ '+n));
-    (d.results||[]).forEach(r=>{
-      if(r.existing){logSavedAccount(r);return;}
-      if(r.ok){
-        const onb=r.onboarded?'онбординг ✅':'онбординг ❌ ('+(onboardingErrorText(r.onboard_error)||'?')+')';
-        const vid=r.video_verified?'видео ✅':'видео —';
-        logMsg('  '+(r.onboarded?'✅':'⚠️')+' '+r.label+' — '+(r.name||'без имени')+' (id='+r.user_id+') · '+(r.city||'город не задан')+' · '+onb+' · '+vid+' · proxy '+(r.proxy||'—'));
-      } else {
-        logMsg('  ❌ '+(r.token||'')+' — '+(r.error||'ошибка'));
-      }
-    });
-    loadVkPoolStats();
-    void loadAccountsCache(renderPresets).catch(error=>logMsg(error.message));
-  }).catch(e=>logMsg('Ошибка запроса: '+e))
-    .finally(()=>{accountImportPending=false;});
+    if(!d.ok){logMsg('Ошибка: '+(d.error||'unknown'));accountImportPending=false;return;}
+    if(d.running){logMsg('Предыдущий запуск ещё выполняется.');accountImportPending=false;return;}
+    poll(d.job_id);
+  }).catch(e=>{logMsg('Ошибка запроса: '+e);accountImportPending=false;});
 }
 
 function logSavedAccount(account){
@@ -6819,11 +6831,13 @@ def api_vk_pool_stats():
 
 
 @app.route("/api/bulk-register", methods=["POST"])
-@_single_account_import
 def api_bulk_register():
     """Берёт из пула VK-токенов (Настройки) до `count` неиспользованных,
     превращает каждый в Twinby JWT (_register_vk_token) и добавляет как
     новый аккаунт в ACCOUNTS (видно во вкладке «Аккаунты»).
+    Запускается в фоновом потоке (может идти несколько минут — покупка
+    в govno.to и онбординг с фото/видео не влезают в один HTTP-запрос),
+    прогресс читается через GET /api/bulk-register/status?job_id=...
     JSON: {count: int, label_prefix?: str}
     """
     data = request.get_json(force=True)
@@ -6847,7 +6861,41 @@ def api_bulk_register():
     except ValueError as exc:
         return jsonify(ok=False, error=str(exc)), 400
 
+    if not ACCOUNT_IMPORT_LOCK.acquire(blocking=False):
+        return jsonify(ok=True, running=True)
+
+    global BULK_REGISTER_JOB
+    job = {"id": uuid.uuid4().hex, "done": False, "log": [], "result": None}
+    with BULK_REGISTER_JOB_LOCK:
+        BULK_REGISTER_JOB = job
+
+    def _run():
+        try:
+            _bulk_register_worker(job, count, label_prefix, settings, feed_filter, buy_mode)
+        finally:
+            ACCOUNT_IMPORT_LOCK.release()
+
+    threading.Thread(target=_run, daemon=True, name="bulk-register").start()
+    return jsonify(ok=True, job_id=job["id"])
+
+
+@app.route("/api/bulk-register/status", methods=["GET"])
+def api_bulk_register_status():
+    job_id = request.args.get("job_id", "")
+    with BULK_REGISTER_JOB_LOCK:
+        job = BULK_REGISTER_JOB
+    if not job or job["id"] != job_id:
+        return jsonify(ok=True, done=True, log=[], result=None)
+    return jsonify(ok=True, done=job["done"], log=list(job["log"]), result=job["result"])
+
+
+def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: dict, feed_filter, buy_mode: bool) -> None:
     import random as _random
+    log = job["log"]
+
+    def say(msg: str) -> None:
+        log.append(msg)
+
     # ПОДТВЕРЖДЕНО багом (сессия 2026-11-23): раньше брался фиксированный
     # срез free_tokens[:count] — если хоть один токен в этом срезе оказывался
     # плохим (401 Authentication error и т.п.), счётчик "зарегано" просто
@@ -6859,124 +6907,152 @@ def api_bulk_register():
     registered = 0
     buy_notes: list[str] = []
     bought_total = 0
-    rounds = 3 if buy_mode else 1
-    for round_no in range(rounds):
-        if buy_mode:
-            need = count - registered
-            if need <= 0:
-                break
-            try:
-                bought = _govno_buyer().buy(need, relax=round_no > 0)
-            except govno_buyer.GovnoError as exc:
-                buy_notes.append(f"покупка: {exc}")
-                break
-            fresh = set(bought.get("tokens") or [])
-            bought_total += len(fresh)
-            if not fresh:
-                buy_notes.append(bought.get("reason") or "магазин ничего не продал по фильтру")
-                continue
-            free_tokens = [t for t in VK_POOL if not t.get("used") and t.get("token") in fresh]
-            if not free_tokens:
-                continue
-        for entry in free_tokens:
-            if registered >= count:
-                break
-            token = entry["token"]
-            r = None
-            known = _find_saved_account(vk_token=token, vk_id=entry.get("id"))
-            if known is None:
-                proxy = _get_next_proxy()  # закрепляется за аккаунтом навсегда
-
-                for attempt in range(1, 4):
-                    r = _register_vk_token(token, proxy=proxy)
-                    err = str(r.get("error") or "")
-                    busy = _is_transient_text(err) or any(w in err.lower() for w in ("занят", "busy", "conflict", " 409", " 423"))
-                    if r.get("ok") or not busy or attempt == 3:
-                        break
-                    time.sleep(4 * attempt)
-                    proxy = _get_next_proxy() or proxy
-                if not r.get("ok"):
-                    entry["error"] = r.get("error")
-                    if not busy:
-                        entry["used"] = True  # плохой/протухший токен — больше не пробуем его повторно
-                    results.append({"ok": False, "error": r.get("error"), "token": token[:24] + "..."})
+    try:
+        free_tokens = [t for t in VK_POOL if not t.get("used")]
+        rounds = 3 if buy_mode else 1
+        for round_no in range(rounds):
+            if buy_mode:
+                need = count - registered
+                if need <= 0:
+                    break
+                say(f"покупаю до {need} шт в govno.to (раунд {round_no + 1}/{rounds})" + (", без учёта «Перепродажа»" if round_no else ""))
+                try:
+                    bought = _govno_buyer().buy(need, relax=round_no > 0)
+                except govno_buyer.GovnoError as exc:
+                    note = f"покупка: {exc}"
+                    buy_notes.append(note)
+                    say(note)
+                    break
+                fresh = set(bought.get("tokens") or [])
+                bought_total += len(fresh)
+                if bought.get("pending"):
+                    # покупка не успела завершиться за ~3 минуты ожидания в govno.to —
+                    # деньги зарезервированы, аккаунты придут позже сами (см. _govno_boot
+                    # фоновый reconcile) или через кнопку «Забрать последнюю покупку заново»
+                    note = f"покупка #{bought.get('purchase_id')} долго обрабатывается в govno.to, забери её позже кнопкой «Забрать»"
+                    buy_notes.append(note)
+                    say(note)
                     continue
-                known = _find_saved_account(user_id=r.get("user_id"))
-            if known is not None:
-                if r and r.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED:
-                    _remember_account_blocked(*known)
-                result = _saved_account_result(known)
-                entry.update(used=True, user_id=result["user_id"], name=result["name"], error=None)
-                results.append(result)
-                continue
+                if not fresh:
+                    note = bought.get("reason") or "магазин ничего не продал по фильтру"
+                    buy_notes.append(note)
+                    say(note)
+                    continue
+                say(f"куплено {len(fresh)} шт с токеном, регистрирую их")
+                free_tokens = [t for t in VK_POOL if not t.get("used") and t.get("token") in fresh]
+                if not free_tokens:
+                    say("купленные аккаунты уже не в пуле (заняты раньше) — пропускаю раунд")
+                    continue
+            for entry in free_tokens:
+                if registered >= count:
+                    break
+                token = entry["token"]
+                r = None
+                known = _find_saved_account(vk_token=token, vk_id=entry.get("id"))
+                if known is None:
+                    proxy = _get_next_proxy()  # закрепляется за аккаунтом навсегда
 
-            label = _add_preset_account(f"{label_prefix}_{r.get('user_id') or uuid.uuid4().hex[:8]}", {
-                "vk_token": token,
-                "vk_id": entry.get("id", ""),
-                "vk_pass": entry.get("pass", ""),
-                "jwt": r["jwt"],
-                "moderation_status": r.get("moderation_status"),
-                "user_id": r.get("user_id", ""),
-                "name": r.get("name", ""),
-                "proxy": proxy,
-                "preset": label_prefix,
-                "verified": False,
-                "premium": False,
-                "likes_done": 0,
-                "skips_done": 0,
-                "messages_sent": 0,
-            })
-            entry["used"] = True
-            entry["user_id"] = r.get("user_id", "")
-            entry["name"] = r.get("name", "")
-            entry["error"] = None
-            registered += 1
-            _bump_daily_stat(label_prefix, "registered")
+                    for attempt in range(1, 4):
+                        r = _register_vk_token(token, proxy=proxy)
+                        err = str(r.get("error") or "")
+                        busy = _is_transient_text(err) or any(w in err.lower() for w in ("занят", "busy", "conflict", " 409", " 423"))
+                        if r.get("ok") or not busy or attempt == 3:
+                            break
+                        time.sleep(4 * attempt)
+                        proxy = _get_next_proxy() or proxy
+                    if not r.get("ok"):
+                        entry["error"] = r.get("error")
+                        if not busy:
+                            entry["used"] = True  # плохой/протухший токен — больше не пробуем его повторно
+                        results.append({"ok": False, "error": r.get("error"), "token": token[:24] + "..."})
+                        say(f"❌ {token[:24]}... — {r.get('error') or 'ошибка'}")
+                        _save_vk_pool(VK_POOL)
+                        continue
+                    known = _find_saved_account(user_id=r.get("user_id"))
+                if known is not None:
+                    if r and r.get("moderation_status") == ACCOUNT_MODERATION_BLOCKED:
+                        _remember_account_blocked(*known)
+                    result = _saved_account_result(known)
+                    entry.update(used=True, user_id=result["user_id"], name=result["name"], error=None)
+                    results.append(result)
+                    say(f"уже в списке: {result['label']}")
+                    _save_vk_pool(VK_POOL)
+                    continue
 
-            log_lines: list = []
-            tee = lambda m: log_lines.append(m)
-            onboard_ok, onboard_error, video_ok, city_name = True, "", False, None
-            try:
-                if _account_is_blocked(ACCOUNTS[label]):
-                    raise _AccountBlockedError(ACCOUNT_BLOCKED_MESSAGE)
-                c = _make_web_client(r["jwt"], False, tee, proxy=proxy)
-                res = _run_full_onboarding(c, settings, tee, preset=label_prefix,
-                                           label=label, feed_filter=feed_filter)
-                onboard_ok = bool(res.get("ok"))
-                onboard_error = res.get("error", "") if not onboard_ok else ""
-                video_ok = bool(res.get("video_verified"))
-                city_name = res.get("city")
-            except Exception as e:
-                onboard_ok = False
-                onboard_error = str(e)
+                label = _add_preset_account(f"{label_prefix}_{r.get('user_id') or uuid.uuid4().hex[:8]}", {
+                    "vk_token": token,
+                    "vk_id": entry.get("id", ""),
+                    "vk_pass": entry.get("pass", ""),
+                    "jwt": r["jwt"],
+                    "moderation_status": r.get("moderation_status"),
+                    "user_id": r.get("user_id", ""),
+                    "name": r.get("name", ""),
+                    "proxy": proxy,
+                    "preset": label_prefix,
+                    "verified": False,
+                    "premium": False,
+                    "likes_done": 0,
+                    "skips_done": 0,
+                    "messages_sent": 0,
+                })
+                entry["used"] = True
+                entry["user_id"] = r.get("user_id", "")
+                entry["name"] = r.get("name", "")
+                entry["error"] = None
+                registered += 1
+                _bump_daily_stat(label_prefix, "registered")
+                say(f"зарегистрирован {label} (id={r.get('user_id')}), запускаю онбординг...")
 
-            ACCOUNTS[label]["onboarded"] = onboard_ok
-            ACCOUNTS[label]["onboard_error"] = onboard_error
-            ACCOUNTS[label]["video_verified"] = video_ok
-            if onboard_ok:
-                ACCOUNTS[label]["profile_name"] = _profile_name(settings.get("name"))
-                ACCOUNTS[label]["profile_birthday"] = profile_birthday(res.get("birthday") or settings.get("birthday"))
-            city_name = city_name or ACCOUNTS[label].get("city")
-            if city_name:
-                ACCOUNTS[label]["city"] = city_name
-            results.append({
-                "ok": True, "label": label, "user_id": r.get("user_id"), "name": _account_display_name(ACCOUNTS[label]),
-                "onboarded": onboard_ok, "onboard_error": onboard_error, "video_verified": video_ok,
-                "city": city_name, "proxy": (proxy.split("@")[-1] if "@" in proxy else proxy),
-                "log": log_lines,
-            })
+                log_lines: list = []
+                tee = lambda m: log_lines.append(m)
+                onboard_ok, onboard_error, video_ok, city_name = True, "", False, None
+                try:
+                    if _account_is_blocked(ACCOUNTS[label]):
+                        raise _AccountBlockedError(ACCOUNT_BLOCKED_MESSAGE)
+                    c = _make_web_client(r["jwt"], False, tee, proxy=proxy)
+                    res = _run_full_onboarding(c, settings, tee, preset=label_prefix,
+                                               label=label, feed_filter=feed_filter)
+                    onboard_ok = bool(res.get("ok"))
+                    onboard_error = res.get("error", "") if not onboard_ok else ""
+                    video_ok = bool(res.get("video_verified"))
+                    city_name = res.get("city")
+                except Exception as e:
+                    onboard_ok = False
+                    onboard_error = str(e)
 
-            # небольшая случайная пауза между регистрациями, чтобы не долбить одновременно
-            time.sleep(_random.uniform(1.0, 2.5))
+                ACCOUNTS[label]["onboarded"] = onboard_ok
+                ACCOUNTS[label]["onboard_error"] = onboard_error
+                ACCOUNTS[label]["video_verified"] = video_ok
+                if onboard_ok:
+                    ACCOUNTS[label]["profile_name"] = _profile_name(settings.get("name"))
+                    ACCOUNTS[label]["profile_birthday"] = profile_birthday(res.get("birthday") or settings.get("birthday"))
+                city_name = city_name or ACCOUNTS[label].get("city")
+                if city_name:
+                    ACCOUNTS[label]["city"] = city_name
+                results.append({
+                    "ok": True, "label": label, "user_id": r.get("user_id"), "name": _account_display_name(ACCOUNTS[label]),
+                    "onboarded": onboard_ok, "onboard_error": onboard_error, "video_verified": video_ok,
+                    "city": city_name, "proxy": (proxy.split("@")[-1] if "@" in proxy else proxy),
+                    "log": log_lines,
+                })
+                say(("✅ " if onboard_ok else "⚠️ ") + f"{label} — {_account_display_name(ACCOUNTS[label])}"
+                    + (f" · онбординг не прошёл: {onboard_error}" if not onboard_ok else " · онбординг пройден"))
 
-    _save_accounts(ACCOUNTS)
-    _save_vk_pool(VK_POOL)
+                _save_accounts(ACCOUNTS)
+                _save_vk_pool(VK_POOL)
 
-    return jsonify({"ok": True, "registered": registered, "requested": count,
-                     "results": results, "pool_stats": _vk_pool_stats(),
-                     "proxy_stats": _proxy_pool_stats(),
-                     "bought": bought_total, "buy_notes": buy_notes})
-
+                # небольшая случайная пауза между регистрациями, чтобы не долбить одновременно
+                time.sleep(_random.uniform(1.0, 2.5))
+    except Exception as exc:
+        say(f"Ошибка фоновой задачи: {exc}")
+    finally:
+        _save_accounts(ACCOUNTS)
+        _save_vk_pool(VK_POOL)
+        job["result"] = {"ok": True, "registered": registered, "requested": count,
+                          "results": results, "pool_stats": _vk_pool_stats(),
+                          "proxy_stats": _proxy_pool_stats(),
+                          "bought": bought_total, "buy_notes": buy_notes}
+        job["done"] = True
 
 @app.route("/api/accounts/quick-add", methods=["POST"])
 @_single_account_import
