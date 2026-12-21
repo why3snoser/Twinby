@@ -3606,6 +3606,8 @@ document.addEventListener('DOMContentLoaded', loadCities);
   <legend>Пул фото для анкет</legend>
   <p class="hint">Загрузи сколько угодно фото — при регистрации анкеты софт случайно берёт одно из пула;
     если сервер его не примет («Bad photo»), берёт следующее случайное, пока не найдёт подходящее.</p>
+  <label class="l"><input type="checkbox" id="photoUniq" onchange="savePhotoUniq()" {{ 'checked' if f.photo_uniq }}> Уникализировать фото перед загрузкой в анкету (зеркало, яркость, контраст, лёгкий кроп, пережатие)</label>
+  <div id="photoUniqLog" role="status" style="margin:4px 0 10px;font-size:13px"></div>
   <input type="file" id="photoPoolFiles" multiple accept="image/*">
   <button type="button" class="go" onclick="uploadPhotoPool()" style="margin-top:6px">Добавить фото в пул</button>
   <button type="button" class="go danger" id="photoPoolClear" onclick="clearPhotoPool()" style="margin-top:6px" disabled>Очистить пул фото</button>
@@ -3710,6 +3712,15 @@ document.addEventListener('DOMContentLoaded', loadCities);
       clearing=false;
       $('extraPhotoPoolClear').disabled=!names.length;
     }
+  };
+  window.savePhotoUniq=function(){
+    const box=$('photoUniq');
+    const log=$('photoUniqLog');
+    log.innerText='Сохраняю...';
+    fetch('/settings/photo-uniq',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({on:box.checked})})
+      .then(r=>r.json().then(d=>{ if(!r.ok) throw new Error(d.error||('HTTP '+r.status)); return d; }))
+      .then(d=>{ log.innerText=d.on?'Сохранено: фото уникализируются.':'Сохранено: фото шлются как есть.'; })
+      .catch(e=>{ log.innerText='Ошибка сохранения: '+e.message; box.checked=!box.checked; });
   };
   window.saveExtraPhotoCount=function(){
     const select=$('extraPhotoCount');
@@ -4026,7 +4037,7 @@ DEFAULTS = dict(token="", profile_only=False, name="", birthday="", gender="m",
                 about="", height="", city_id="", city_name="", latitude="", longitude="", religion_id="",
                 education="", children="", alcohol="", smoking="",
                 language=[], interest=[], cities=[], zodiac=True, zodiac_touch=False, dry_run=False,
-                action_user_id="", fetch_count=10, filter_gender="", banwords=[], extra_photo_count=0,
+                action_user_id="", fetch_count=10, filter_gender="", banwords=[], extra_photo_count=0, photo_uniq=False,
                 age_min="", age_max="", height_min="", height_max="", random_profile=False)
 
 
@@ -4155,7 +4166,47 @@ def _list_video_pool() -> list[str]:
     return sorted(p.name for p in VIDEO_POOL_DIR.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTS)
 
 
-def _try_random_photo(c, tee) -> str:
+def _uniquify_photo(data: bytes, fname: str, mime: str, tee=None) -> tuple[bytes, str, str]:
+    """Слегка меняет картинку, чтобы хэш и пиксели не повторялись между анкетами: случайное зеркало,
+    лёгкий кроп с возвратом к исходному размеру, яркость/контраст/насыщенность, мелкий шум, пережатие в JPEG
+    (EXIF при этом пропадает). При любой ошибке возвращает файл как был."""
+    try:
+        import random
+        import cv2
+        import numpy as np
+        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        if img is None or img.ndim != 3 or min(img.shape[:2]) < 32:
+            return data, fname, mime
+        h, w = img.shape[:2]
+        mirrored = random.random() < 0.5
+        if mirrored:
+            img = cv2.flip(img, 1)
+        x0, x1 = (int(w * random.uniform(0.005, 0.025)) for _ in range(2))
+        y0, y1 = (int(h * random.uniform(0.005, 0.025)) for _ in range(2))
+        if w - x0 - x1 > 16 and h - y0 - y1 > 16:
+            img = cv2.resize(img[y0:h - y1, x0:w - x1], (w, h), interpolation=cv2.INTER_CUBIC)
+        alpha = random.uniform(0.94, 1.06)
+        beta = random.uniform(-8, 8)
+        img = cv2.convertScaleAbs(img, alpha=alpha, beta=beta)
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
+        hsv[..., 1] = np.clip(hsv[..., 1] * random.uniform(0.93, 1.07), 0, 255)
+        img = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+        noise = np.random.normal(0, random.uniform(0.8, 1.8), img.shape)
+        img = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+        quality = random.randint(88, 95)
+        ok, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if not ok:
+            return data, fname, mime
+        if tee:
+            tee(f"  уникализация: зеркало={'да' if mirrored else 'нет'}, яркость {beta:+.0f}, контраст x{alpha:.2f}, jpeg q{quality}")
+        return enc.tobytes(), Path(fname).stem + ".jpg", "image/jpeg"
+    except Exception as e:
+        if tee:
+            tee(f"  уникализация не удалась ({e}) — шлю фото как есть")
+        return data, fname, mime
+
+
+def _try_random_photo(c, tee, uniq: bool = False) -> str:
     """Случайно берёт фото из пула (Настройки); если сервер отклоняет ("Bad
     photo", 403 -> RuntimeError из WebClient.call) — пробует следующее
     случайное, пока не найдёт подходящее или не исчерпает пул."""
@@ -4175,9 +4226,12 @@ def _try_random_photo(c, tee) -> str:
         mime = MIME.get(path.suffix.lower())
         if not mime or not data:
             continue
+        send_name = fname
+        if uniq:
+            data, send_name, mime = _uniquify_photo(data, fname, mime, tee)
         try:
             c.call("POST", tw.API["photo"], data={"order": PHOTO_ORDER},
-                   files={"file": (fname, data, mime)})
+                   files={"file": (send_name, data, mime)})
             tee(f"  фото принято: {fname}")
             return fname
         except _AccountBlockedError:
@@ -4215,7 +4269,7 @@ def _photo_sha1(path: Path) -> str:
         return ""
 
 
-def _upload_extra_photos(c, settings: dict, tee, main_photo: str = "") -> int:
+def _upload_extra_photos(c, settings: dict, tee, main_photo: str = "", uniq: bool = False) -> int:
     """После главного фото ставит в анкету extra_photo_count РАЗНЫХ случайных фото из пула доп. фото.
     Отклонённое сервером («Bad photo») пропускается и берётся следующее случайное. Если подходящих
     не хватило — анкета остаётся с тем, что приняли (регистрация из-за этого не падает)."""
@@ -4253,9 +4307,12 @@ def _upload_extra_photos(c, settings: dict, tee, main_photo: str = "") -> int:
         if not mime or not data:
             continue
         order = EXTRA_PHOTO_FIRST_ORDER + accepted
+        send_name = fname
+        if uniq:
+            data, send_name, mime = _uniquify_photo(data, fname, mime, tee)
         try:
             result = c.call("POST", tw.API["photo"], data={"order": str(order), "type": "photo"},
-                            files={"file": (fname, data, mime)})
+                            files={"file": (send_name, data, mime)})
         except _AccountBlockedError:
             raise
         except RuntimeError as e:
@@ -4560,11 +4617,12 @@ def _run_full_onboarding_once(c, settings: dict, tee, *, preset: str, label: str
 
     city = _set_onboarding_city(c, settings, preset, label, tee)
 
-    main_photo = _try_random_photo(c, tee)
+    uniq = bool(settings.get("photo_uniq"))
+    main_photo = _try_random_photo(c, tee, uniq)
     if not main_photo:
         return {"ok": False, "error": "Ни одно фото из пула не было принято сервером (или пул пуст)."}
     try:
-        _upload_extra_photos(c, settings, tee, main_photo)
+        _upload_extra_photos(c, settings, tee, main_photo, uniq)
     except (PresetRequestStopped, _AccountBlockedError):
         raise
     except Exception as e:
@@ -7210,7 +7268,7 @@ def settings_page():
         if f["filter_gender"] in FEED_GENDERS:
             # banwords сюда не входят в SETTING_TEXT_FIELDS/форму — берём текущее сохранённое
             # значение из f, иначе эта полная перезапись файла стёрла бы список бановорд.
-            _save_onboarding_settings({key: f[key] for key in (*SETTING_TEXT_FIELDS, "language", "interest", "cities", "zodiac", "zodiac_touch", "banwords", "extra_photo_count", "random_profile")})
+            _save_onboarding_settings({key: f[key] for key in (*SETTING_TEXT_FIELDS, "language", "interest", "cities", "zodiac", "zodiac_touch", "banwords", "extra_photo_count", "photo_uniq", "random_profile")})
             saved = True
         else:
             error = "Выбери, кого искать."
@@ -7530,6 +7588,19 @@ def settings_extra_photo_pool_delete(filename):
 @app.route("/extra-photo-pool-file/<path:filename>", methods=["GET"])
 def extra_photo_pool_file(filename):
     return send_from_directory(EXTRA_PHOTO_POOL_DIR, Path(filename).name)
+
+
+@app.route("/settings/photo-uniq", methods=["POST"])
+def settings_photo_uniq_save():
+    data = request.get_json(silent=True)
+    value = data.get("on") if isinstance(data, dict) else None
+    if not isinstance(value, bool):
+        return jsonify({"ok": False, "error": "Нужно true или false"}), 400
+    with _SETTINGS_WRITE_LOCK:
+        st = _load_onboarding_settings()
+        st["photo_uniq"] = value
+        _save_onboarding_settings(st)
+    return jsonify({"ok": True, "on": value})
 
 
 @app.route("/settings/extra-photo-count", methods=["POST"])
