@@ -240,6 +240,7 @@ import twinby_onboard as tw
 from cities import RUSSIAN_CITIES, canonical_city_name, get_cities_json, get_city_points
 from preset_request_limiter import PresetRequestLimiter, PresetRequestStopped
 from preset_timing import PresetTimings
+import govno_buyer
 
 def _has_persistent_mount(path: Path, mount_table: str) -> bool:
     mount_points = {}
@@ -3361,6 +3362,130 @@ PAGE_SETTINGS = r"""
     <button class="go danger" type="submit">Удалить все VK-токены из пула</button>
   </form>
 </fieldset>
+
+<fieldset id="govnoBox">
+  <legend>Автопокупка VK-аккаунтов (govno.to)</legend>
+  <p class="hint">Софт покупает аккаунты в govno.to за баланс магазина и сам кладёт их в пул VK-токенов выше.
+    Нужна переменная <b>GOVNO_API_TOKEN</b> (токен магазина). Пароль (<b>GOVNO_BUY_KEY</b>) необязателен.
+    Критерии — те же, что в фильтре на сайте. Пока стоит галка «Пробный режим», ничего не покупается — кнопка «Проверить» только показывает, что нашлось и сколько стоило бы.</p>
+  <label class="l">Пароль (только если задан GOVNO_BUY_KEY) <input type="password" id="gvKey" autocomplete="off" style="max-width:260px"></label>
+  <p class="hint" id="gvStatus">Нажми «Обновить».</p>
+  <div id="gvForm" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px 14px;margin:10px 0">
+    <label class="l">Пол <select id="gv_gender"><option value="">любой</option><option value="female">женский</option><option value="male">мужской</option></select></label>
+    <label class="l">Возраст от <input type="number" id="gv_age_from" min="14" max="99"></label>
+    <label class="l">Возраст до <input type="number" id="gv_age_to" min="14" max="99"></label>
+    <label class="l">Страна (как в govno.to) <input type="text" id="gv_country_title" placeholder="Россия"></label>
+    <label class="l">Телефон привязан <select id="gv_has_mobile"><option value="">неважно</option><option value="1">да</option><option value="0">нет</option></select></label>
+    <label class="l">Email привязан <select id="gv_has_email"><option value="">неважно</option><option value="1">да</option><option value="0">нет</option></select></label>
+    <label class="l">2FA <select id="gv_has_2fa"><option value="">неважно</option><option value="1">да</option><option value="0">нет</option></select></label>
+    <label class="l">Закрытый профиль <select id="gv_is_closed"><option value="">неважно</option><option value="1">да</option><option value="0">нет</option></select></label>
+    <label class="l">Перепродажа <select id="gv_is_resell"><option value="">неважно</option><option value="1">да</option><option value="0">нет</option></select></label>
+    <label class="l">Друзей от <input type="number" id="gv_friends_from" min="0"></label>
+    <label class="l">Цена от, ₽ (пусто = от 0) <input type="number" id="gv_price_from" min="0"></label>
+    <label class="l">Цена до, ₽ (от 10) <input type="number" id="gv_max_price" min="10"></label>
+    <label class="l">Страна телефона (через запятую) <input type="text" id="gv_mobile_countries" placeholder="Россия, Польша"></label>
+    <label class="l">После подписок/спама <select id="gv_was_used_in_services"><option value="">неважно</option><option value="0">нет</option><option value="1">да</option></select></label>
+    <label class="l">Продаётся мной <select id="gv_is_on_sale"><option value="">неважно</option><option value="0">нет</option><option value="1">да</option></select></label>
+    <label class="l">Продавался мной <select id="gv_was_on_sale"><option value="">неважно</option><option value="0">нет</option><option value="1">да</option></select></label>
+    <label class="l">Продавался раз от <input type="number" id="gv_sold_from" min="0"></label>
+    <label class="l">Продавался раз до <input type="number" id="gv_sold_to" min="0"></label>
+    <label class="l">Сортировка <select id="gv_sort"><option value="cheap">дешевле</option><option value="expensive">дороже</option><option value="new">новее</option><option value="old">старее</option></select></label>
+    <label class="l">Штук за одну покупку <input type="number" id="gv_batch_size" min="1" max="100"></label>
+    <label class="l">Лимит трат за сутки, ₽ <input type="number" id="gv_daily_cap" min="0"></label>
+    <label class="l">Лимит трат всего, ₽ <input type="number" id="gv_total_cap" min="0"></label>
+    <label class="l">Всегда оставлять на балансе, ₽ <input type="number" id="gv_reserve" min="0"></label>
+  </div>
+  <label class="l"><input type="checkbox" id="gv_need_token"> Только аккаунты с VK-токеном (нужны для регистрации)</label>
+  <label class="l"><input type="checkbox" id="gv_dry_run"> Пробный режим (ничего не покупать)</label>
+  <label class="l"><input type="checkbox" id="gv_auto_enabled"> Докупать автоматически: когда свободных токенов в пуле меньше
+    <input type="number" id="gv_auto_threshold" min="0" style="width:70px"> — докупать до
+    <input type="number" id="gv_auto_target" min="1" style="width:70px"></label>
+  <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+    <button class="go" type="button" id="gvSave">Сохранить настройки</button>
+    <button class="go" type="button" id="gvPreview">Проверить (без покупки)</button>
+    <button class="go danger" type="button" id="gvBuy">Купить сейчас</button>
+    <button class="go" type="button" id="gvRefresh">Обновить</button>
+  </div>
+  <pre id="gvOut" class="hint" style="white-space:pre-wrap;margin-top:10px"></pre>
+</fieldset>
+<script>
+(function(){
+  var box=document.getElementById('govnoBox'); if(!box) return;
+  var $=function(id){return document.getElementById(id);};
+  var keyEl=$('gvKey'), out=$('gvOut'), status=$('gvStatus');
+  try{keyEl.value=localStorage.getItem('govnoKey')||'';}catch(e){}
+  var TRI=['has_mobile','has_email','has_2fa','is_closed','is_resell','was_used_in_services','is_on_sale','was_on_sale'];
+  var NUM=['age_from','age_to','friends_from','price_from','sold_from','sold_to','max_price','batch_size','daily_cap','total_cap','reserve','auto_threshold','auto_target'];
+  var CHK=['need_token','dry_run','auto_enabled'];
+  var SEL=['gender','sort'], TXT=['country_title','mobile_countries'];
+  function call(path,body){
+    try{localStorage.setItem('govnoKey',keyEl.value);}catch(e){}
+    var opt={method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Govno-Key':keyEl.value.trim()}};
+    if(body!==undefined) opt.body=JSON.stringify(body);
+    return fetch(path,opt).then(function(r){return r.json().catch(function(){return {};}).then(function(d){
+      if(!r.ok||d.ok===false) throw new Error(d.error||('HTTP '+r.status));
+      return d;});});
+  }
+  function fill(c){
+    TRI.forEach(function(k){$('gv_'+k).value=(c[k]===null||c[k]===undefined)?'':(c[k]?'1':'0');});
+    NUM.forEach(function(k){$('gv_'+k).value=(c[k]===null||c[k]===undefined)?'':c[k];});
+    CHK.forEach(function(k){$('gv_'+k).checked=!!c[k];});
+    SEL.concat(TXT).forEach(function(k){var v=c[k]; $('gv_'+k).value=Array.isArray(v)?v.join(', '):(v||'');});
+  }
+  function read(){
+    var c={};
+    TRI.forEach(function(k){var v=$('gv_'+k).value; c[k]=v===''?null:v==='1';});
+    NUM.forEach(function(k){var v=$('gv_'+k).value; c[k]=v===''?null:Number(v);});
+    CHK.forEach(function(k){c[k]=$('gv_'+k).checked;});
+    SEL.concat(TXT).forEach(function(k){c[k]=$('gv_'+k).value;});
+    return c;
+  }
+  function show(d){
+    var lines=[];
+    if(d.balance!==undefined) lines.push('Баланс магазина: '+d.balance+' ₽');
+    if(d.balance_error) lines.push('Баланс: ошибка '+d.balance_error);
+    lines.push('Потрачено: сегодня '+d.spent_today+' ₽, всего '+d.spent_total+' ₽');
+    lines.push('Пул VK-токенов: свободно '+d.pool.available+' из '+d.pool.total);
+    if(d.running) lines.push('Сейчас идёт покупка…');
+    if(d.ledger&&d.ledger.length){lines.push('','Последние покупки:');
+      d.ledger.forEach(function(r){lines.push(' '+r.ts+' · '+r.status+' · заказано '+r.count+' · потрачено '+r.spent+' ₽'+(r.purchase_id?' · #'+r.purchase_id:'')+(r.note?' · '+r.note:''));});}
+    if(d.log&&d.log.length){lines.push('','Журнал:');d.log.forEach(function(l){lines.push(' '+l);});}
+    out.textContent=lines.join('\n');
+  }
+  function refresh(remote){
+    return call('/api/govno/state'+(remote?'?remote=1':'')).then(function(d){
+      fill(d.config); show(d);
+      status.textContent=d.token_set?'Связь с софтом есть, токен магазина задан.':'Ключ принят, но GOVNO_API_TOKEN не задан.';
+      return d;
+    }).catch(function(e){status.textContent='Ошибка: '+e.message;});
+  }
+  $('gvRefresh').onclick=function(){refresh(true);};
+  $('gvSave').onclick=function(){
+    call('/api/govno/config',read()).then(function(d){fill(d.config);status.textContent='Настройки сохранены.';return refresh(false);})
+      .catch(function(e){status.textContent='Ошибка: '+e.message;});
+  };
+  $('gvPreview').onclick=function(){
+    status.textContent='Проверяю…';
+    call('/api/govno/config',read()).then(function(){return call('/api/govno/preview',{});}).then(function(d){
+      status.textContent='Проверка готова (ничего не куплено).';
+      out.textContent=['Подходит аккаунтов: '+(d.matches===null?'неизвестно':d.matches),
+        'Самые дешёвые: '+(d.sample_prices.length?d.sample_prices.join(', ')+' ₽':'нет'),
+        'Баланс: '+d.balance+' ₽',
+        'Можно купить сейчас: '+d.can_buy+' шт (максимум '+d.max_cost+' ₽)'+(d.reason?' — '+d.reason:''),
+        'Потрачено: сегодня '+d.spent_today+' ₽, всего '+d.spent_total+' ₽'].join('\n');
+    }).catch(function(e){status.textContent='Ошибка: '+e.message;});
+  };
+  $('gvBuy').onclick=function(){
+    var n=$('gv_batch_size').value||'?';
+    if(!confirm('Купить до '+n+' аккаунтов за деньги магазина? Потолок цены: '+$('gv_max_price').value+' ₽ за штуку.')) return;
+    call('/api/govno/config',read()).then(function(){return call('/api/govno/buy',{confirm:true});}).then(function(){
+      status.textContent='Покупка запущена, смотри журнал ниже.';
+      var t=0, iv=setInterval(function(){refresh(false).then(function(d){ if((d&&!d.running)||++t>60) clearInterval(iv);});},3000);
+    }).catch(function(e){status.textContent='Ошибка: '+e.message;});
+  };
+  if(keyEl.value) refresh(true);
+})();
+</script>
 
 <fieldset id="proxy-pool">
   <legend>Прокси</legend>
@@ -7530,6 +7655,182 @@ def api_accounts_set_flags(label):
     return jsonify(ok=True)
 
 
+# ---- Автопокупка VK-аккаунтов на govno.to ----
+# Нужна переменная окружения GOVNO_API_TOKEN (API-токен магазина: права «список аккаунтов» + «покупка»).
+# Необязательно: GOVNO_BUY_KEY (пароль от 12 символов) — если задан, все /api/govno/* требуют заголовок X-Govno-Key.
+GOVNO_CONFIG_FILE = DATA_DIR / "govno_config.json"
+GOVNO_LEDGER_FILE = DATA_DIR / "govno_ledger.json"
+_GOVNO_BUYER = None
+_GOVNO_BUYER_LOCK = threading.Lock()
+
+
+def _govno_pool_add(entries: list[dict]) -> int:
+    """Кладёт купленные аккаунты (id/pass/token) в пул VK-токенов так же, как форма в Настройках."""
+    added = 0
+    with ACCOUNTS_LOCK:
+        existing = {entry.get("token") for entry in VK_POOL}
+        pending_ids = {entry["id"] for entry in VK_POOL if entry.get("id") and not entry.get("used")}
+        for item in entries:
+            token = str(item.get("token") or "").strip()
+            vk_id = str(item.get("id") or "").strip()
+            if not token:
+                continue
+            if _find_saved_account(vk_token=token, vk_id=vk_id) is not None:
+                continue
+            if token in existing or (vk_id and vk_id in pending_ids):
+                continue
+            VK_POOL.append({"id": vk_id, "pass": str(item.get("pass") or ""), "token": token,
+                            "used": False, "user_id": "", "name": "", "error": None})
+            existing.add(token)
+            if vk_id:
+                pending_ids.add(vk_id)
+            added += 1
+        if added:
+            _save_vk_pool(VK_POOL)
+    return added
+
+
+def _govno_buyer() -> "govno_buyer.Buyer":
+    global _GOVNO_BUYER
+    with _GOVNO_BUYER_LOCK:
+        if _GOVNO_BUYER is None:
+            _GOVNO_BUYER = govno_buyer.Buyer(
+                token=os.environ.get("GOVNO_API_TOKEN", "").strip(),
+                config_path=GOVNO_CONFIG_FILE, ledger_path=GOVNO_LEDGER_FILE,
+                pool_add=_govno_pool_add, pool_free=lambda: _vk_pool_stats()["available"],
+                today=_today_key_iso)
+        return _GOVNO_BUYER
+
+
+def _today_key_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _govno_gate():
+    import hmac
+
+    expected = os.environ.get("GOVNO_BUY_KEY", "").strip()
+    if len(expected) < 12:
+        return None  # ключ не задан — без пароля; защищают лимиты трат и пробный режим
+    given = request.headers.get("X-Govno-Key", "")
+    if not hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8")):
+        return jsonify(ok=False, error="Неверный ключ покупки."), 401
+    return None
+
+
+def _govno_need_token():
+    if not os.environ.get("GOVNO_API_TOKEN", "").strip():
+        return jsonify(ok=False, error="Не задана переменная GOVNO_API_TOKEN."), 400
+    return None
+
+
+def _govno_boot() -> None:
+    if os.environ.get("GOVNO_API_TOKEN", "").strip():
+        _govno_buyer().start_auto()
+
+
+@app.route("/api/govno/state", methods=["GET"])
+def api_govno_state():
+    denied = _govno_gate()
+    if denied is not None:
+        return denied
+    buyer = _govno_buyer()
+    today, total = buyer.ledger.totals(_today_key_iso())
+    out = {"ok": True, "token_set": bool(os.environ.get("GOVNO_API_TOKEN", "").strip()),
+           "config": buyer.config(), "pool": _vk_pool_stats(), "running": buyer.running,
+           "log": list(buyer.log)[-25:], "ledger": buyer.ledger.recent(8),
+           "spent_today": today, "spent_total": total}
+    if request.args.get("remote") == "1" and out["token_set"]:
+        try:
+            client = govno_buyer.Client(os.environ["GOVNO_API_TOKEN"])
+            try:
+                out["balance"] = client.balance()
+            finally:
+                client.close()
+        except govno_buyer.GovnoError as exc:
+            out["balance_error"] = str(exc)
+    return jsonify(out)
+
+
+@app.route("/api/govno/config", methods=["POST"])
+def api_govno_config():
+    denied = _govno_gate()
+    if denied is not None:
+        return denied
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error="Ожидался JSON."), 400
+    try:
+        cfg = _govno_buyer().save_config(data)
+    except OSError:
+        return jsonify(ok=False, error="Не удалось сохранить настройки."), 500
+    return jsonify(ok=True, config=cfg)
+
+
+@app.route("/api/govno/preview", methods=["POST"])
+def api_govno_preview():
+    """Только чтение: сколько аккаунтов подходит, цены самых дешёвых, сколько можно купить по лимитам."""
+    denied = _govno_gate() or _govno_need_token()
+    if denied is not None:
+        return denied
+    try:
+        return jsonify(ok=True, **_govno_buyer().preview())
+    except govno_buyer.GovnoError as exc:
+        return jsonify(ok=False, error=str(exc)), 502
+
+
+def _govno_background(label: str, func, *args) -> None:
+    buyer = _govno_buyer()
+
+    def work():
+        try:
+            func(*args)
+        except govno_buyer.GovnoError as exc:
+            buyer._say(f"{label}: {exc}")
+        except Exception as exc:
+            buyer._say(f"{label}: ошибка {type(exc).__name__}")
+
+    threading.Thread(target=work, name="govno-" + label, daemon=True).start()
+
+
+@app.route("/api/govno/buy", methods=["POST"])
+def api_govno_buy():
+    denied = _govno_gate() or _govno_need_token()
+    if denied is not None:
+        return denied
+    data = request.get_json(silent=True) or {}
+    if data.get("confirm") is not True:
+        return jsonify(ok=False, error="Нужно подтверждение покупки."), 400
+    buyer = _govno_buyer()
+    if buyer.config()["dry_run"]:
+        return jsonify(ok=False, error="Включён пробный режим — сними галку и сохрани настройки."), 400
+    if buyer.running:
+        return jsonify(ok=False, error="Покупка уже идёт."), 409
+    try:
+        want = max(1, min(100, int(data.get("count") or 0))) if data.get("count") else None
+    except (TypeError, ValueError):
+        want = None
+    _govno_background("покупка", buyer.buy, want)
+    return jsonify(ok=True, started=True)
+
+
+@app.route("/api/govno/collect", methods=["POST"])
+def api_govno_collect():
+    denied = _govno_gate() or _govno_need_token()
+    if denied is not None:
+        return denied
+    data = request.get_json(silent=True) or {}
+    try:
+        purchase_id = int(data.get("purchase_id"))
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error="Нужен purchase_id."), 400
+    buyer = _govno_buyer()
+    if buyer.running:
+        return jsonify(ok=False, error="Покупка уже идёт."), 409
+    _govno_background("забрать", buyer.collect, purchase_id)
+    return jsonify(ok=True, started=True)
+
+
 # ---- Связь с TWINBY DOWNLOADER (эмуляторы BlueStacks) ----
 # Включается переменной окружения TWINBY_DOWNLOADER_KEY (не короче 16 символов); без неё эндпоинты отвечают 404.
 # Downloader шлёт ключ в заголовке X-Downloader-Key.
@@ -9429,4 +9730,5 @@ def spa_page():
 
 if __name__ == "__main__":
     TRAFFIK_ROSTER.start()
+    _govno_boot()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
