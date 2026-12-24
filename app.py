@@ -1947,19 +1947,19 @@ button, select, input[type="checkbox"], input[type="radio"] { cursor: pointer; }
   display: flex;
   flex-direction: column;
   width: 100%;
-  max-width: 1320px;
+  max-width: 1800px;
   min-width: 0;
   margin-inline: auto;
 }
 .page-heading {
   display: grid;
-  place-items: center;
-  min-height: clamp(250px, 45svh, 435px);
-  padding: clamp(24px, 6vh, 60px) 0;
-  text-align: center;
+  place-items: center start;
+  min-height: clamp(70px, 10svh, 110px);
+  padding: clamp(12px, 2vh, 20px) 0;
+  text-align: left;
 }
 .page-heading h1 {
-  font-size: clamp(42px, 7.2vw, 108px);
+  font-size: clamp(26px, 2.6vw, 38px);
   animation: heading-enter .7s var(--site-ease) backwards;
 }
 .page-body {
@@ -2037,6 +2037,7 @@ input[type="text"], input[type="number"], input[type="date"], input[type="file"]
   line-height: 1.4;
 }
 textarea { min-height: 76px; resize: vertical; }
+input[name="name"], input[name="target_id"], input[name="interview_id"], #settingsLangFilter { max-width: 360px; }
 input::placeholder, textarea::placeholder { color: var(--quiet); opacity: 1; }
 input[type="file"] { padding: 6px; color: var(--muted); }
 input[type="file"]::file-selector-button {
@@ -2305,8 +2306,8 @@ pre { max-height: 380px; padding: 14px; overflow: auto; border: 1px solid var(--
     --content-bottom: calc(100px + env(safe-area-inset-bottom, 0px));
     padding: 0 max(16px, env(safe-area-inset-right, 0px)) var(--content-bottom) max(16px, env(safe-area-inset-left, 0px));
   }
-  .page-heading { min-height: clamp(178px, 36svh, 310px); }
-  .page-heading h1 { font-size: clamp(28px, 8vw, 59px); }
+  .page-heading { min-height: clamp(60px, 14svh, 100px); }
+  .page-heading h1 { font-size: clamp(22px, 6vw, 32px); }
   .page-body > .hint:first-child { margin-bottom: 16px; }
   .form-panel { grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 13px; padding: 16px; }
   .form-panel > div:first-child { grid-column: 1 / -1; }
@@ -6377,7 +6378,6 @@ function renderPresets(){
 function renderPresetAccountCard(label,a){
   const onboarded=a.onboarded===true;
   const jwt=a.jwt||'';
-  const preview=jwt.length>61?jwt.slice(0,60)+'…':jwt;
   return '<div class="acct-card" data-account-label="'+esc(label)+'" data-account-blocked="'+(a.moderation_status===3)+'"'
     +' data-account-premium="'+Boolean(a.premium)+'"'
     +(a.dead && a.moderation_status!==3?' style="opacity:.55"':'')
@@ -6402,7 +6402,7 @@ function renderPresetAccountCard(label,a){
     +'</div><div class="hint preset-account-progress" data-like-progress hidden>'
     +'<span data-like-status></span><span class="preset-limit-countdown" data-like-countdown hidden></span></div>'
     +'<div class="hint" data-broadcast-progress hidden></div>'
-    +(jwt?'<span class="jwt">JWT: '+esc(preview)+'</span>':'')+'</div>'
+    +(a.vk_id?'<span class="jwt">Номер: '+esc(a.vk_id)+'</span>':'')+'</div>'
     +'<div class="account-actions" onclick="event.stopPropagation()">'
     +'<button class="copy-btn" type="button" data-copy="'+esc(jwt)+'" onclick="copyText(this)"'
     +(jwt?'':' disabled')+'>Copy JWT</button>'
@@ -6819,27 +6819,29 @@ function renderPresetJob(kind, state){
       if (stopped) status += ' · остановлено ' + stopped;
     }
     if (state.unavailable) status = 'статус лайков недоступен';
-    for (const indicator of document.querySelectorAll('[data-like-progress]')) {
-      const label = indicator.closest('[data-account-label]').dataset.accountLabel;
-      const account = presetGroup(ACCOUNTS_CACHE[label]?.preset) === OPEN_PRESET ? state.accounts?.[label] : null;
-      const activity = account?.state === 'stopped' && account.stopped_reason
-        ? account.stopped_reason : likeAccountStates[account?.state];
-      const timer = indicator.querySelector('[data-like-countdown]');
-      const deadline = account?.state === 'waiting_limit' ? Date.parse(account.next_check_at) : NaN;
-      timer.hidden = !Number.isFinite(deadline);
-      if (timer.hidden) {
-        delete timer.dataset.deadline;
-      } else {
-        timer.dataset.deadline = String(deadline);
+    if (kind === 'like') {
+      for (const indicator of document.querySelectorAll('[data-like-progress]')) {
+        const label = indicator.closest('[data-account-label]').dataset.accountLabel;
+        const account = presetGroup(ACCOUNTS_CACHE[label]?.preset) === OPEN_PRESET ? state.accounts?.[label] : null;
+        const activity = account?.state === 'stopped' && account.stopped_reason
+          ? account.stopped_reason : likeAccountStates[account?.state];
+        const timer = indicator.querySelector('[data-like-countdown]');
+        const deadline = account?.state === 'waiting_limit' ? Date.parse(account.next_check_at) : NaN;
+        timer.hidden = !Number.isFinite(deadline);
+        if (timer.hidden) {
+          delete timer.dataset.deadline;
+        } else {
+          timer.dataset.deadline = String(deadline);
+        }
+        indicator.hidden = !activity;
+        if (!activity) continue;
+        indicator.dataset.state = account.state;
+        indicator.querySelector('[data-like-status]').textContent = 'Лайков за запуск '
+          + presetCountFormat.format(account.liked || 0) + ' · ' + activity;
+        indicator.title = account.stopped_reason || account.reason || '';
       }
-      indicator.hidden = !activity;
-      if (!activity) continue;
-      indicator.dataset.state = account.state;
-      indicator.querySelector('[data-like-status]').textContent = 'Лайков за запуск '
-        + presetCountFormat.format(account.liked || 0) + ' · ' + activity;
-      indicator.title = account.stopped_reason || account.reason || '';
+      updateLikeCountdowns();
     }
-    updateLikeCountdowns();
   }
   line.textContent = status;
   document.getElementById(kind + 'Btn').style.display = state.running ? 'none' : '';
@@ -9877,6 +9879,7 @@ def _check_banwords_and_delete(request_chat, chats: dict, my_id: str, label: str
     words = _load_banwords()
     if not words:
         return set()
+    city = ACCOUNTS.get(label, {}).get("city") or label
     deleted = set()
     for chat_id, chat in chats.items():
         last = chat.get("lastMessage")
@@ -9893,13 +9896,13 @@ def _check_banwords_and_delete(request_chat, chats: dict, my_id: str, label: str
         except (_WebClientResponseError, httpx.RequestError, ValueError) as exc:
             status = exc.status_code if isinstance(exc, _WebClientResponseError) else None
             if status not in (404, 410):
-                tee(f"[{label}] бановорд «{hit}» в чате {chat_id}, но удалить не удалось: {exc}")
+                tee(f"[{city}] бановорд «{hit}» в чате {chat_id}, но удалить не удалось: {exc}")
                 continue
         with BROADCAST_PENDING_LOCK:
             _save_broadcast_pending(chat_id, None)
             BROADCAST_ACTIVE_CHATS.discard(chat_id)
         deleted.add(chat_id)
-        tee(f"[{label}] бановорд «{hit}» → чат {chat_id} удалён")
+        tee(f"[{city}] бановорд «{hit}» → чат {chat_id} удалён")
     return deleted
 
 
