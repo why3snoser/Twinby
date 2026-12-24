@@ -380,6 +380,14 @@ LIVENESS_MAX_BYTES = 50_000_000
 # type=0 — лайк, type=1 — дизлайк. Соответствие проверено вручную: оба запроса сняты в момент
 # осознанного свайпа вправо/влево в приложении и сверены построчно, не угадано.
 DATING_ACTION_PATH = "/api/dating/action/from-search-action/"
+# ПОДТВЕРЖДЕНО: снято в mitmproxy 2026-12-24 через Frida-перехват (redirect_and_bypass.js) реального
+# трафика вкладки "Likes" (входящие лайки, премиум-фича). GET отдаёт {count, results:[{id,
+# user:{id,name,avatar,ages,distance,verified,compatibility,online,gender,isPremium},
+# isRead,type,isSuperLike,message,isOpen,createdAt}]}. Ответный лайк — POST на DATING_RESPOND_PATH
+# с телом {"user": "<id анкеты>", "type": 0} (type=0 подтверждён для лайка в ответ).
+INCOMING_LIKES_PATH = "/api/dating/action/incoming/"
+INCOMING_SUPER_LIKES_PATH = "/api/dating/action/incoming-super-like/"
+DATING_RESPOND_PATH = "/api/dating/action/"
 # Списки для кнопок взяты из ответов сервера в HAR; при отправке id сверяются с живыми списками.
 INTEREST_GROUPS = {
  "Социальная активность": [
@@ -5430,6 +5438,16 @@ def _preset_config(preset: str) -> dict:
     return {}
 
 
+def _preset_ignore_messaged_active(preset: str) -> bool:
+    """Временный чекбокс в Пресетах «лайкать даже тех, кому уже писали»: пока
+    not expired, отключает фильтр _recipient_was_messaged в лайк-цикле."""
+    try:
+        deadline = float(_preset_config(preset).get("like_ignore_messaged_until") or 0)
+    except (TypeError, ValueError):
+        return False
+    return deadline > time.time()
+
+
 def _load_presets():
     with PRESETS_LOCK:
         if not PRESETS_FILE.exists():
@@ -6426,9 +6444,20 @@ function renderPresetDetail(){
     +'<div><label class="l">Менять город, если кончились люди</label><label style="display:flex;gap:6px;align-items:center;height:38px"><input type="checkbox" id="likeAutoCity" '+(String(pcfg.like_auto_city)==='1'?'checked ':'')+'onchange="saveAutoCity()"> после <input type="number" step="1" min="2" max="60" id="likeAutoCityAfter" value="'+esc(pcfg.like_auto_city_after||'5')+'" style="max-width:70px" onchange="saveAutoCity()"> пустых проверок</label></div>'
     +'</div>';
   html+='<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+    +'<div><label class="l">Лайкать даже тех, кому уже писали</label><label style="display:flex;gap:6px;align-items:center;height:38px"><input type="checkbox" id="likeIgnoreMessaged" '
+    +((Number(pcfg.like_ignore_messaged_until)||0) > Date.now()/1000 ? 'checked ' : '')
+    +'onchange="toggleIgnoreMessaged()"> на <input type="number" step="1" min="1" max="180" id="likeIgnoreMessagedMinutes" value="30" style="max-width:70px" onchange="toggleIgnoreMessaged()"> мин</label></div>'
+    +'<span class="hint" id="likeIgnoreMessagedStatus"></span>'
+    +'</div>';
+  html+='<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
     +'<button type="button" class="go alt" id="likeBtn" onclick="startPresetLike()" style="margin-top:0">Лайкать</button>'
     +'<button type="button" class="go danger" id="stopLikeBtn" onclick="stopPresetLike()" style="margin-top:0;display:none">Стоп</button>'
     +'<span class="hint" id="likeStatusLine"></span>'
+    +'</div>';
+  html+='<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+    +'<button type="button" class="go alt" id="like_incomingBtn" onclick="startPresetLikeIncoming()" style="margin-top:0">Лайкнуть всех, кто лайкнул</button>'
+    +'<button type="button" class="go danger" id="stopLike_incomingBtn" onclick="stopPresetLikeIncoming()" style="margin-top:0;display:none">Стоп</button>'
+    +'<span class="hint" id="like_incomingStatusLine"></span>'
     +'</div>';
 
   html+='<div style="margin-top:16px"><label class="l" for="broadcastMessages">Сообщения для рассылки (по одному на строку — при мэтче без нашего ответа уйдёт случайное)</label>'
@@ -6473,6 +6502,7 @@ function renderPresetDetail(){
   renderLiveAccountStats();
   refreshAccountStats();
   watchPresetJobs();
+  updateIgnoreMessagedStatus();
 }
 
 function saveBroadcastMessages(){
@@ -6496,6 +6526,38 @@ function saveDelaySetting(key,inputId){
   PRESETS[OPEN_PRESET][key]=document.getElementById(inputId).value;
   savePresets();
 }
+
+function toggleIgnoreMessaged(){
+  if(!OPEN_PRESET)return;
+  if(!PRESETS[OPEN_PRESET]) PRESETS[OPEN_PRESET]={};
+  const checkbox=document.getElementById('likeIgnoreMessaged');
+  const minutesInput=document.getElementById('likeIgnoreMessagedMinutes');
+  let minutes=minutesInput.valueAsNumber;
+  if(!Number.isFinite(minutes)||minutes<1) minutes=30;
+  if(minutes>180) minutes=180;
+  minutesInput.value=minutes;
+  PRESETS[OPEN_PRESET].like_ignore_messaged_until=checkbox.checked?(Date.now()/1000+minutes*60):0;
+  savePresets();
+  updateIgnoreMessagedStatus();
+}
+
+function updateIgnoreMessagedStatus(){
+  const status=document.getElementById('likeIgnoreMessagedStatus');
+  const checkbox=document.getElementById('likeIgnoreMessaged');
+  if(!status||!checkbox||!OPEN_PRESET) return;
+  const until=Number((PRESETS[OPEN_PRESET]||{}).like_ignore_messaged_until)||0;
+  const remaining=Math.max(0,Math.round(until-Date.now()/1000));
+  if(remaining<=0){
+    checkbox.checked=false;
+    status.textContent='';
+    return;
+  }
+  checkbox.checked=true;
+  const minutes=String(Math.floor(remaining/60)).padStart(2,'0');
+  const seconds=String(remaining%60).padStart(2,'0');
+  status.textContent='включено, выключится через '+minutes+':'+seconds;
+}
+setInterval(updateIgnoreMessagedStatus,1000);
 
 async function saveFeedFilter(event){
   event.preventDefault();
@@ -6657,7 +6719,7 @@ function appendPresetLog(lines, kind){
   if (atBottom) el.scrollTop = el.scrollHeight;
 }
 
-const presetJobLabels = {like: 'лайкает...', broadcast: 'рассылка работает...'};
+const presetJobLabels = {like: 'лайкает...', broadcast: 'рассылка работает...', like_incoming: 'лайкает входящие...'};
 const likeAccountStates = {
   polling:'проверяет ленту', liking:'лайкает', waiting_feed:'ждёт новых кандидатов',
   waiting_limit:'лимит Twinby', retrying:'повтор после ошибки', stopped:'остановлено'
@@ -6688,7 +6750,8 @@ function watchPresetJobs(){
     if (!presetJobStates.has(OPEN_PRESET)) {
       presetJobStates.set(OPEN_PRESET, {
         like: {id:'', cursor:0, running:false},
-        broadcast: {id:'', cursor:0, running:false}
+        broadcast: {id:'', cursor:0, running:false},
+        like_incoming: {id:'', cursor:0, running:false}
       });
     }
     presetJobMonitor = {preset:OPEN_PRESET, jobs:presetJobStates.get(OPEN_PRESET)};
@@ -6805,6 +6868,8 @@ async function pollPresetJob(monitor, kind){
 
 function startPresetLike(){ requestPresetJob('like', 'start'); }
 function stopPresetLike(){ requestPresetJob('like', 'stop'); }
+function startPresetLikeIncoming(){ requestPresetJob('like_incoming', 'start'); }
+function stopPresetLikeIncoming(){ requestPresetJob('like_incoming', 'stop'); }
 function startPresetBroadcast(){ requestPresetJob('broadcast', 'start'); }
 function stopPresetBroadcast(){ requestPresetJob('broadcast', 'stop'); }
 
@@ -8594,6 +8659,7 @@ def _preset_job_accounts(preset: str) -> tuple[list[tuple[str, int]], list[str],
 _JOB_KIND_BY_RUNNER = {
     "_run_preset_like_job": "like",
     "_run_preset_broadcast_job": "broadcast",
+    "_run_preset_like_incoming_job": "like_incoming",
 }
 
 
@@ -8936,14 +9002,17 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                 deferred_candidates = {candidate_id: until for candidate_id, until in deferred_candidates.items()
                                        if until > now}
                 try:
+                    ignore_messaged = _preset_ignore_messaged_active(preset)
                     todo = []
                     seen_in_batch = set()
                     for candidate in batch:
                         if stop_event.is_set():
                             break
                         candidate_id = candidate["id"]
-                        if candidate_id not in handled_candidates and _recipient_was_messaged(candidate_id):
-                            # Лайкаем всех подряд, кроме тех, кому софт уже писал (любой анкетой).
+                        if (not ignore_messaged and candidate_id not in handled_candidates
+                                and _recipient_was_messaged(candidate_id)):
+                            # Лайкаем всех подряд, кроме тех, кому софт уже писал (любой анкетой) —
+                            # если не включён временный чекбокс "лайкать даже тех, кому уже писали".
                             handled_candidates.add(candidate_id)
                             skipped_candidate_ids.add(candidate_id)
                             skipped += 1
@@ -9198,6 +9267,185 @@ def _run_preset_like_job(preset: str) -> None:
     _save_accounts(ACCOUNTS)
     total_likes = sum(account["liked"] for account in job["accounts"].values())
     log(f"Лайкинг завершён · лайков за запуск {total_likes}")
+
+
+def _fetch_incoming_batch(c: "_PresetClient", path: str, size: int) -> list[dict]:
+    """Первая страница входящих лайков/суперлайков (size с запасом покрывает весь список —
+    при реальных объёмах пагинация не нужна, а повторный вызов сам подхватит тех, кто появился
+    после предыдущего ответа лайком)."""
+    result = c.call("GET", path, params={"page": 1, "size": size})
+    results = result.get("results") if isinstance(result, dict) else None
+    return [item for item in results if isinstance(item, dict)] if isinstance(results, list) else []
+
+
+def _like_incoming_for_account(label: str, stop_event: threading.Event, tee, *,
+                               timings: PresetTimings, report=None) -> dict:
+    """Лайкает в ответ всех, кто уже лайкнул эту анкету (вкладка Likes, премиум),
+    включая суперлайки. Конечная задача: проходит текущий список и останавливается сама."""
+    acc = ACCOUNTS.get(label)
+    if not acc or not acc.get("jwt"):
+        return {"liked": 0, "errors": 0, "stopped_reason": "нет JWT"}
+    proxy = acc.get("proxy", "")
+    jwt = acc["jwt"]
+    c = _PresetClient(jwt, proxy, stop_event, tee, timings, label=label, account=acc)
+    liked = errors = 0
+    handled: set[str] = set()
+    stopped_reason = "готово"
+
+    def publish(state):
+        if report is not None:
+            report(state=state, liked=liked, errors=errors)
+
+    try:
+        for path in (INCOMING_LIKES_PATH, INCOMING_SUPER_LIKES_PATH):
+            empty_rounds = 0
+            while not stop_event.is_set() and empty_rounds < 2:
+                publish("polling")
+                try:
+                    batch = _fetch_incoming_batch(c, path, 200)
+                except (_WebClientResponseError, httpx.RequestError) as exc:
+                    errors += 1
+                    tee(f"Не удалось загрузить входящие лайки ({path}): {exc}")
+                    break
+                fresh = [item for item in batch
+                         if isinstance(item.get("user"), dict) and item["user"].get("id")
+                         and str(item["user"]["id"]) not in handled]
+                if not fresh:
+                    empty_rounds += 1
+                    continue
+                empty_rounds = 0
+                for item in fresh:
+                    if stop_event.is_set():
+                        break
+                    user_id = str(item["user"]["id"])
+                    handled.add(user_id)
+                    publish("liking")
+                    try:
+                        c.call("POST", DATING_RESPOND_PATH, json={"user": user_id, "type": 0})
+                    except _WebClientResponseError as exc:
+                        if exc.status_code not in (400, 404, 409, 410):
+                            errors += 1
+                            tee(f"Не удалось лайкнуть {user_id}: {exc}")
+                        continue
+                    liked += 1
+                    _increment_account_stat(label, acc, "likes_done", tee, timings=timings)
+                    _bump_daily_stat(acc.get("preset"), "likes")
+    except _AccountBlockedError:
+        stopped_reason = ACCOUNT_BLOCKED_MESSAGE
+    except PresetRequestStopped:
+        stopped_reason = "остановлено"
+    finally:
+        c.close()
+    if stop_event.is_set() and stopped_reason == "готово":
+        stopped_reason = "остановлено"
+    return {"liked": liked, "errors": errors, "stopped_reason": stopped_reason}
+
+
+LIKE_INCOMING_JOBS_LOCK = threading.Lock()
+LIKE_INCOMING_JOBS: dict[str, dict] = {}
+
+
+def _run_preset_like_incoming_job(preset: str) -> None:
+    with LIKE_INCOMING_JOBS_LOCK:
+        job = LIKE_INCOMING_JOBS[preset]
+        stop_event = job["stop_event"]
+    accs, dead, blocked = _preset_job_accounts(preset)
+    if blocked:
+        job["log"].append(f"[{preset}] Пропускаю заблокированные анкеты {', '.join(blocked)}.")
+    if dead:
+        job["log"].append(f"[{preset}] Пропускаю помеченные мёртвыми анкеты {', '.join(dead)}.")
+    if not accs:
+        job["log"].append("Нет доступных анкет с JWT в этом пресете.")
+        return
+
+    def log(message):
+        with LIKE_INCOMING_JOBS_LOCK:
+            job["log"].append(message)
+            excess = len(job["log"]) - LIKE_LOG_MAX_LINES
+            if excess > 0:
+                del job["log"][:excess]
+                job["log_offset"] = job.get("log_offset", 0) + excess
+
+    timings = PresetTimings("like_incoming", preset, len(accs), on_report=log)
+    job["log"].append(f"Старт: {len(accs)} анкет(ы), лайкаю всех, кто уже лайкнул (включая суперлайки)...")
+    with LIKE_INCOMING_JOBS_LOCK:
+        job["accounts"] = {label: {"state": "polling", "liked": 0} for label, _ in accs}
+
+    def worker(label, number):
+        prefix = f"[{preset}, анкета №{number}]"
+
+        def tee(message):
+            log(f"{prefix} {message}")
+
+        def report(**changes):
+            with LIKE_INCOMING_JOBS_LOCK:
+                job["accounts"][label].update(changes)
+
+        try:
+            res = _like_incoming_for_account(label, stop_event, tee, timings=timings, report=report)
+        except Exception as exc:
+            reason = f"Ошибка фоновой задачи: {exc}"
+            report(state="stopped", stopped_reason=reason)
+            tee(reason)
+            return
+        report(**res, state="stopped")
+        tee(f"Готово: {res['stopped_reason']} · лайков за запуск {res['liked']}")
+
+    threads = []
+    try:
+        for label, number in accs:
+            thread = threading.Thread(target=worker, args=(label, number), daemon=True)
+            thread.start()
+            threads.append(thread)
+    except (RuntimeError, OSError) as exc:
+        stop_event.set()
+        with LIKE_INCOMING_JOBS_LOCK:
+            for label, _ in accs[len(threads):]:
+                job["accounts"][label].update(state="stopped", stopped_reason=f"Не удалось запустить поток: {exc}")
+        raise
+    finally:
+        for thread in threads:
+            thread.join()
+        timings.flush()
+
+    _save_accounts(ACCOUNTS)
+    total_likes = sum(account["liked"] for account in job["accounts"].values())
+    log(f"Лайканье входящих завершено · лайков за запуск {total_likes}")
+
+
+@app.route("/api/preset-like_incoming/start", methods=["POST"])
+def api_preset_like_incoming_start():
+    data = request.get_json(force=True)
+    preset = (data.get("preset") or "").strip()
+    if not preset:
+        return jsonify({"ok": False, "error": "preset обязателен"})
+    with LIKE_INCOMING_JOBS_LOCK:
+        existing = LIKE_INCOMING_JOBS.get(preset)
+        if existing and existing.get("running"):
+            return jsonify({"ok": False, "error": "Этот пресет уже лайкает входящие."})
+        job = {"id": uuid.uuid4().hex, "running": True, "stop_event": threading.Event(),
+               "log": [], "accounts": {}}
+        LIKE_INCOMING_JOBS[preset] = job
+    th = threading.Thread(target=_run_job, args=(job, LIKE_INCOMING_JOBS_LOCK, _run_preset_like_incoming_job, preset),
+                          daemon=True)
+    th.start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/preset-like_incoming/stop", methods=["POST"])
+def api_preset_like_incoming_stop():
+    data = request.get_json(force=True)
+    preset = (data.get("preset") or "").strip()
+    with LIKE_INCOMING_JOBS_LOCK:
+        job = LIKE_INCOMING_JOBS.get(preset)
+        if job:
+            job["stop_event"].set()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/preset-like_incoming/status", methods=["GET"])
+def api_preset_like_incoming_status():
+    return _preset_job_status(LIKE_INCOMING_JOBS, LIKE_INCOMING_JOBS_LOCK)
 
 
 @app.route("/api/preset-set-gender", methods=["POST"])
