@@ -1609,6 +1609,19 @@ def _was_messaged(chat_id: str, recipient_id: str = "") -> bool:
         return chat_id in MESSAGED_CHATS or recipient_id in MESSAGED_RECIPIENTS
 
 
+def _chat_was_messaged(chat_id: str, recipient_id: str, preset: str | None) -> bool:
+    """Как _was_messaged, но при включённом временном чекбоксе пресета "лайкать/писать
+    даже тем, кому уже писали" игнорирует только кросс-аккаунтный блок по recipient_id
+    (этот человек уже получал приветствие с другой анкеты софта когда-то) — сам чат
+    (chat_id) всё равно никогда не дублируется, даже с этим чекбоксом."""
+    with _messaged_chats_lock:
+        if chat_id in MESSAGED_CHATS:
+            return True
+        if recipient_id in MESSAGED_RECIPIENTS:
+            return not (preset and _preset_ignore_messaged_active(preset))
+    return False
+
+
 def _recipient_was_messaged(recipient_id: str) -> bool:
     """Писал ли уже кому-то из анкет софта этому человеку (любой анкетой, хранится в messaged_chats.json)."""
     with _messaged_chats_lock:
@@ -5732,7 +5745,7 @@ def api_presets_broadcast_preview():
             for chat in _broadcast_pages(client.call, EMPTY_CHATS_PATH, _CHAT_LIST_PAGE_SIZE):
                 row["total"] += 1
                 chat_id = str(chat.get("id") or "")
-                if not _was_messaged(chat_id, _chat_recipient_id(chat, my_id)):
+                if not _chat_was_messaged(chat_id, _chat_recipient_id(chat, my_id), preset):
                     row["free"] += 1
         except Exception as exc:
             row["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
@@ -9301,11 +9314,20 @@ def _like_incoming_for_account(label: str, stop_event: threading.Event, tee, *,
             empty_rounds = 0
             while not stop_event.is_set() and empty_rounds < 2:
                 publish("polling")
-                try:
-                    batch = _fetch_incoming_batch(c, path, 200)
-                except (_WebClientResponseError, httpx.RequestError) as exc:
-                    errors += 1
-                    tee(f"Не удалось загрузить входящие лайки ({path}): {exc}")
+                batch = None
+                for attempt in range(3):
+                    try:
+                        batch = _fetch_incoming_batch(c, path, 200)
+                        break
+                    except (_WebClientResponseError, httpx.RequestError) as exc:
+                        if attempt == 2:
+                            errors += 1
+                            tee(f"Не удалось загрузить входящие лайки ({path}): {exc}")
+                            break
+                        tee(f"Сетевая ошибка при загрузке входящих лайков, повтор через 3 сек: {exc}")
+                        if stop_event.wait(3):
+                            break
+                if batch is None:
                     break
                 fresh = [item for item in batch
                          if isinstance(item.get("user"), dict) and item["user"].get("id")
@@ -9557,7 +9579,7 @@ def _load_broadcast_pending() -> dict:
 BROADCAST_PENDING = _load_broadcast_pending()
 
 
-def _queue_broadcast_chats(label: str, user_id: str, chats: dict) -> dict:
+def _queue_broadcast_chats(label: str, user_id: str, chats: dict, preset: str | None = None) -> dict:
     recipients = {
         chat_id: recipient_id for chat_id, chat in chats.items()
         if (recipient_id := _chat_recipient_id(chat, user_id))
@@ -9570,7 +9592,7 @@ def _queue_broadcast_chats(label: str, user_id: str, chats: dict) -> dict:
                 continue
             recipient_id = recipients.get(chat_id, "")
             entry = BROADCAST_PENDING.get(chat_id)
-            if entry is None and not _was_messaged(chat_id, recipient_id):
+            if entry is None and not _chat_was_messaged(chat_id, recipient_id, preset):
                 updates[chat_id] = {
                     "by": label, "user_id": user_id, "person": _chat_view_person(chat.get("interlocutor")),
                     "recipient_id": recipient_id,
@@ -9606,10 +9628,10 @@ def _claim_broadcast_chat(chat_id: str, entry: dict) -> bool:
         return True
 
 
-def _reserve_broadcast_send(chat_id: str, entry: dict) -> bool:
+def _reserve_broadcast_send(chat_id: str, entry: dict, preset: str | None = None) -> bool:
     recipient_id = entry["recipient_id"]
     with BROADCAST_PENDING_LOCK:
-        if _was_messaged(chat_id, recipient_id) or any(
+        if _chat_was_messaged(chat_id, recipient_id, preset) or any(
             key != chat_id and pending.get("recipient_id") == recipient_id and pending.get("message_id")
             for key, pending in BROADCAST_PENDING.items()
         ):
@@ -9956,7 +9978,7 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                                 tee(retry_reason)
                             retry_reason = describe_error(operation, exc)
                 finally:
-                    pending = _queue_broadcast_chats(label, my_id, chats)
+                    pending = _queue_broadcast_chats(label, my_id, chats, preset)
 
                 checked += len(chats)
                 banned_now = _check_banwords_and_delete(request_chat, chats, my_id, label, tee)
@@ -9970,7 +9992,7 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                         continue
                     try:
                         recipient_id = _chat_peer_id(entry.get("recipient_id"), my_id)
-                        if _was_messaged(chat_id, recipient_id):
+                        if _chat_was_messaged(chat_id, recipient_id, preset):
                             _save_broadcast_pending(chat_id, None)
                             continue
                         operation = f"проверка чата {chat_id}"
@@ -10022,7 +10044,7 @@ def _broadcast_loop_for_account(label: str, messages: list[str], stop_event: thr
                                 if not _reserve_broadcast_send(chat_id, {
                                     **entry, "recipient_id": recipient_id, "message_id": message_id,
                                     "text": text, "attempted_at": time.time(),
-                                }):
+                                }, preset):
                                     continue
                                 request_chat("POST", path, json={"id": message_id, "text": text, "attaches": []})
                         except (_WebClientResponseError, httpx.RequestError, ValueError) as exc:
