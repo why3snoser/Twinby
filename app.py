@@ -5005,6 +5005,9 @@ def _make_web_client(token: str, dry: bool, tee, proxy: str = "", *, log_request
 _preset_request_limiter = PresetRequestLimiter()
 
 
+_PROXY_AUTOSWAP_FAILS = 3  # подряд оборванных (сетевых) запросов на одном прокси — после этого берём другой из пула
+
+
 class _PresetClient:
     def __init__(self, token, proxy, stop_event, tee, timings: PresetTimings, *, label: str, account: dict):
         self._client = None
@@ -5014,6 +5017,7 @@ class _PresetClient:
         self._stop_event = stop_event
         self._tee = tee
         self._timings = timings
+        self._network_fail_streak = 0
         self.reconfigure(token, proxy)
 
     def reconfigure(self, token, proxy):
@@ -5045,7 +5049,35 @@ class _PresetClient:
             if self._client is None:
                 self._client = _make_web_client(self._token, False, self._tee, proxy=self._proxy, log_requests=False)
             client = self._client
-        return client.call(method, path, **kwargs)
+        try:
+            result = client.call(method, path, **kwargs)
+        except httpx.RequestError:
+            self._network_fail_streak += 1
+            if self._network_fail_streak >= _PROXY_AUTOSWAP_FAILS:
+                self._network_fail_streak = 0
+                self._autoswap_proxy()
+            raise
+        self._network_fail_streak = 0
+        return result
+
+    def _autoswap_proxy(self) -> None:
+        """Несколько сетевых обрывов подряд (таймаут/обрыв соединения, не ответ сервера) —
+        прокси на этом аккаунте, скорее всего, лёг; берём следующий из пула, как при ручной
+        кнопке «Обновить прокси». Лайк-/рассылка-цикл подхватят замену на следующей итерации —
+        у них уже есть своя проверка acc.get("proxy") на каждый проход."""
+        current = _normalize_proxy(self._proxy) if isinstance(self._proxy, str) else ""
+        proxy = _pick_replacement_proxy(current)
+        if not proxy or proxy == current:
+            return
+        with ACCOUNT_PROXY_CHANGED:
+            self._account["proxy"] = proxy
+            try:
+                _save_accounts(ACCOUNTS)
+            except OSError:
+                pass
+            ACCOUNT_PROXY_CHANGED.notify_all()
+        shown = proxy.split("@")[-1] if "@" in proxy else proxy
+        self._tee(f"Прокси {self.proxy_address or current} не отвечает подряд — автозамена на {shown}.")
 
     def close(self):
         if self._client is not None:
@@ -9315,6 +9347,10 @@ def _like_incoming_for_account(label: str, stop_event: threading.Event, tee, *,
         for path in (INCOMING_LIKES_PATH, INCOMING_SUPER_LIKES_PATH):
             empty_rounds = 0
             while not stop_event.is_set() and empty_rounds < 2:
+                current_proxy = acc.get("proxy", "")
+                if current_proxy != proxy:
+                    c.reconfigure(jwt, current_proxy)
+                    proxy = current_proxy
                 publish("polling")
                 batch = None
                 for attempt in range(3):
@@ -9350,6 +9386,10 @@ def _like_incoming_for_account(label: str, stop_event: threading.Event, tee, *,
                         if exc.status_code not in (400, 404, 409, 410):
                             errors += 1
                             tee(f"Не удалось лайкнуть {user_id}: {exc}")
+                        continue
+                    except httpx.RequestError as exc:
+                        errors += 1
+                        tee(f"Сетевая ошибка при лайке {user_id}: {exc}")
                         continue
                     liked += 1
                     _increment_account_stat(label, acc, "likes_done", tee, timings=timings)
