@@ -7089,14 +7089,28 @@ def _telegram_stats_report() -> str:
 
 
 def _telegram_status_report() -> str:
-    """Текст для команды /status бота — что происходит прямо сейчас."""
-    total_accounts = len(ACCOUNTS)
-    verified = sum(1 for a in ACCOUNTS.values() if a.get("verified"))
-    lines = [
-        f"Анкет: {total_accounts} (верифицировано {verified})",
-        f"VK-пул: {_vk_pool_stats()['available']} свободно из {_vk_pool_stats()['total']}",
-        f"Прокси-пул: {_proxy_pool_stats()['total']} шт.",
-    ]
+    """Текст для команды /status бота — что происходит прямо сейчас.
+    Общее число анкет по ACCOUNTS не показываем: туда попадают и те, что уже
+    отвязаны от пресета (например, после удаления заблокированной анкеты из
+    пресета она остаётся в ACCOUNTS как "без пресета") — по пресетам честнее."""
+    by_preset: dict[str, dict] = {}
+    for acc in ACCOUNTS.values():
+        preset = (acc.get("preset") or "").strip() or "без пресета"
+        bucket = by_preset.setdefault(preset, {"total": 0, "verified": 0, "dead": 0})
+        bucket["total"] += 1
+        if acc.get("verified"):
+            bucket["verified"] += 1
+        if acc.get("dead"):
+            bucket["dead"] += 1
+
+    lines = ["Пресеты:"]
+    for name in sorted(by_preset.keys(), key=str.casefold):
+        b = by_preset[name]
+        dead_note = f", мёртвых {b['dead']}" if b["dead"] else ""
+        lines.append(f"• {name}: {b['total']} анкет (верифицировано {b['verified']}{dead_note})")
+    lines.append(f"VK-пул: {_vk_pool_stats()['available']} свободно из {_vk_pool_stats()['total']}")
+    lines.append(f"Прокси-пул: {_proxy_pool_stats()['total']} шт.")
+
     running = []
     for jobs, kind in ((LIKE_JOBS, "лайкинг"), (BROADCAST_JOBS, "рассылка"), (LIKE_INCOMING_JOBS, "входящие лайки")):
         for preset, job in jobs.items():
