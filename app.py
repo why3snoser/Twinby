@@ -17,6 +17,7 @@ import shutil
 import os
 import io
 import json
+import random
 import re
 import time
 import traceback
@@ -224,6 +225,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--demo-profile"]:
 from flask import Flask, jsonify, render_template_string, request, redirect, send_from_directory
 from traffik_roster import ACCOUNT_MODERATION_BLOCKED, PRESET_ALIASES, TraffikRoster, local_account_ref, normalized_name, profile_birthday, soft_profile_id, sync_preset_configs
 from traffik_work import TraffikWorkClock
+from telegram_bot import TelegramBot
 from jinja2.utils import htmlsafe_json_dumps
 from curl_cffi import requests as cffi_requests
 from curl_cffi import CurlHttpVersion
@@ -295,6 +297,7 @@ def _initialize_data_dir() -> None:
         "vk_pool.json",
         "proxy_pool.json",
         "messaged_chats.json",
+        "telegram_config.json",
     ):
         source, destination = APP_DIR / name, DATA_DIR / name
         if destination.exists() or not source.is_file():
@@ -1049,6 +1052,9 @@ ACCOUNTS_FILE = DATA_DIR / "accounts.json"
 TRAFFIK_ROSTER = TraffikRoster(DATA_DIR)
 # Время работы лайкинга/рассылки уходит в Traffik (work_record) из этого процесса — вкладка Traffik не нужна.
 TRAFFIK_WORK = TraffikWorkClock(DATA_DIR)
+# Telegram-бот для отчётов/алертов: токен и id чатов — в telegram_config.json рядом
+# с остальными данными (или в переменной окружения TELEGRAM_BOT_TOKEN на Northflank).
+TELEGRAM_BOT = TelegramBot(DATA_DIR, token=os.environ.get("TELEGRAM_BOT_TOKEN"))
 SETTINGS_FILE = DATA_DIR / "onboarding_settings.json"
 # Пул сырых VK access token'ов, вставленных в Настройках списком. Формат: список
 # {"token": str, "used": bool, "user_id": str, "name": str, "error": str|None}.
@@ -1391,11 +1397,25 @@ def _today_key() -> str:
     return datetime.now().strftime("%d.%m.%Y")
 
 
+_ACTIVITY_LOCK = threading.Lock()
+_LAST_ACTIVITY_TS = time.time()
+
+
+def _mark_activity() -> None:
+    """Отмечает, что сейчас реально что-то происходит (лайк/скип/сообщение/регистрация
+    или старт фоновой задачи) — используется сторожем простоя (_idle_nudge_loop), чтобы
+    понять, сколько времени прошло с последнего раза, когда лился трафик."""
+    global _LAST_ACTIVITY_TS
+    with _ACTIVITY_LOCK:
+        _LAST_ACTIVITY_TS = time.time()
+
+
 def _bump_daily_stat(preset: str | None, field: str, amount: float = 1) -> None:
     """Прибавляет значение в дневную статистику пресета. Вызывается из уже существующих мест,
     где и так инкрементится статистика аккаунта (likes_done/skips_done/messages_sent), плюс из
     _run_job() — там это просто таймер (старт/стоп по времени выполнения фоновой задачи
     лайкинга/рассылки для пресета), без какого-либо вывода — только копится в DAILY_STATS_FILE."""
+    _mark_activity()
     preset = (preset or "").strip() or "без пресета"
     with _DAILY_STATS_LOCK:
         try:
@@ -7046,6 +7066,111 @@ def stats_page():
     return _render(PAGE_STATS, "stats", None, days=days)
 
 
+def _telegram_stats_report() -> str:
+    """Текстовая версия /stats за сегодня — для команды /stats бота и авто-отчёта в 23:50."""
+    raw = _load_daily_stats()
+    presets = raw.get(_today_key())
+    if not isinstance(presets, dict) or not presets:
+        return f"{_today_key()}: пока нет активности."
+    lines = [f"Отчёт за {_today_key()}:"]
+    for preset_name in sorted(presets.keys(), key=str.casefold):
+        s = presets[preset_name]
+        if not isinstance(s, dict):
+            continue
+        lines.append(
+            f"• {preset_name}: лайков {int(s.get('likes') or 0)}, "
+            f"скипов {int(s.get('skips') or 0)}, "
+            f"сообщений {int(s.get('messages_sent') or 0)}, "
+            f"зарегано {int(s.get('registered') or 0)} "
+            f"(лайкинг {_format_hms(s.get('like_active_sec'))}, "
+            f"рассылка {_format_hms(s.get('broadcast_active_sec'))})"
+        )
+    return "\n".join(lines)
+
+
+def _telegram_status_report() -> str:
+    """Текст для команды /status бота — что происходит прямо сейчас."""
+    total_accounts = len(ACCOUNTS)
+    verified = sum(1 for a in ACCOUNTS.values() if a.get("verified"))
+    lines = [
+        f"Анкет: {total_accounts} (верифицировано {verified})",
+        f"VK-пул: {_vk_pool_stats()['available']} свободно из {_vk_pool_stats()['total']}",
+        f"Прокси-пул: {_proxy_pool_stats()['total']} шт.",
+    ]
+    running = []
+    for jobs, kind in ((LIKE_JOBS, "лайкинг"), (BROADCAST_JOBS, "рассылка"), (LIKE_INCOMING_JOBS, "входящие лайки")):
+        for preset, job in jobs.items():
+            if job.get("running"):
+                running.append(f"{preset} ({kind})")
+    lines.append("Сейчас работает: " + (", ".join(running) if running else "ничего"))
+    return "\n".join(lines)
+
+
+TELEGRAM_BOT.stats_provider = _telegram_stats_report
+TELEGRAM_BOT.status_provider = _telegram_status_report
+
+LOW_POOL_THRESHOLD = 5
+LOW_POOL_WARN_COOLDOWN_SEC = 3600
+_LOW_POOL_LOCK = threading.Lock()
+_LAST_LOW_POOL_WARN = 0.0
+
+
+def _maybe_warn_low_pools() -> None:
+    """Шлёт в Telegram предупреждение, если VK-токены или прокси почти кончились —
+    не чаще раза в час, чтобы не спамить при каждой регистрации подряд."""
+    global _LAST_LOW_POOL_WARN
+    vk_free = _vk_pool_stats()["available"]
+    proxy_total = _proxy_pool_stats()["total"]
+    problems = []
+    if vk_free < LOW_POOL_THRESHOLD:
+        problems.append(f"VK-токенов осталось {vk_free}")
+    if proxy_total < LOW_POOL_THRESHOLD:
+        problems.append(f"прокси осталось {proxy_total}")
+    if not problems:
+        return
+    with _LOW_POOL_LOCK:
+        if time.time() - _LAST_LOW_POOL_WARN < LOW_POOL_WARN_COOLDOWN_SEC:
+            return
+        _LAST_LOW_POOL_WARN = time.time()
+    TELEGRAM_BOT.send("⚠️ Пул заканчивается: " + ", ".join(problems) + ".")
+
+
+IDLE_NUDGE_THRESHOLD_SEC = 2 * 3600
+IDLE_NUDGE_COOLDOWN_SEC = 2 * 3600
+_LAST_IDLE_NUDGE_TS = 0.0
+
+MOTIVATION_LINES = [
+    "Два часа тишины — это два часа, которые уже не вернуть. Поехали.",
+    "Пока сомневаешься — график не двигается сам. Запусти хотя бы один пресет.",
+    "Догонять всегда тяжелее, чем просто не отставать.",
+    "Самый простой способ не жалеть вечером — начать сейчас.",
+    "Маленький шаг лучше нуля.",
+    "Ты сам ставил этот график — он не против тебя, он для тебя.",
+    "Отдых — это то, что после работы, а не вместо неё.",
+    "Полчаса сейчас сэкономят час вечером.",
+    "Никто не придёт и не сделает это за тебя.",
+    "Сдвинься с места — дальше будет легче.",
+]
+
+
+def _idle_nudge_loop() -> None:
+    """Раз в 5 минут проверяет, сколько времени прошло с последнего лайка/скипа/сообщения/
+    регистрации (см. _mark_activity). Если тишина дольше IDLE_NUDGE_THRESHOLD_SEC — шлёт
+    подпинывание в Telegram, но не чаще, чем раз в IDLE_NUDGE_COOLDOWN_SEC, пока тишина длится."""
+    global _LAST_IDLE_NUDGE_TS
+    while True:
+        time.sleep(300)
+        with _ACTIVITY_LOCK:
+            idle_for = time.time() - _LAST_ACTIVITY_TS
+        if idle_for < IDLE_NUDGE_THRESHOLD_SEC:
+            continue
+        if time.time() - _LAST_IDLE_NUDGE_TS < IDLE_NUDGE_COOLDOWN_SEC:
+            continue
+        _LAST_IDLE_NUDGE_TS = time.time()
+        hours = int(idle_for // 3600)
+        TELEGRAM_BOT.send(f"⏰ Уже {hours} ч. без трафика. {random.choice(MOTIVATION_LINES)}")
+
+
 @app.get("/api/traffik-roster")
 def api_traffik_roster():
     response = jsonify(TRAFFIK_ROSTER.view())
@@ -7106,6 +7231,7 @@ def api_bulk_register():
         BULK_REGISTER_JOB = job
 
     def _run():
+        _mark_activity()
         try:
             _bulk_register_worker(job, count, label_prefix, settings, feed_filter, buy_mode)
         finally:
@@ -7295,6 +7421,8 @@ def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: di
                           "proxy_stats": _proxy_pool_stats(),
                           "bought": bought_total, "buy_notes": buy_notes}
         job["done"] = True
+        TELEGRAM_BOT.send(f"Пресет «{label_prefix}»: зарегистрировано {registered} из {count} анкет.")
+        _maybe_warn_low_pools()
 
 @app.route("/api/accounts/quick-add", methods=["POST"])
 @_single_account_import
@@ -8714,11 +8842,14 @@ def _run_job(job: dict, lock, run, *args) -> None:
     kind = _JOB_KIND_BY_RUNNER.get(getattr(run, "__name__", ""))
     preset = args[0] if args else None
     started = time.monotonic()
+    error = None
     if kind:
+        _mark_activity()
         TRAFFIK_WORK.job_started()
     try:
         run(*args)
     except Exception as exc:
+        error = str(exc)
         job["log"].append(f"Ошибка фоновой задачи: {exc}")
     finally:
         with lock:
@@ -8728,6 +8859,11 @@ def _run_job(job: dict, lock, run, *args) -> None:
             elapsed = time.monotonic() - started
             if elapsed > 0:
                 _bump_daily_stat(preset, f"{kind}_active_sec", elapsed)
+            if kind == "broadcast":
+                if error:
+                    TELEGRAM_BOT.send(f"Рассылка «{preset}» упала с ошибкой: {error}")
+                else:
+                    TELEGRAM_BOT.send(f"Рассылка «{preset}» завершена за {_format_hms(elapsed)}.")
 
 
 def _preset_job_status(jobs: dict, lock):
@@ -10362,5 +10498,7 @@ def spa_page():
 
 if __name__ == "__main__":
     TRAFFIK_ROSTER.start()
+    TELEGRAM_BOT.start()
+    threading.Thread(target=_idle_nudge_loop, daemon=True, name="idle-nudge").start()
     _govno_boot()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
