@@ -7193,50 +7193,90 @@ def _preset_done_today(name: str) -> bool:
     return any(int(s.get(field) or 0) > 0 for field in ("likes", "messages_sent", "registered"))
 
 
-def _telegram_plan_report() -> str:
-    """Кому сегодня ещё нужно лить трафик, в каком порядке (сначала тот, кому лили
-    меньше всего за всё время), кто уже сделан, кто пропущен через /skip."""
-    presets = sorted(_load_presets().keys(), key=str.casefold)
-    if not presets:
-        return "Пресетов пока нет."
-    totals = _preset_traffic_totals()
-    skipped = _load_preset_skip()
-    pending, done, skip_list = [], [], []
-    for name in presets:
-        if name in skipped:
-            skip_list.append(name)
-        elif _preset_done_today(name):
-            done.append(name)
-        else:
-            pending.append(name)
-    pending.sort(key=lambda n: totals.get(n, {}).get("total", 0))
+# Сколько в среднем занимает полный цикл одного мембера (твоя оценка:
+# ~40 мин регистрация + ~20-25 мин лайкинг + ~5-10 мин рассылка). Используется
+# только чтобы прикинуть график по часам — поправь, если считаешь иначе.
+CYCLE_MINUTES = 75
 
+
+def _priority_order(names: list[str]) -> list[str]:
+    """Сортирует пресеты по возрастанию накопленного трафика за всю историю —
+    кому лили меньше всего (или вообще ни разу — total=0), тот первый."""
+    totals = _preset_traffic_totals()
+    return sorted(names, key=lambda n: totals.get(n, {}).get("total", 0))
+
+
+def _pending_queue(exclude: str | None = None) -> list[str]:
+    """Кому сегодня ещё нужно лить: не пропущен (/skip), ещё не сделан сегодня,
+    и не тот, кому трафик только что поставили (exclude)."""
+    skipped = _load_preset_skip()
+    pending = [n for n in _load_presets().keys()
+               if n != exclude and n not in skipped and not _preset_done_today(n)]
+    return _priority_order(pending)
+
+
+def _format_schedule(queue: list[str], start: datetime, current: str | None = None) -> str:
+    """График по часам начиная с `start`: если `current` задан — он идёт первым
+    как уже идущий сейчас, остальные — по CYCLE_MINUTES друг за другом."""
+    if not queue and not current:
+        return "На сегодня больше никого нет."
     lines = []
-    if pending:
-        lines.append("Ещё нужно залить сегодня (сначала у кого меньше всего трафика за всё время):")
-        for name in pending:
-            total = totals.get(name, {}).get("total", 0)
-            last = totals.get(name, {}).get("last_day") or "ни разу"
-            lines.append(f"• {name}: всего трафика {total}, последний раз лили — {last}")
-    else:
-        lines.append("Все активные пресеты на сегодня уже политы.")
-    if done:
-        lines.append("")
-        lines.append("Сделано сегодня: " + ", ".join(done))
-    if skip_list:
-        lines.append("")
-        lines.append("Пропущены сегодня (/skip): " + ", ".join(skip_list))
+    t = start
+    if current:
+        lines.append(f"сейчас — {current} (идёт, ~{CYCLE_MINUTES} мин)")
+        t = start + timedelta(minutes=CYCLE_MINUTES)
+    for name in queue:
+        lines.append(f"{t.strftime('%H:%M')} — {name} (~{CYCLE_MINUTES} мин)")
+        t += timedelta(minutes=CYCLE_MINUTES)
+    lines.append(f"Конец: ~{t.strftime('%H:%M')}")
     return "\n".join(lines)
 
 
+def _telegram_plan_report() -> str:
+    """Кому сегодня ещё нужно лить трафик — график по часам от текущего момента,
+    кто уже сделан, кто пропущен через /skip."""
+    presets = sorted(_load_presets().keys(), key=str.casefold)
+    if not presets:
+        return "Пресетов пока нет."
+    skipped = _load_preset_skip()
+    done = [n for n in presets if n not in skipped and _preset_done_today(n)]
+    queue = _pending_queue()
+
+    lines = ["График с текущего момента:", _format_schedule(queue, datetime.now())]
+    if done:
+        lines.append("")
+        lines.append("Сделано сегодня: " + ", ".join(done))
+    if skipped:
+        lines.append("")
+        lines.append("Пропущены сегодня (/skip): " + ", ".join(sorted(skipped)))
+    return "\n".join(lines)
+
+
+def _notify_traffic_started(preset: str) -> None:
+    """Вызывается при старте РАССЫЛКИ (не лайкинга) для пресета — без единой
+    команды от пользователя: подтверждение + кто остался + график по часам."""
+    queue = _pending_queue(exclude=preset)
+    schedule = _format_schedule(queue, datetime.now(), current=preset)
+    remaining = f"Осталось сегодня: {', '.join(queue)}." if queue else "Это был последний на сегодня."
+    TELEGRAM_BOT.send(
+        f"✅ Вы поставили трафик: «{preset}» (пошла рассылка).\n\n{remaining}\n\n"
+        f"График с текущего момента:\n{schedule}"
+    )
+
+
 def _telegram_evening_report() -> str:
-    """Вечерний авто-отчёт в 22:30: итоги дня + план + когда лечь спать, чтобы
-    успеть встать и залить всем трафик, не будучи измотанным."""
+    """Вечерний авто-отчёт в 22:30: итоги дня + когда лечь спать, чтобы успеть
+    встать отдохнувшим + график на завтра с подъёма (приоритет сбрасывается
+    с новым днём, поэтому тут — все активные пресеты по общему приоритету,
+    а не только недоделанные сегодня)."""
     now = datetime.now()
     wake = now + timedelta(hours=IDEAL_SLEEP_HOURS)
     sleep_line = (f"Если лечь спать прямо сейчас — проспишь {IDEAL_SLEEP_HOURS:g} ч, "
                   f"подъём в {wake.strftime('%H:%M')}, чтобы успеть залить всем трафик отдохнувшим.")
-    return _telegram_stats_report() + "\n\n" + _telegram_plan_report() + "\n\n" + sleep_line
+    tomorrow_queue = _priority_order(list(_load_presets().keys()))
+    schedule = _format_schedule(tomorrow_queue, wake)
+    return (_telegram_stats_report() + "\n\n" + sleep_line
+            + "\n\nГрафик на завтра с подъёма:\n" + schedule)
 
 
 def _telegram_skip_command(chat_id: int, args: str) -> str:
@@ -9000,6 +9040,8 @@ def _run_job(job: dict, lock, run, *args) -> None:
     if kind:
         _mark_activity()
         TRAFFIK_WORK.job_started()
+        if kind == "broadcast" and preset:
+            _notify_traffic_started(preset)
     try:
         run(*args)
     except Exception as exc:
