@@ -94,6 +94,19 @@ class TelegramBot:
         resp.raise_for_status()
         return resp.json()
 
+    def set_menu_button(self, url: str, text: str = "Открыть приложение") -> None:
+        """Ставит постоянную кнопку меню (рядом со скрепкой во вводе сообщения) у бота,
+        открывающую Mini App по `url` — одинаково для всех чатов. Можно звать повторно,
+        Telegram просто перезапишет на тот же/новый URL."""
+        if not self.configured or not url:
+            return
+        try:
+            self._call("setChatMenuButton", menu_button=json.dumps(
+                {"type": "web_app", "text": text, "web_app": {"url": url}}
+            ))
+        except Exception:
+            traceback.print_exc()
+
     def send(self, text: str, chat_id: int | None = None) -> None:
         """chat_id=None -> разослать всем, кто писал боту /start."""
         if not self.configured or not text:

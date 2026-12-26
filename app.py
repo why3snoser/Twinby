@@ -1055,6 +1055,12 @@ TRAFFIK_WORK = TraffikWorkClock(DATA_DIR)
 # Telegram-бот для отчётов/алертов: токен и id чатов — в telegram_config.json рядом
 # с остальными данными (или в переменной окружения TELEGRAM_BOT_TOKEN на Northflank).
 TELEGRAM_BOT = TelegramBot(DATA_DIR, token=os.environ.get("TELEGRAM_BOT_TOKEN"))
+# Публичный HTTPS-адрес этого сервиса (нужен, чтобы повесить на бота кнопку
+# меню с Mini App — Telegram открывает её по прямой ссылке). На Northflank
+# берём известный адрес по умолчанию, но можно переопределить переменной окружения.
+TELEGRAM_APP_PUBLIC_URL = os.environ.get("TELEGRAM_APP_PUBLIC_URL", "").strip() or (
+    "https://site--twinbybycrowley--tbj8qhhhr2h7.code.run" if ON_NORTHFLANK else ""
+)
 SETTINGS_FILE = DATA_DIR / "onboarding_settings.json"
 # Пул сырых VK access token'ов, вставленных в Настройках списком. Формат: список
 # {"token": str, "used": bool, "user_id": str, "name": str, "error": str|None}.
@@ -7295,13 +7301,424 @@ def _telegram_skip_command(chat_id: int, args: str) -> str:
     return f"«{name}» {'пропускаем сегодня' if now_skipped else 'снова в деле сегодня'}."
 
 
+TG_APP_HTML = r"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Трафик</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #0f1115);
+    --bg2: var(--tg-theme-secondary-bg-color, #181b21);
+    --text: var(--tg-theme-text-color, #e9e9ec);
+    --hint: var(--tg-theme-hint-color, #8b8f99);
+    --accent: var(--tg-theme-button-color, #4c8bf5);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --line: rgba(255,255,255,.07);
+    --green: #35c76e;
+    --amber: #e0a63a;
+    --red: #e5534b;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    font-size: 15px; line-height: 1.4;
+    padding: 14px 14px 32px;
+  }
+  .top { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 14px; }
+  .top h1 { font-size: 20px; margin: 0; font-weight: 700; letter-spacing: .2px; }
+  .top .clock { color: var(--hint); font-size: 13px; }
+  .card {
+    background: var(--bg2); border: 1px solid var(--line); border-radius: 16px;
+    padding: 14px 14px 12px; margin-bottom: 12px;
+  }
+  .card h2 {
+    font-size: 12px; text-transform: uppercase; letter-spacing: .6px;
+    color: var(--hint); margin: 0 0 10px; font-weight: 600;
+  }
+  .hero {
+    display: flex; align-items: center; gap: 10px; padding: 2px 0 4px;
+  }
+  .hero .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--hint); flex: none; }
+  .hero .dot.live { background: var(--accent); box-shadow: 0 0 0 0 rgba(76,139,245,.6); animation: pulse 1.6s infinite; }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(76,139,245,.5); }
+    70% { box-shadow: 0 0 0 8px rgba(76,139,245,0); }
+    100% { box-shadow: 0 0 0 0 rgba(76,139,245,0); }
+  }
+  .hero .main { font-size: 16px; font-weight: 600; }
+  .hero .sub { color: var(--hint); font-size: 13px; }
+  .sched-row {
+    display: flex; align-items: center; gap: 10px; padding: 7px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .sched-row:last-child { border-bottom: none; }
+  .sched-row .time { width: 58px; flex: none; font-variant-numeric: tabular-nums; color: var(--hint); font-size: 13px; }
+  .sched-row.live .time { color: var(--accent); font-weight: 700; }
+  .sched-row .name { flex: 1; font-weight: 500; }
+  .sched-row .dur { color: var(--hint); font-size: 12px; }
+  .presets { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip {
+    display: flex; flex-direction: column; gap: 2px;
+    border-radius: 12px; padding: 8px 10px; min-width: 92px;
+    border: 1px solid var(--line); background: rgba(255,255,255,.02);
+    cursor: pointer; user-select: none; transition: transform .1s ease;
+  }
+  .chip:active { transform: scale(.96); }
+  .chip .name { font-weight: 600; font-size: 13.5px; }
+  .chip .meta { font-size: 11px; color: var(--hint); }
+  .chip .pill {
+    display: inline-block; margin-top: 3px; font-size: 10.5px; padding: 1px 7px;
+    border-radius: 100px; width: fit-content; font-weight: 600;
+  }
+  .pill.done { background: rgba(53,199,110,.16); color: var(--green); }
+  .pill.running { background: rgba(76,139,245,.18); color: var(--accent); }
+  .pill.pending { background: rgba(255,255,255,.08); color: var(--hint); }
+  .pill.skipped { background: rgba(224,166,58,.16); color: var(--amber); }
+  .chip.skipped { opacity: .55; }
+  .stat-row {
+    display: flex; justify-content: space-between; padding: 5px 0;
+    border-bottom: 1px solid var(--line); font-size: 13.5px;
+  }
+  .stat-row:last-child { border-bottom: none; }
+  .stat-row .k { font-weight: 500; }
+  .stat-row .v { color: var(--hint); }
+  .res-grid { display: flex; gap: 10px; }
+  .res-grid .box { flex: 1; background: rgba(255,255,255,.03); border-radius: 12px; padding: 10px; text-align: center; }
+  .res-grid .box .n { font-size: 19px; font-weight: 700; }
+  .res-grid .box .l { font-size: 11px; color: var(--hint); margin-top: 2px; }
+  .sleep { display: flex; align-items: center; gap: 10px; }
+  .sleep .n { font-size: 22px; font-weight: 700; color: var(--accent); }
+  .sleep .l { color: var(--hint); font-size: 13px; }
+  .empty { color: var(--hint); font-size: 13.5px; padding: 4px 0; }
+  .toast {
+    position: fixed; left: 14px; right: 14px; bottom: 14px; padding: 10px 14px;
+    background: var(--accent); color: var(--accent-text); border-radius: 12px;
+    font-size: 13.5px; text-align: center; opacity: 0; pointer-events: none;
+    transform: translateY(8px); transition: all .25s ease;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+  <div class="top">
+    <h1>Трафик</h1>
+    <div class="clock" id="clock">—</div>
+  </div>
+
+  <div class="card">
+    <h2>Сейчас</h2>
+    <div class="hero">
+      <div class="dot" id="heroDot"></div>
+      <div>
+        <div class="main" id="heroMain">Загрузка…</div>
+        <div class="sub" id="heroSub"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>График</h2>
+    <div id="schedule"><div class="empty">—</div></div>
+  </div>
+
+  <div class="card">
+    <h2>Пресеты <span style="font-weight:400;text-transform:none;">(тап — пропустить/вернуть)</span></h2>
+    <div class="presets" id="presets"></div>
+  </div>
+
+  <div class="card" id="statsCard" style="display:none;">
+    <h2>Сегодня</h2>
+    <div id="todayStats"></div>
+  </div>
+
+  <div class="card">
+    <h2>Ресурсы</h2>
+    <div class="res-grid">
+      <div class="box"><div class="n" id="vkN">—</div><div class="l">VK-токенов своб.</div></div>
+      <div class="box"><div class="n" id="proxyN">—</div><div class="l">прокси</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Сон</h2>
+    <div class="sleep">
+      <div class="n" id="wakeN">—</div>
+      <div class="l">подъём, если лечь спать прямо сейчас (<span id="sleepH">7.5</span> ч)</div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+<script>
+const tg = window.Telegram ? window.Telegram.WebApp : null;
+if (tg) { tg.ready(); tg.expand(); }
+
+const params = new URLSearchParams(location.search);
+const AUTH = params.get("auth") || "";
+
+function fmtClock() {
+  const d = new Date();
+  document.getElementById("clock").textContent =
+    d.toLocaleTimeString("ru-RU", {hour: "2-digit", minute: "2-digit"});
+}
+fmtClock();
+setInterval(fmtClock, 15000);
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  setTimeout(() => el.classList.remove("show"), 1800);
+}
+
+function statusLabel(s) {
+  return {done: "Сделано", running: "Идёт", pending: "Ждёт", skipped: "Пропущен"}[s] || s;
+}
+
+function render(data) {
+  if (!data || !data.ok) return;
+
+  const running = data.presets.find(p => p.status === "running");
+  const dot = document.getElementById("heroDot");
+  const main = document.getElementById("heroMain");
+  const sub = document.getElementById("heroSub");
+  if (running) {
+    dot.className = "dot live";
+    main.textContent = `Идёт: ${running.name} (${running.running_kind})`;
+    const pendingLeft = data.presets.filter(p => p.status === "pending").length;
+    sub.textContent = pendingLeft ? `Осталось сегодня: ${pendingLeft}` : "Это последний на сегодня";
+  } else {
+    dot.className = "dot";
+    const pendingLeft = data.presets.filter(p => p.status === "pending").length;
+    main.textContent = pendingLeft ? "Простой" : "Всё полито на сегодня";
+    sub.textContent = pendingLeft ? `Ждут: ${pendingLeft}` : "Можно отдыхать";
+  }
+
+  const schedEl = document.getElementById("schedule");
+  if (!data.schedule.length) {
+    schedEl.innerHTML = '<div class="empty">На сегодня больше никого нет.</div>';
+  } else {
+    schedEl.innerHTML = data.schedule.map(row => `
+      <div class="sched-row ${row.running ? "live" : ""}">
+        <div class="time">${row.time}</div>
+        <div class="name">${row.name}</div>
+        <div class="dur">~${row.duration_min} мин</div>
+      </div>
+    `).join("");
+  }
+
+  const presetsEl = document.getElementById("presets");
+  presetsEl.innerHTML = data.presets.map(p => `
+    <div class="chip ${p.status === "skipped" ? "skipped" : ""}" data-name="${p.name}" data-status="${p.status}">
+      <div class="name">${p.name}</div>
+      <div class="meta">${p.accounts} анкет · ${p.verified} вериф.</div>
+      <div class="meta">всего трафика ${p.total_traffic}</div>
+      <span class="pill ${p.status}">${statusLabel(p.status)}</span>
+    </div>
+  `).join("");
+  presetsEl.querySelectorAll(".chip").forEach(chip => {
+    chip.addEventListener("click", () => {
+      const status = chip.dataset.status;
+      if (status === "running" || status === "done") {
+        toast(status === "running" ? "Уже идёт — не трогаем" : "Уже сделано сегодня");
+        return;
+      }
+      toggleSkip(chip.dataset.name);
+    });
+  });
+
+  const statsCard = document.getElementById("statsCard");
+  const statsEl = document.getElementById("todayStats");
+  const entries = Object.entries(data.today_stats || {});
+  if (entries.length) {
+    statsCard.style.display = "";
+    statsEl.innerHTML = entries.map(([name, s]) => `
+      <div class="stat-row">
+        <div class="k">${name}</div>
+        <div class="v">лайков ${s.likes} · сообщ. ${s.messages_sent} · регано ${s.registered}</div>
+      </div>
+    `).join("");
+  } else {
+    statsCard.style.display = "none";
+  }
+
+  document.getElementById("vkN").textContent = data.vk_pool.available + " / " + data.vk_pool.total;
+  document.getElementById("proxyN").textContent = data.proxy_pool.total;
+  document.getElementById("wakeN").textContent = data.sleep.wake_if_now;
+  document.getElementById("sleepH").textContent = data.sleep.hours;
+}
+
+async function load() {
+  try {
+    const res = await fetch(`/tg/api/state?auth=${encodeURIComponent(AUTH)}`);
+    const data = await res.json();
+    render(data);
+  } catch (e) {
+    document.getElementById("heroMain").textContent = "Нет связи с сервером";
+  }
+}
+
+async function toggleSkip(name) {
+  try {
+    const res = await fetch(`/tg/api/skip?auth=${encodeURIComponent(AUTH)}`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({preset: name}),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      toast(data.skipped ? `«${name}» пропускаем сегодня` : `«${name}» снова в деле`);
+      if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred("light");
+      load();
+    }
+  } catch (e) {
+    toast("Не получилось, попробуй ещё раз");
+  }
+}
+
+load();
+setInterval(load, 15000);
+</script>
+</body>
+</html>
+"""
+
+
+def _telegram_app_state() -> dict:
+    """Всё состояние для Mini App одним JSON: пресеты со статусом на сегодня
+    (running/done/pending/skipped), график по часам, сегодняшняя статистика,
+    пулы, расчёт сна. Те же данные, что в /status, /plan, /stats — просто
+    в структурированном виде для красивого отображения вместо текста."""
+    presets_cfg = _load_presets()
+    totals = _preset_traffic_totals()
+    skipped = _load_preset_skip()
+
+    by_preset: dict[str, dict] = {}
+    for acc in ACCOUNTS.values():
+        preset = (acc.get("preset") or "").strip()
+        if not preset:
+            continue
+        bucket = by_preset.setdefault(preset, {"accounts": 0, "verified": 0, "dead": 0})
+        bucket["accounts"] += 1
+        if acc.get("verified"):
+            bucket["verified"] += 1
+        if acc.get("dead"):
+            bucket["dead"] += 1
+
+    running_presets: dict[str, str] = {}
+    for jobs, kind in ((LIKE_JOBS, "лайкинг"), (BROADCAST_JOBS, "рассылка"), (LIKE_INCOMING_JOBS, "входящие лайки")):
+        for preset_name, job in jobs.items():
+            if job.get("running"):
+                running_presets[preset_name] = kind
+
+    names = sorted(presets_cfg.keys(), key=str.casefold)
+    presets_out = []
+    for name in names:
+        acc_info = by_preset.get(name, {"accounts": 0, "verified": 0, "dead": 0})
+        total_info = totals.get(name, {"total": 0, "last_day": None})
+        if name in running_presets:
+            status = "running"
+        elif name in skipped:
+            status = "skipped"
+        elif _preset_done_today(name):
+            status = "done"
+        else:
+            status = "pending"
+        presets_out.append({
+            "name": name,
+            "status": status,
+            "running_kind": running_presets.get(name),
+            "accounts": acc_info["accounts"],
+            "verified": acc_info["verified"],
+            "dead": acc_info["dead"],
+            "total_traffic": total_info.get("total", 0),
+            "last_day": total_info.get("last_day"),
+        })
+
+    pending_names = _priority_order([p["name"] for p in presets_out if p["status"] == "pending"])
+    running_name = next((p["name"] for p in presets_out if p["status"] == "running"), None)
+    schedule = []
+    t = datetime.now()
+    if running_name:
+        schedule.append({"name": running_name, "time": "сейчас", "duration_min": CYCLE_MINUTES, "running": True})
+        t += timedelta(minutes=CYCLE_MINUTES)
+    for name in pending_names:
+        schedule.append({"name": name, "time": t.strftime("%H:%M"), "duration_min": CYCLE_MINUTES, "running": False})
+        t += timedelta(minutes=CYCLE_MINUTES)
+
+    today_raw = _load_daily_stats().get(_today_key()) or {}
+    today_stats = {}
+    for name in names:
+        s = today_raw.get(name)
+        if isinstance(s, dict) and any(s.get(f) for f in ("likes", "skips", "messages_sent", "registered")):
+            today_stats[name] = {
+                "likes": int(s.get("likes") or 0),
+                "skips": int(s.get("skips") or 0),
+                "messages_sent": int(s.get("messages_sent") or 0),
+                "registered": int(s.get("registered") or 0),
+            }
+
+    wake = datetime.now() + timedelta(hours=IDEAL_SLEEP_HOURS)
+    return {
+        "ok": True,
+        "generated_at": datetime.now().strftime("%H:%M:%S"),
+        "presets": presets_out,
+        "schedule": schedule,
+        "today_stats": today_stats,
+        "vk_pool": _vk_pool_stats(),
+        "proxy_pool": _proxy_pool_stats(),
+        "sleep": {"hours": IDEAL_SLEEP_HOURS, "wake_if_now": wake.strftime("%H:%M")},
+    }
+
+
+def _tg_app_authorized() -> bool:
+    code = request.args.get("auth") or request.headers.get("X-Tg-Auth") or ""
+    return bool(TELEGRAM_BOT.access_code) and bool(code) and compare_digest(code, TELEGRAM_BOT.access_code)
+
+
+@app.get("/tg/app")
+def tg_app_page():
+    if not _tg_app_authorized():
+        return "Not found", 404
+    return TG_APP_HTML
+
+
+@app.get("/tg/api/state")
+def tg_app_state():
+    if not _tg_app_authorized():
+        return jsonify(ok=False, error="unauthorized"), 403
+    return jsonify(_telegram_app_state())
+
+
+@app.post("/tg/api/skip")
+def tg_app_skip():
+    if not _tg_app_authorized():
+        return jsonify(ok=False, error="unauthorized"), 403
+    data = request.get_json(silent=True) or {}
+    name = (data.get("preset") or "").strip()
+    presets = _load_presets()
+    if name not in presets:
+        match = next((p for p in presets if p.casefold() == name.casefold()), None)
+        if not match:
+            return jsonify(ok=False, error="unknown preset"), 400
+        name = match
+    now_skipped = _toggle_preset_skip(name)
+    return jsonify(ok=True, preset=name, skipped=now_skipped)
+
+
 TELEGRAM_BOT.stats_provider = _telegram_stats_report
 TELEGRAM_BOT.status_provider = _telegram_status_report
 TELEGRAM_BOT.evening_provider = _telegram_evening_report
 TELEGRAM_BOT.command_handlers["/plan"] = lambda chat_id, args: _telegram_plan_report()
 TELEGRAM_BOT.command_handlers["/skip"] = _telegram_skip_command
 TELEGRAM_BOT.extra_help = ("\n/plan — кому сегодня ещё лить трафик"
-                          "\n/skip <пресет> — пропустить/вернуть пресет на сегодня")
+                          "\n/skip <пресет> — пропустить/вернуть пресет на сегодня"
+                          "\n\nИли жми «Открыть приложение» в меню внизу — там то же самое, но красиво.")
 
 LOW_POOL_THRESHOLD = 5
 LOW_POOL_WARN_COOLDOWN_SEC = 3600
@@ -10695,6 +11112,8 @@ def spa_page():
 if __name__ == "__main__":
     TRAFFIK_ROSTER.start()
     TELEGRAM_BOT.start()
+    if TELEGRAM_APP_PUBLIC_URL:
+        TELEGRAM_BOT.set_menu_button(f"{TELEGRAM_APP_PUBLIC_URL}/tg/app?auth={TELEGRAM_BOT.access_code}")
     threading.Thread(target=_idle_nudge_loop, daemon=True, name="idle-nudge").start()
     _govno_boot()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
