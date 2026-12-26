@@ -40,6 +40,13 @@ class TelegramBot:
         # сюда функции, которые собирают текст отчёта из своих данных.
         self.stats_provider = None
         self.status_provider = None
+        # Если задан — именно он используется для авто-отчёта в 22:30 вместо
+        # stats_provider (чтобы туда можно было добавить план на завтра и т.п.).
+        self.evening_provider = None
+        # app.py может зарегистрировать свои команды: {"/plan": lambda chat_id, args: "текст ответа"}.
+        self.command_handlers: dict[str, "object"] = {}
+        # Дописывается в конец /help и приветствия /start.
+        self.extra_help = ""
 
         cfg = self._read_config()
         self.token = (token or cfg.get("token") or "").strip()
@@ -157,7 +164,8 @@ class TelegramBot:
                 self.chat_ids.add(chat_id)
                 self._save_config()
             self.send("Подключено. Буду слать сюда отчёты и уведомления."
-                      "\n\n/status — что происходит сейчас\n/stats — отчёт за сегодня\n/stop — отписаться",
+                      "\n\n/status — что происходит сейчас\n/stats — отчёт за сегодня\n/stop — отписаться"
+                      + self.extra_help,
                       chat_id=chat_id)
         elif command == "/stop":
             with self._lock:
@@ -169,7 +177,17 @@ class TelegramBot:
         elif command == "/status":
             self.send(self._safe_report(self.status_provider, "статус пока недоступен"), chat_id=chat_id)
         elif command == "/help":
-            self.send("/status — что происходит сейчас\n/stats — отчёт за сегодня\n/stop — отписаться", chat_id=chat_id)
+            self.send("/status — что происходит сейчас\n/stats — отчёт за сегодня\n/stop — отписаться" + self.extra_help,
+                      chat_id=chat_id)
+        elif command in self.command_handlers:
+            parts = text.split(maxsplit=1)
+            args = parts[1].strip() if len(parts) > 1 else ""
+            try:
+                reply = self.command_handlers[command](chat_id, args) or "Готово."
+            except Exception:
+                traceback.print_exc()
+                reply = "Не получилось выполнить команду (ошибка на сервере)."
+            self.send(reply, chat_id=chat_id)
         else:
             self.send("Не знаю такую команду. /help — список команд.", chat_id=chat_id)
 
@@ -184,16 +202,18 @@ class TelegramBot:
             return "Не получилось собрать отчёт (ошибка на сервере)."
 
     def _maybe_send_daily_report(self) -> None:
-        """Раз в сутки, около 23:50, шлёт отчёт за день всем подписанным чатам."""
+        """Раз в сутки, около 22:30 (время закрытия смены), шлёт вечерний отчёт
+        всем подписанным чатам: evening_provider, если задан, иначе просто stats_provider."""
         now = datetime.now()
         today_key = now.strftime("%d.%m.%Y")
-        if now.hour != 23 or now.minute < 50:
+        if now.hour != 22 or now.minute < 30:
             return
-        if self.last_daily_report_day == today_key or not self.chat_ids or not self.stats_provider:
+        provider = self.evening_provider or self.stats_provider
+        if self.last_daily_report_day == today_key or not self.chat_ids or not provider:
             return
-        text = self._safe_report(self.stats_provider, "")
+        text = self._safe_report(provider, "")
         if text:
-            self.send("Итоги дня:\n\n" + text)
+            self.send(text)
         with self._lock:
             self.last_daily_report_day = today_key
             self._save_config()

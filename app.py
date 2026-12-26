@@ -7067,7 +7067,7 @@ def stats_page():
 
 
 def _telegram_stats_report() -> str:
-    """Текстовая версия /stats за сегодня — для команды /stats бота и авто-отчёта в 23:50."""
+    """Текстовая версия /stats за сегодня — для команды /stats бота и вечернего авто-отчёта."""
     raw = _load_daily_stats()
     presets = raw.get(_today_key())
     if not isinstance(presets, dict) or not presets:
@@ -7102,6 +7102,8 @@ def _telegram_status_report() -> str:
             bucket["verified"] += 1
         if acc.get("dead"):
             bucket["dead"] += 1
+    for preset_name in _load_presets().keys():
+        by_preset.setdefault(preset_name, {"total": 0, "verified": 0, "dead": 0})
 
     lines = ["Пресеты:"]
     for name in sorted(by_preset.keys(), key=str.casefold):
@@ -7120,8 +7122,146 @@ def _telegram_status_report() -> str:
     return "\n".join(lines)
 
 
+PRESET_SKIP_FILE = DATA_DIR / "preset_skip.json"
+_PRESET_SKIP_LOCK = threading.RLock()
+IDEAL_SLEEP_HOURS = 7.5
+
+
+def _load_preset_skip() -> set[str]:
+    """Пресеты, которые сегодня попросили не трогать (команда /skip в боте) —
+    список сам обнуляется с приходом нового дня, так что включать руками обратно не надо."""
+    with _PRESET_SKIP_LOCK:
+        try:
+            data = json.loads(PRESET_SKIP_FILE.read_text(encoding="utf-8")) if PRESET_SKIP_FILE.exists() else {}
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict) or data.get("date") != _today_key():
+            return set()
+        return set(data.get("skipped") or [])
+
+
+def _save_preset_skip(names: set[str]) -> None:
+    with _PRESET_SKIP_LOCK:
+        _write_json(PRESET_SKIP_FILE, {"date": _today_key(), "skipped": sorted(names)})
+
+
+def _toggle_preset_skip(name: str) -> bool:
+    """Переключает «не лить сегодня» для пресета. Возвращает True, если теперь пропущен."""
+    with _PRESET_SKIP_LOCK:
+        names = _load_preset_skip()
+        if name in names:
+            names.discard(name)
+            now_skipped = False
+        else:
+            names.add(name)
+            now_skipped = True
+        _save_preset_skip(names)
+    return now_skipped
+
+
+def _preset_traffic_totals() -> dict[str, dict]:
+    """Суммарный трафик (лайки+сообщения) и дата последнего раза, когда пресету
+    реально что-то лили — по всей истории daily_stats.json, а не только за сегодня.
+    Это и есть «у одного 800 отписей, у другого 300» для сортировки плана."""
+    raw = _load_daily_stats()
+    totals: dict[str, dict] = {}
+    for day_key, presets in raw.items():
+        if not isinstance(presets, dict):
+            continue
+        try:
+            day_dt = datetime.strptime(day_key, "%d.%m.%Y")
+        except ValueError:
+            day_dt = None
+        for preset_name, s in presets.items():
+            if not isinstance(s, dict):
+                continue
+            amount = int(s.get("likes") or 0) + int(s.get("messages_sent") or 0)
+            had_activity = amount > 0 or int(s.get("registered") or 0) > 0
+            bucket = totals.setdefault(preset_name, {"total": 0, "last_day": None, "_last_dt": None})
+            bucket["total"] += amount
+            if had_activity and day_dt and (bucket["_last_dt"] is None or day_dt > bucket["_last_dt"]):
+                bucket["_last_dt"] = day_dt
+                bucket["last_day"] = day_key
+    return totals
+
+
+def _preset_done_today(name: str) -> bool:
+    raw = _load_daily_stats()
+    s = (raw.get(_today_key()) or {}).get(name)
+    if not isinstance(s, dict):
+        return False
+    return any(int(s.get(field) or 0) > 0 for field in ("likes", "messages_sent", "registered"))
+
+
+def _telegram_plan_report() -> str:
+    """Кому сегодня ещё нужно лить трафик, в каком порядке (сначала тот, кому лили
+    меньше всего за всё время), кто уже сделан, кто пропущен через /skip."""
+    presets = sorted(_load_presets().keys(), key=str.casefold)
+    if not presets:
+        return "Пресетов пока нет."
+    totals = _preset_traffic_totals()
+    skipped = _load_preset_skip()
+    pending, done, skip_list = [], [], []
+    for name in presets:
+        if name in skipped:
+            skip_list.append(name)
+        elif _preset_done_today(name):
+            done.append(name)
+        else:
+            pending.append(name)
+    pending.sort(key=lambda n: totals.get(n, {}).get("total", 0))
+
+    lines = []
+    if pending:
+        lines.append("Ещё нужно залить сегодня (сначала у кого меньше всего трафика за всё время):")
+        for name in pending:
+            total = totals.get(name, {}).get("total", 0)
+            last = totals.get(name, {}).get("last_day") or "ни разу"
+            lines.append(f"• {name}: всего трафика {total}, последний раз лили — {last}")
+    else:
+        lines.append("Все активные пресеты на сегодня уже политы.")
+    if done:
+        lines.append("")
+        lines.append("Сделано сегодня: " + ", ".join(done))
+    if skip_list:
+        lines.append("")
+        lines.append("Пропущены сегодня (/skip): " + ", ".join(skip_list))
+    return "\n".join(lines)
+
+
+def _telegram_evening_report() -> str:
+    """Вечерний авто-отчёт в 22:30: итоги дня + план + когда лечь спать, чтобы
+    успеть встать и залить всем трафик, не будучи измотанным."""
+    now = datetime.now()
+    wake = now + timedelta(hours=IDEAL_SLEEP_HOURS)
+    sleep_line = (f"Если лечь спать прямо сейчас — проспишь {IDEAL_SLEEP_HOURS:g} ч, "
+                  f"подъём в {wake.strftime('%H:%M')}, чтобы успеть залить всем трафик отдохнувшим.")
+    return _telegram_stats_report() + "\n\n" + _telegram_plan_report() + "\n\n" + sleep_line
+
+
+def _telegram_skip_command(chat_id: int, args: str) -> str:
+    name = args.strip()
+    presets = _load_presets()
+    if not name:
+        skipped = _load_preset_skip()
+        return ("Сегодня пропущены: " + (", ".join(sorted(skipped)) if skipped else "никто")
+                + "\n\nЧтобы переключить: /skip <имя пресета>")
+    if name not in presets:
+        match = next((p for p in presets if p.casefold() == name.casefold()), None)
+        if not match:
+            return f"Нет такого пресета: «{name}». Есть: " + ", ".join(sorted(presets.keys(), key=str.casefold))
+        name = match
+    now_skipped = _toggle_preset_skip(name)
+    return f"«{name}» {'пропускаем сегодня' if now_skipped else 'снова в деле сегодня'}."
+
+
 TELEGRAM_BOT.stats_provider = _telegram_stats_report
 TELEGRAM_BOT.status_provider = _telegram_status_report
+TELEGRAM_BOT.evening_provider = _telegram_evening_report
+TELEGRAM_BOT.command_handlers["/plan"] = lambda chat_id, args: _telegram_plan_report()
+TELEGRAM_BOT.command_handlers["/skip"] = _telegram_skip_command
+TELEGRAM_BOT.extra_help = ("\n/plan — кому сегодня ещё лить трафик"
+                          "\n/skip <пресет> — пропустить/вернуть пресет на сегодня")
 
 LOW_POOL_THRESHOLD = 5
 LOW_POOL_WARN_COOLDOWN_SEC = 3600
