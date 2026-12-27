@@ -9035,6 +9035,29 @@ def _downloader_gate():
     return None
 
 
+@app.route("/api/debug/registration-log", methods=["GET"])
+def api_debug_registration_log():
+    """Отдаёт содержимое registration_id_log.jsonl (нужно читать с удалённого деплоя,
+    где нет доступа к файловой системе напрямую). Защищено тем же ключом, что и downloader."""
+    denied = _downloader_gate()
+    if denied is not None:
+        return denied
+    try:
+        raw = REGISTRATION_ID_LOG_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raw = ""
+    entries = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entries.append(json.loads(line))
+        except Exception:
+            entries.append({"raw": line})
+    return jsonify(ok=True, entries=entries)
+
+
 def _phone_digits(value: object) -> str:
     return re.sub(r"\D", "", value) if isinstance(value, str) else ""
 
