@@ -1066,6 +1066,40 @@ def _log_registration_id(user_id: str, name: str = "", source: str = "") -> None
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception as exc:
         print(f"[REG-ID] не удалось записать лог: {exc}", flush=True)
+
+
+# Грубая калибровка "возраст анкеты Twinby по её числовому id" (id похож на Snowflake —
+# растёт почти линейно со временем создания). Калибровка по двум точкам из
+# registration_id_log.jsonl, разнесённым всего на ~2.3 минуты — точность низкая
+# (ошибка могла быть ~78% против стандартного Snowflake-сдвига на 22 бита), но
+# направление и порядок величины верные. Обновить тут числа при появлении анкеров,
+# разнесённых на часы/дни — так шум от нижних битов id станет пренебрежимо мал.
+_TWINBY_REG_ANCHOR_ID = 1239722841663635457
+_TWINBY_REG_ANCHOR_TS_MS = 1798403788858  # 2026-12-27T20:36:28.858593+00:00
+_TWINBY_REG_RATE_PER_MS = 3295356.16  # единиц id в 1 мс реального времени
+
+
+def _twinby_estimated_days_since_registration(user_id) -> float | None:
+    """Грубая оценка "сколько дней назад зарегана" анкета Twinby по её id.
+    None — если id не распарсился. Отрицательное значение — анкета новее опорной
+    точки (точно свежая)."""
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return None
+    delta_ms = (_TWINBY_REG_ANCHOR_ID - uid) / _TWINBY_REG_RATE_PER_MS
+    return delta_ms / 86_400_000
+
+
+def _preset_max_reg_age_days(preset_cfg: dict) -> float:
+    """0/отсутствует/некорректно — фильтр выключен (вернёт 0)."""
+    try:
+        value = float(preset_cfg.get("like_max_reg_age_days") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if value > 0 else 0.0
+
+
 TRAFFIK_ROSTER = TraffikRoster(DATA_DIR)
 # Время работы лайкинга/рассылки уходит в Traffik (work_record) из этого процесса — вкладка Traffik не нужна.
 TRAFFIK_WORK = TraffikWorkClock(DATA_DIR)
@@ -6520,6 +6554,10 @@ function renderPresetDetail(){
     +'<div><label class="l" for="feedMaxAge">Возраст до</label><input type="number" id="feedMaxAge" min="18" max="80" required value="'+esc(feed.maxAges??DEFAULT_FEED_FILTER.maxAges)+'" style="max-width:90px"></div>'
     +'<button type="submit" class="go" style="margin-top:0;height:38px">Сохранить фильтр</button>'
     +'<span class="hint" id="feedFilterStatus" role="status"></span></form>';
+  html+='<div style="margin-top:8px;display:flex;gap:8px;align-items:end;flex-wrap:wrap">'
+    +'<div><label class="l" for="likeMaxRegAgeDays">Не старше N дней с регистрации (0 = выкл)</label><input type="number" step="1" min="0" id="likeMaxRegAgeDays" value="'+esc(pcfg.like_max_reg_age_days||'0')+'" style="max-width:110px" onchange="saveDelaySetting(\'like_max_reg_age_days\',\'likeMaxRegAgeDays\')"></div>'
+    +'<span class="hint">Оценка грубая, по id анкеты — не точная дата.</span>'
+    +'</div>';
   html+='<div style="margin-top:14px;display:flex;gap:8px;align-items:end;flex-wrap:wrap">'
     +'<div><label class="l" for="genderFilterSelect">Кого искать</label><select id="genderFilterSelect" style="max-width:190px">'
     +FEED_GENDER_OPTIONS.map(([value,label])=>'<option value="'+value+'"'+(genderVal===value?' selected':'')+'>'+esc(label)+'</option>').join('')
@@ -9841,12 +9879,22 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                                        if until > now}
                 try:
                     ignore_messaged = _preset_ignore_messaged_active(preset)
+                    max_reg_age_days = _preset_max_reg_age_days(_preset_config(preset))
                     todo = []
                     seen_in_batch = set()
                     for candidate in batch:
                         if stop_event.is_set():
                             break
                         candidate_id = candidate["id"]
+                        if (max_reg_age_days and candidate_id not in handled_candidates
+                                and (age_days := _twinby_estimated_days_since_registration(candidate_id)) is not None
+                                and age_days > max_reg_age_days):
+                            # Фильтр "не старше N дней с регистрации" (грубая оценка по id, см.
+                            # _twinby_estimated_days_since_registration) — анкета зарегана давно, скип.
+                            handled_candidates.add(candidate_id)
+                            skipped_candidate_ids.add(candidate_id)
+                            skipped += 1
+                            continue
                         if (not ignore_messaged and candidate_id not in handled_candidates
                                 and _recipient_was_messaged(candidate_id)):
                             # Лайкаем всех подряд, кроме тех, кому софт уже писал (любой анкетой) —
