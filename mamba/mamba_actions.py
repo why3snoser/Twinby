@@ -52,8 +52,7 @@ def _headers(device_id, csrf=None, referer=None):
         "x-requested-with": "XMLHttpRequest",
     }
     if csrf:
-        h["Csrf-Token"] = csrf
-        h["csrf-token"] = csrf
+        h["csrf-token"] = csrf  # ровно один регистр заголовка — как в реальном трафике
     if referer:
         h["Referer"] = referer
     return h
@@ -114,6 +113,15 @@ class MambaAccount:
         self._auth_cookies()
 
     def _auth_cookies(self):
+        # Полный cookie jar, сохранённый в момент регистрации (включая mmbsid — реальный
+        # ключ серверной сессии). Без него сервер не считает сессию авторизованной, даже
+        # если выставлены auth/mmbUID/UID вручную — это и было причиной ошибки csrf на
+        # всех GraphQL-запросах у аккаунтов, сохранённых до этого фикса.
+        saved_cookies = self.record.get("cookies") or {}
+        for name, value in saved_cookies.items():
+            if value:
+                self.session.cookies.set(name, value, domain=".mamba.ru")
+
         auth_secret = self.record.get("auth_secret")
         login = self.record.get("login") or f"mb{self.profile_id}"
         if auth_secret:
@@ -198,8 +206,7 @@ class MambaAccount:
         """
         q = """
         query Rating($ageFrom: Int!, $ageTo: Int!, $gender: String!, $heightFrom: Int,
-                     $heightTo: Int, $offsetPhotoId: Int, $location: String, $limit: Int!,
-                     $authorized: Boolean!, $limitCountries: Int!, $limitInterest: Int!) {
+                     $heightTo: Int, $offsetPhotoId: Int, $location: String, $limit: Int!) {
           photoRating {
             queue(ageFrom: $ageFrom, ageTo: $ageTo, gender: $gender, heightFrom: $heightFrom,
                   heightTo: $heightTo, location: $location, offsetPhotoId: $offsetPhotoId,
@@ -217,7 +224,6 @@ class MambaAccount:
             "ageFrom": age_from, "ageTo": age_to, "gender": gender,
             "heightFrom": height_from, "heightTo": height_to,
             "location": location, "offsetPhotoId": offset_photo_id, "limit": limit,
-            "authorized": True, "limitCountries": 100, "limitInterest": 100,
         }
         try:
             data = self.gql(q, variables, operation_name="Rating")

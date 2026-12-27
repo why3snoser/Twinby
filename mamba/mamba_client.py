@@ -239,6 +239,9 @@ def register(
         data["jwt"] = jwt_token
         data["device_id"] = device_id
         data["csrf"] = csrf
+        # Полный cookie jar (включая mmbsid — реальный ключ серверной сессии; без него
+        # восстановленная позже сессия не авторизуется, даже с правильным auth_secret).
+        data["cookies"] = session.cookies.get_dict()
         return data
     finally:
         session.close()
