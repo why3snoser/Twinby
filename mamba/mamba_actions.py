@@ -272,10 +272,10 @@ class MambaAccount:
         """ContactsAndMatches: матчи лежат в my.messenger.matchesList.contacts.nodes[]
         (поле userId); отдельного isMatch в ответе нет — наличие в этом списке и есть матч."""
         q = """
-        query ContactsAndMatches($matchesLimit: Int, $skipContacts: Boolean = true) {
+        query ContactsAndMatches($matchesLimit: Int) {
           my {
             messenger {
-              matchesList: contactsList @skip(if: false) {
+              matchesList: contactsList {
                 contacts(limit: $matchesLimit, type: MATCH) {
                   nodes { userId }
                 }
