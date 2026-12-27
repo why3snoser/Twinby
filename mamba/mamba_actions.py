@@ -62,9 +62,9 @@ def _is_variti(resp):
     return resp.status_code == 403 and "<title>Variti</title>" in resp.text[:2000]
 
 
-def _req(session, method, url, *, headers, data=None, params=None, retries=3):
+def _req(session, method, url, *, headers, data=None, params=None, files=None, retries=3):
     for i in range(retries):
-        r = session.request(method, url, headers=headers, data=data, params=params)
+        r = session.request(method, url, headers=headers, data=data, params=params, files=files)
         if not _is_variti(r):
             return r
         time.sleep(1.5 + i * 1.5)
@@ -374,6 +374,37 @@ class MambaAccount:
                  headers=_headers(self.device_id), params={"_loc[locale]": "ru"})
         try:
             return r.json()
+        except Exception:
+            return {}
+
+    def upload_photo(self, image_bytes: bytes, filename: str = "photo.jpg",
+                     content_type: str = "image/jpeg") -> dict | None:
+        """Загрузка фото: GET photos/upload -> {"uploadUrl": "...?s_post=.."}, затем
+        POST multipart на uploadUrl, поле формы "photo[]" (оба шага сверены с HAR)."""
+        csrf = self._csrf()
+        r = _req(self.session, "GET", f"{BASE}/mobile/api/v5.17.0.0/photos/upload",
+                 headers=_headers(self.device_id), params={"s_post": csrf})
+        if r.status_code != 200:
+            print(f"[photo] upload (init): {r.status_code} {r.text[:200]}")
+            return None
+        try:
+            info = r.json()
+        except Exception:
+            print(f"[photo] upload (init): невалидный JSON: {r.text[:200]}")
+            return None
+        upload_url = info.get("uploadUrl")
+        if not upload_url:
+            print(f"[photo] uploadUrl отсутствует: {info}")
+            return None
+
+        r2 = _req(self.session, "POST", upload_url,
+                  headers=_headers(self.device_id, referer=f"{BASE}/ru/"),
+                  files={"photo[]": (filename, image_bytes, content_type)})
+        if r2.status_code not in (200, 201):
+            print(f"[photo] upload (post): {r2.status_code} {r2.text[:300]}")
+            return None
+        try:
+            return r2.json()
         except Exception:
             return {}
 

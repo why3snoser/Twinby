@@ -36,7 +36,6 @@ def fill_profile(acc: dict) -> bool:
                 '002A002B002D002E002F00320033003400360039003F0040","details":"00180007002A0002"}'
             ),
             "mamba-device-id": acc.get("device_id") or "",
-            "Csrf-Token": csrf,
             "csrf-token": csrf,
             "Origin": "https://www.mamba.ru",
             "x-requested-with": "XMLHttpRequest",
