@@ -106,22 +106,29 @@ class MambaAccount:
                 self.session.cookies.set(k, self.record[k], domain=".mamba.ru")
 
     def _csrf(self):
+        """GET /pwa/shell -> cookie s_post (приоритет), иначе html."""
         r = _req(self.session, "GET", f"{BASE}/pwa/shell",
                  headers=_headers(self.device_id, referer=f"{BASE}/service-worker.js"))
-        m = S_POST_RE.search(r.text)
-        if m:
-            self.csrf = m.group(1)
+        cookies = self.session.cookies.get_dict()
+        if cookies.get("s_post"):
+            self.csrf = cookies["s_post"]
+        else:
+            m = S_POST_RE.search(r.text)
+            if m:
+                self.csrf = m.group(1)
+        print(f"[csrf] cookie={cookies.get('s_post')} html={self.csrf}")
         return self.csrf
 
     def gql(self, query: str, variables: dict | None = None) -> dict:
         csrf = self._csrf()
+        csrf_cookie = self.session.cookies.get_dict().get("s_post") or csrf
         body = json.dumps({"query": query, "variables": variables or {}}).encode()
         r = _req(self.session, "POST", f"{BASE}/api/graphql/",
-                 headers={**_headers(self.device_id, csrf, f"{BASE}/ru/"),
+                 headers={**_headers(self.device_id, csrf_cookie, f"{BASE}/ru/"),
                           "Content-Type": "application/json; charset=utf-8"},
                  data=body, params={"_loc[locale]": "ru"})
         if r.status_code != 200:
-            raise RuntimeError(f"GraphQL {r.status_code}: {r.text[:200]}")
+            raise RuntimeError(f"GraphQL {r.status_code}: {r.text[:300]}")
         data = r.json()
         if data.get("errors"):
             raise RuntimeError(f"GraphQL errors: {data['errors']}")

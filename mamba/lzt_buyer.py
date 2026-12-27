@@ -113,4 +113,4 @@ def buy_cheapest_tg(max_price: float = 20.0) -> dict | None:
             "phone": phone,
             "dc_id": int(dc_id),
             "auth_key": auth_key,
-        }
+        } лк
