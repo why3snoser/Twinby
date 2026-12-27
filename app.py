@@ -9890,7 +9890,14 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                                 and (age_days := _twinby_estimated_days_since_registration(candidate_id)) is not None
                                 and age_days > max_reg_age_days):
                             # Фильтр "не старше N дней с регистрации" (грубая оценка по id, см.
-                            # _twinby_estimated_days_since_registration) — анкета зарегана давно, скип.
+                            # _twinby_estimated_days_since_registration) — анкета зарегана давно.
+                            # С премиумом дизлайкаем её явно (не просто скип), чтобы не висела в ленте повторно.
+                            if acc.get("premium"):
+                                try:
+                                    c.call("POST", DATING_ACTION_PATH, json={"user": candidate_id, "type": 1})
+                                except Exception as exc:
+                                    tee(f"Не удалось дизлайкнуть старую анкету {candidate_id}: "
+                                        f"{type(exc).__name__}: {str(exc)[:120]}")
                             handled_candidates.add(candidate_id)
                             skipped_candidate_ids.add(candidate_id)
                             skipped += 1
