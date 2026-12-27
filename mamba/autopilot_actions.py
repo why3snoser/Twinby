@@ -1,4 +1,7 @@
-"""Цикл действий: поиск → фильтр по ID → лайк → матч → сообщение."""
+"""Цикл действий: лента голосования (Rating) → фильтр по ID → лайк (голос за фото) →
+матч → сообщение. Лайк на Mamba реально делается голосованием за фото
+(POST /api/ratings/v2/voting/photos/{id}/like), а не мутацией ContactsAddToFav —
+это подтверждено реальными HAR-дампами (ContactsAddToFav там ни разу не встретился)."""
 import json
 import random
 import time
@@ -7,11 +10,14 @@ from pathlib import Path
 from mamba_actions import (
     MambaAccount, ENABLE_LIKES, ENABLE_MESSAGES,
     LIKE_DELAY_MIN, LIKE_DELAY_MAX, MSG_DELAY_MIN, MSG_DELAY_MAX, MESSAGE_TEXT,
-    AGE_DAYS_MIN, AGE_DAYS_MAX, get_id_range, filter_by_id_range,
+    AGE_DAYS_MIN, AGE_DAYS_MAX, get_id_range,
 )
 
 ACCOUNTS_FILE = Path(__file__).parent / "accounts.json"
 LIKES_LOG = Path(__file__).parent / "likes_log.json"
+
+EMPTY_FEED_WAIT_SEC = 30       # пауза, если лента голосования пуста
+LIMIT_WAIT_CAP_SEC = 1800      # не спать по лимиту дольше получаса за раз (перепроверим после)
 
 
 def _load_json(p, d):
@@ -31,61 +37,84 @@ def human_sleep(mn, mx):
     time.sleep(random.uniform(mn, mx))
 
 
-def run_account(acc: dict, max_likes: int = 50):
+def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int = 45,
+                gender: str = "M", location: str | None = None):
+    """location — строка "countryId_regionId_cityId_metroId"; если не задана, берём
+    текущую гео сессии (по IP/прокси) через get_location_current()."""
     print(f"\n=== аккаунт {acc['profile_id']} ({acc.get('name')}) ===")
     m = MambaAccount(acc)
     try:
-        limits = m.get_limits()
-        left = limits.get("left")
-        print(f"[limits] {limits}  left={left}")
-
-        user_ids, cursor = m.search_users(limit=20)
-        print(f"[search] {len(user_ids)} анкет")
+        if not location:
+            loc = m.get_location_current()
+            location = loc.get("location") or "3159_4312_4400_0"
+            print(f"[geo] текущая локация: {location} ({loc.get('cityName')})")
 
         id_min, id_max = get_id_range(AGE_DAYS_MIN, AGE_DAYS_MAX)
-        print(f"[filter] ID {id_min}..{id_max}")
-        user_ids = filter_by_id_range(user_ids, id_min, id_max)
-        print(f"[filter] после фильтра: {len(user_ids)}")
+        print(f"[filter] ID {id_min}..{id_max} (не старше {AGE_DAYS_MAX} / не младше {AGE_DAYS_MIN} дней)")
 
         likes_done = 0
         msgs_sent = 0
         likes_log = _load_json(LIKES_LOG, {})
+        offset_photo_id = 0
+        empty_rounds = 0
 
-        for uid in user_ids:
-            if likes_done >= max_likes:
-                print("[!] локальный лимит лайков")
-                break
-            if left is not None and likes_done >= left:
-                print(f"[!] серверный лимит ({left}) — пауза 60с")
-                time.sleep(60)
-                left = m.get_limits().get("left")
-                if not left:
-                    print("[!] лимит 0 — стоп")
-                    break
+        while likes_done < max_likes:
             if not ENABLE_LIKES:
                 print("[!] лайки выключены")
                 break
 
-            ok = m.like(uid)
-            if ok:
-                likes_done += 1
-                likes_log.setdefault(str(acc["profile_id"]), []).append(uid)
-                print(f"[like] {uid} (всего {likes_done})")
-            else:
-                print(f"[like] {uid} — ошибка")
+            limits = m.get_limits()
+            left = limits.get("left")
+            if left is not None and left <= 0:
+                wait = min(limits.get("limitRenewalIn") or LIMIT_WAIT_CAP_SEC, LIMIT_WAIT_CAP_SEC)
+                print(f"[!] серверный лимит лайков исчерпан, жду {wait}с")
+                time.sleep(wait)
+                continue
 
-            human_sleep(LIKE_DELAY_MIN, LIKE_DELAY_MAX)
+            candidates, offset_photo_id = m.get_rating_feed(
+                age_from=age_from, age_to=age_to, gender=gender,
+                location=location, offset_photo_id=offset_photo_id, limit=15,
+            )
+            if not candidates:
+                empty_rounds += 1
+                print(f"[feed] пусто (попытка {empty_rounds}) · жду {EMPTY_FEED_WAIT_SEC}с")
+                time.sleep(EMPTY_FEED_WAIT_SEC)
+                if empty_rounds >= 5:
+                    print("[!] лента долго пуста — стоп")
+                    break
+                continue
+            empty_rounds = 0
 
-            if ENABLE_MESSAGES and ok:
-                human_sleep(MSG_DELAY_MIN, MSG_DELAY_MAX)
-                if m.check_match(uid):
-                    if m.send_message(uid, MESSAGE_TEXT):
-                        msgs_sent += 1
-                        print(f"[msg] {uid} — отправлено (матч)")
-                    else:
-                        print(f"[msg] {uid} — ошибка")
+            for cand in candidates:
+                if likes_done >= max_likes:
+                    print("[!] локальный лимит лайков")
+                    break
+                uid = cand["user_id"]
+                photo_id = cand["photo_id"]
+                if not (id_min <= uid <= id_max):
+                    continue  # анкета вне нужного диапазона дат регистрации
+
+                result = m.like(photo_id)
+                ok = result is not None
+                if ok:
+                    likes_done += 1
+                    likes_log.setdefault(str(acc["profile_id"]), []).append(uid)
+                    print(f"[like] user={uid} photo={photo_id} (всего {likes_done})")
                 else:
-                    print(f"[skip] {uid} — матча нет")
+                    print(f"[like] user={uid} photo={photo_id} — ошибка")
+
+                human_sleep(LIKE_DELAY_MIN, LIKE_DELAY_MAX)
+
+                if ENABLE_MESSAGES and ok:
+                    human_sleep(MSG_DELAY_MIN, MSG_DELAY_MAX)
+                    if m.check_match(uid):
+                        if m.send_message(uid, MESSAGE_TEXT):
+                            msgs_sent += 1
+                            print(f"[msg] {uid} — отправлено (матч)")
+                        else:
+                            print(f"[msg] {uid} — ошибка")
+                    else:
+                        print(f"[skip] {uid} — матча нет")
 
         _save_json(LIKES_LOG, likes_log)
         print(f"[done] лайков: {likes_done}, сообщений: {msgs_sent}")

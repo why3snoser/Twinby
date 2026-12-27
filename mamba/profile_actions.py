@@ -7,7 +7,14 @@ from mamba_actions import MambaAccount
 
 ABOUT_ME = "Люблю музыку, прогулки и хорошие разговоры. Ищу интересного человека 😊"
 LOOK_FOR = "M"      # кого ищет: M / F / All
-DATING_GOALS = "serious"  # цель: serious / dating / chat / etc.
+DATING_GOALS = "serious"  # ключ в DATING_GOALS_MAP ниже
+# Реально подтверждён HAR-дампом только "SeriousRelationship"; остальные — предположительно
+# (сервер их не проверял в капчуре), используем как лучшее приближение к реальному enum'у.
+DATING_GOALS_MAP = {
+    "serious": ["SeriousRelationship"],
+    "dating": ["Dating"],
+    "chat": ["Chat"],
+}
 AGE_FROM = 22
 AGE_TO = 40
 HEIGHT = 170
@@ -46,10 +53,12 @@ def fill_profile(acc: dict) -> bool:
 
         ok = True
         ok &= post("/api/dating-profile/changeAboutMe", {"aboutMe": ABOUT_ME})
-        ok &= post("/api/dating-profile/changeLookFor", {"lookFor": LOOK_FOR})
-        ok &= post("/api/dating-profile/changeDatingGoals", {"datingGoals": DATING_GOALS})
+        # lookFor/datingGoals — массивы (сверено с реальными запросами), не строки.
+        ok &= post("/api/dating-profile/changeLookFor", {"lookFor": [LOOK_FOR]})
+        goals = DATING_GOALS_MAP.get(DATING_GOALS, DATING_GOALS_MAP["serious"])
+        ok &= post("/api/dating-profile/changeDatingGoals", {"datingGoals": goals})
         ok &= post("/api/dating-profile/changeLookForAgeRange",
-                   {"ageFrom": AGE_FROM, "ageTo": AGE_TO})
+                   {"lookForAgeRange": {"from": AGE_FROM, "to": AGE_TO}})
         ok &= post("/api/dating-profile/changeHeight", {"height": HEIGHT})
         ok &= post("/api/dating-profile/changeWeight", {"weight": WEIGHT})
         ok &= post("/api/dating-profile/changeEducation", {"education": EDUCATION})

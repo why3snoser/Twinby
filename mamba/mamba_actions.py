@@ -1,4 +1,10 @@
-"""Лайки, сообщения, матчи и фильтр по дате регистрации (ID) для Mamba."""
+"""Лайки (через голосование за фото), матчи, сообщения, фильтр по дате регистрации (ID)
+и смена гео для Mamba.
+
+Все GraphQL-запросы и REST-тела ниже сверены построчно с реальными HAR-дампами
+(see: SearchBasicUsers, Rating/photoRating, ratings/v2/voting/photos/{id}/like|dislike,
+ContactsAndMatches, EventsEncounter, SearchUpdateFilters, dating-profile/change*).
+"""
 import json
 import random
 import re
@@ -77,6 +83,22 @@ def filter_by_id_range(user_ids: list[int], id_min: int, id_max: int) -> list[in
     return [u for u in user_ids if id_min <= u <= id_max]
 
 
+# Дефолтный набор полей для mutation SearchUpdateFilters (SearchFilterInput) — сверен
+# с реальным телом запроса. Сервер требует весь объект целиком (не только location),
+# поэтому держим дефолты тут и даём переопределять только нужное.
+DEFAULT_SEARCH_FILTER = {
+    "ageFrom": 18, "ageTo": 45,
+    "alcoholAttitude": [], "appearance": [], "children": [], "constitution": [],
+    "datingGoals": ["SeriousRelationship"],
+    "education": [], "heightFrom": 150, "heightTo": 220, "homeStatus": [],
+    "interests": [], "isNearby": False, "languages": [],
+    "lookFor": "M",  # !! строка, не массив — в отличие от SearchCriteriaInput
+    "materialStatus": [], "orientation": [], "photo": "With",
+    "profileNewness": "All", "smokingAttitude": [],
+    "weightFrom": 40, "weightTo": 160, "zodiacSign": [],
+}
+
+
 class MambaAccount:
     def __init__(self, record: dict):
         self.record = record
@@ -119,10 +141,13 @@ class MambaAccount:
         print(f"[csrf] cookie={cookies.get('s_post')} html={self.csrf}")
         return self.csrf
 
-    def gql(self, query: str, variables: dict | None = None) -> dict:
+    def gql(self, query: str, variables: dict | None = None, operation_name: str | None = None) -> dict:
         csrf = self._csrf()
         csrf_cookie = self.session.cookies.get_dict().get("s_post") or csrf
-        body = json.dumps({"query": query, "variables": variables or {}}).encode()
+        payload = {"query": query, "variables": variables or {}}
+        if operation_name:
+            payload["operationName"] = operation_name
+        body = json.dumps(payload).encode()
         r = _req(self.session, "POST", f"{BASE}/api/graphql/",
                  headers={**_headers(self.device_id, csrf_cookie, f"{BASE}/ru/"),
                           "Content-Type": "application/json; charset=utf-8"},
@@ -135,48 +160,129 @@ class MambaAccount:
         return data.get("data") or {}
 
     def get_limits(self) -> dict:
+        """my.encounters.voting.limits — реальная схема (не eventsEncounter!)."""
         q = """
         query EventsEncounter {
-          eventsEncounter {
-            voting { limits { total used left resetAt } }
+          my {
+            id
+            encounters {
+              voting {
+                limits {
+                  dailyLimit
+                  numberOfVotesMade
+                  limitRenewalIn
+                }
+              }
+            }
           }
         }
         """
         try:
-            data = self.gql(q)
-            return (data.get("eventsEncounter") or {}).get("voting", {}).get("limits", {}) or {}
+            data = self.gql(q, operation_name="EventsEncounter")
+            limits = (((data.get("my") or {}).get("encounters") or {}).get("voting") or {}).get("limits") or {}
+            daily = limits.get("dailyLimit")
+            made = limits.get("numberOfVotesMade")
+            if daily is not None and made is not None:
+                limits["left"] = max(0, daily - made)
+            return limits
         except Exception as e:
             print(f"[limits] {e}")
             return {}
 
-    def like(self, user_id: int) -> bool:
+    def get_rating_feed(self, age_from: int, age_to: int, gender: str,
+                        location: str, height_from: int = 150, height_to: int = 220,
+                        offset_photo_id: int = 0, limit: int = 15) -> tuple[list[dict], int]:
+        """Лента голосования (photoRating) — реальная "лента" для лайков/дизлайков.
+        location — строка "countryId_regionId_cityId_metroId" (см. get_location_current).
+        Возвращает (candidates, next_offset_photo_id); candidate = {photo_id, user_id, name, age}.
+        """
         q = """
-        mutation ContactsAddToFav($usersIds: [UserId!]!) {
-          contactsAddToFav(usersIds: $usersIds) { mutationId }
+        query Rating($ageFrom: Int!, $ageTo: Int!, $gender: String!, $heightFrom: Int,
+                     $heightTo: Int, $offsetPhotoId: Int, $location: String, $limit: Int!,
+                     $authorized: Boolean!, $limitCountries: Int!, $limitInterest: Int!) {
+          photoRating {
+            queue(ageFrom: $ageFrom, ageTo: $ageTo, gender: $gender, heightFrom: $heightFrom,
+                  heightTo: $heightTo, location: $location, offsetPhotoId: $offsetPhotoId,
+                  limit: $limit) {
+              offsetPhotoId
+              photos {
+                photo { photoId: id }
+                photoOwner { id name age }
+              }
+            }
+          }
         }
         """
+        variables = {
+            "ageFrom": age_from, "ageTo": age_to, "gender": gender,
+            "heightFrom": height_from, "heightTo": height_to,
+            "location": location, "offsetPhotoId": offset_photo_id, "limit": limit,
+            "authorized": True, "limitCountries": 100, "limitInterest": 100,
+        }
         try:
-            self.gql(q, {"usersIds": [user_id]})
-            return True
+            data = self.gql(q, variables, operation_name="Rating")
+            queue = ((data.get("photoRating") or {}).get("queue")) or {}
+            photos = queue.get("photos") or []
+            candidates = []
+            for p in photos:
+                photo = p.get("photo") or {}
+                owner = p.get("photoOwner") or {}
+                if photo.get("photoId") is None or owner.get("id") is None:
+                    continue
+                candidates.append({
+                    "photo_id": photo["photoId"], "user_id": owner["id"],
+                    "name": owner.get("name"), "age": owner.get("age"),
+                })
+            return candidates, queue.get("offsetPhotoId") or 0
         except Exception as e:
-            print(f"[like] {user_id}: {e}")
-            return False
+            print(f"[rating-feed] {e}")
+            return [], offset_photo_id
+
+    def vote_photo(self, photo_id: int, like: bool = True) -> dict | None:
+        """POST /api/ratings/v2/voting/photos/{id}/like|dislike, body {"voteSource":1}.
+        Ответ: {"photoOwnerId": <user_id>, "rewardedWithGift": bool}."""
+        action = "like" if like else "dislike"
+        csrf = self._csrf()
+        body = json.dumps({"voteSource": 1}).encode()
+        r = _req(self.session, "POST", f"{BASE}/api/ratings/v2/voting/photos/{photo_id}/{action}",
+                 headers={**_headers(self.device_id, csrf, f"{BASE}/ru/"),
+                          "Content-Type": "application/json; charset=utf-8"},
+                 data=body, params={"_loc[locale]": "ru"})
+        if r.status_code != 200:
+            print(f"[vote] {action} photo={photo_id}: {r.status_code} {r.text[:200]}")
+            return None
+        try:
+            return r.json()
+        except Exception:
+            return {}
+
+    def like(self, photo_id: int) -> dict | None:
+        return self.vote_photo(photo_id, like=True)
+
+    def dislike(self, photo_id: int) -> dict | None:
+        return self.vote_photo(photo_id, like=False)
 
     def check_match(self, user_id: int) -> bool:
+        """ContactsAndMatches: матчи лежат в my.messenger.matchesList.contacts.nodes[]
+        (поле userId); отдельного isMatch в ответе нет — наличие в этом списке и есть матч."""
         q = """
-        query ContactsAndMatches {
-          contactsAndMatches {
-            matches { userId isMatch }
+        query ContactsAndMatches($matchesLimit: Int, $skipContacts: Boolean = true) {
+          my {
+            messenger {
+              matchesList: contactsList @skip(if: false) {
+                contacts(limit: $matchesLimit, type: MATCH) {
+                  nodes { userId }
+                }
+              }
+            }
           }
         }
         """
         try:
-            data = self.gql(q)
-            matches = (data.get("contactsAndMatches") or {}).get("matches") or []
-            for m in matches:
-                if m.get("userId") == user_id and m.get("isMatch"):
-                    return True
-            return False
+            data = self.gql(q, {"matchesLimit": 100}, operation_name="ContactsAndMatches")
+            nodes = ((((data.get("my") or {}).get("messenger") or {})
+                      .get("matchesList") or {}).get("contacts") or {}).get("nodes") or []
+            return any(n.get("userId") == user_id for n in nodes)
         except Exception as e:
             print(f"[match] {user_id}: {e}")
             return False
@@ -194,23 +300,96 @@ class MambaAccount:
             return False
         return True
 
-    def search_users(self, limit: int = 20, cursor: str | None = None) -> tuple[list[int], str | None]:
+    def search_users(self, age_from: int = 18, age_to: int = 45, look_for: str = "M",
+                     location: dict | None = None, limit: int = 56,
+                     cursor: str | None = None) -> tuple[list[dict], str | None, bool]:
+        """SearchBasicUsers — явный поиск по фильтрам (не голосование). Возвращает
+        (candidates, end_cursor, has_next_page); candidate = {id, name, age, photo_id}."""
         q = """
         query SearchBasicUsers($criteria: SearchCriteriaInput!, $cursor: Cursor, $limit: Int!) {
-          searchBasicUsers(criteria: $criteria, cursor: $cursor, limit: $limit) {
-            users { id }
-            cursor
+          search {
+            basic {
+              users(criteria: $criteria, cursor: $cursor, limit: $limit) {
+                nodes {
+                  profile {
+                    id
+                    name
+                    age
+                    gender
+                    incognito
+                    deleted
+                    photos { default { id } }
+                  }
+                }
+                pageInfo { endCursor hasNextPage }
+                totalCount
+              }
+            }
           }
         }
         """
+        criteria = {
+            "ageFrom": age_from, "ageTo": age_to,
+            "alcoholAttitude": [], "appearance": [], "children": [], "constitution": [],
+            "datingGoals": ["SeriousRelationship"], "education": [],
+            "heightFrom": 150, "heightTo": 220, "homeStatus": [], "interests": [],
+            "isNearby": False, "languages": [],
+            "location": location or {"countryId": 3159, "regionId": 4312, "cityId": 4400, "metroId": 0},
+            "materialStatus": [], "orientation": [], "photo": "With",
+            "profileNewness": "All", "smokingAttitude": [],
+            "weightFrom": 40, "weightTo": 160, "zodiacSign": [],
+            "lookFor": [look_for],
+        }
         try:
-            data = self.gql(q, {"criteria": {}, "cursor": cursor, "limit": limit})
-            block = data.get("searchBasicUsers") or {}
-            users = block.get("users") or []
-            return [u["id"] for u in users], block.get("cursor")
+            data = self.gql(q, {"criteria": criteria, "cursor": cursor, "limit": limit},
+                            operation_name="SearchBasicUsers")
+            block = ((data.get("search") or {}).get("basic") or {}).get("users") or {}
+            nodes = block.get("nodes") or []
+            candidates = []
+            for n in nodes:
+                profile = n.get("profile") or {}
+                if profile.get("deleted") or not profile.get("id"):
+                    continue
+                photo = (profile.get("photos") or {}).get("default") or {}
+                candidates.append({
+                    "id": profile["id"], "name": profile.get("name"),
+                    "age": profile.get("age"), "photo_id": photo.get("id"),
+                })
+            page_info = block.get("pageInfo") or {}
+            return candidates, page_info.get("endCursor"), bool(page_info.get("hasNextPage"))
         except Exception as e:
             print(f"[search] {e}")
-            return [], None
+            return [], None, False
+
+    def get_location_current(self) -> dict:
+        """GET /api/location/current — гео по IP текущей сессии (прокси).
+        {"country":.., "region":.., "city":.., "metro":.., "location":"c_r_ci_m", ...}"""
+        r = _req(self.session, "GET", f"{BASE}/api/location/current",
+                 headers=_headers(self.device_id), params={"_loc[locale]": "ru"})
+        try:
+            return r.json()
+        except Exception:
+            return {}
+
+    def change_search_location(self, country_id: int, region_id: int, city_id: int,
+                               metro_id: int = 0, **filter_overrides) -> bool:
+        """Смена гео поиска (аналог смены города в Twinby) — mutation SearchUpdateFilters.
+        Сервер требует весь объект фильтра целиком, поэтому берём DEFAULT_SEARCH_FILTER
+        и подменяем location (+ что передали в filter_overrides)."""
+        q = """
+        mutation SearchUpdateFilters($filter: SearchFilterInput!) {
+          searchUpdateFilters(filter: $filter) { mutationId }
+        }
+        """
+        filt = {**DEFAULT_SEARCH_FILTER, **filter_overrides,
+                "location": {"countryId": country_id, "regionId": region_id,
+                            "cityId": city_id, "metroId": metro_id}}
+        try:
+            self.gql(q, {"filter": filt}, operation_name="SearchUpdateFilters")
+            return True
+        except Exception as e:
+            print(f"[geo] смена локации: {e}")
+            return False
 
     def close(self):
         try:
