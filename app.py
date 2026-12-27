@@ -1049,6 +1049,23 @@ CHAT_DELETE_PATH_TMPL = "/api/chats/chat/{chat_id}/"
 
 # Хранилище аккаунтов — файл, переживает рестарт. Формат: {label: {vk_token, jwt, user_id, name}}
 ACCOUNTS_FILE = DATA_DIR / "accounts.json"
+# Лог момента регистрации нового аккаунта (ID + точное UTC-время ответа /api/auth/v2/oauth/by-token,
+# когда Twinby впервые создаёт учётку). Нужен, чтобы по паре (user_id, время) разгадать формат ID Twinby
+# (похоже на Snowflake — число растёт со временем) для оценки даты регистрации чужих анкет.
+REGISTRATION_ID_LOG_FILE = DATA_DIR / "registration_id_log.jsonl"
+
+
+def _log_registration_id(user_id: str, name: str = "", source: str = "") -> None:
+    if not user_id:
+        return
+    now = datetime.now(timezone.utc)
+    entry = {"user_id": user_id, "name": name, "source": source, "registered_at_utc": now.isoformat()}
+    print(f"[REG-ID] {entry['registered_at_utc']} user_id={user_id} name={name!r} source={source}", flush=True)
+    try:
+        with open(REGISTRATION_ID_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        print(f"[REG-ID] не удалось записать лог: {exc}", flush=True)
 TRAFFIK_ROSTER = TraffikRoster(DATA_DIR)
 # Время работы лайкинга/рассылки уходит в Traffik (work_record) из этого процесса — вкладка Traffik не нужна.
 TRAFFIK_WORK = TraffikWorkClock(DATA_DIR)
@@ -1707,6 +1724,7 @@ def _register_vk_token(vk_token: str, proxy: str = "", *, raise_connection_error
                     user_name = me.get("name", "")
                     user_id = str(me.get("id", ""))
                     moderation_status = _profile_moderation_status(me)
+                    _log_registration_id(user_id, user_name, source="bulk_register")
             except Exception:
                 pass
     except Exception as e:
@@ -5902,6 +5920,7 @@ def preset_register():
                 user_name = me.get("name", "")
                 user_id = str(me.get("id", ""))
                 moderation_status = _profile_moderation_status(me)
+                _log_registration_id(user_id, user_name, source="preset_register")
         except Exception:
             pass
 

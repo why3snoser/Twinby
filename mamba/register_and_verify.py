@@ -1,0 +1,250 @@
+"""Полная регистрация Mamba + получение Telegram deeplink + отправка /start боту.
+
+Запуск:
+    python register_and_verify.py
+"""
+import asyncio
+import json
+import random
+import re
+import threading
+import time
+import uuid
+from datetime import date, timedelta, datetime, timezone
+from pathlib import Path
+
+from curl_cffi import requests as creq
+
+import mail_tm
+import proxy_pool
+
+BASE = "https://www.mamba.ru"
+ACCOUNTS_FILE = Path(__file__).parent / "accounts.json"
+TG_SESSION = "lzt_session"   # без .session — Telethon допишет сам
+_lock = threading.Lock()
+
+MAMBA_CLIENT = '{"platform":"web","build":852}'
+MAMBA_FEATURES = (
+    '{"features":"0001000A000C0025000F000300100018001F00200023002400270029'
+    '002A002B002D002E002F00320033003400360039003F0040","details":"00180007002A0002"}'
+)
+S_POST_RE = re.compile(r'"s_post"\s*:\s*"([A-Za-z0-9]+)"')
+
+FEMALE_NAMES = [
+    "Мария", "Анна", "Елена", "Ольга", "Татьяна", "Наталья", "Светлана",
+    "Виктория", "Дарья", "Юлия", "Екатерина", "Ирина", "Полина", "Алина",
+]
+
+
+def random_birthdate(min_age=20, max_age=30) -> str:
+    age = random.randint(min_age, max_age)
+    today = date.today()
+    d = today.replace(year=today.year - age) - timedelta(days=random.randint(0, 365))
+    return d.isoformat()
+
+
+def _base_headers(device_id, csrf=None, referer=None):
+    h = {
+        "Accept": "*/*",
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+        "DNT": "1",
+        "Pragma": "no-cache",
+        "Cache-Control": "no-cache",
+        "mamba-client": MAMBA_CLIENT,
+        "mamba-features": MAMBA_FEATURES,
+        "mamba-device-id": device_id,
+    }
+    if csrf:
+        h["Csrf-Token"] = csrf
+        h["csrf-token"] = csrf
+    if referer:
+        h["Referer"] = referer
+    return h
+
+
+def _is_variti(resp):
+    return resp.status_code == 403 and "<title>Variti</title>" in resp.text[:2000]
+
+
+def _req(session, method, url, *, headers, data=None, params=None, retries=3):
+    last = None
+    for i in range(retries):
+        r = session.request(method, url, headers=headers, data=data, params=params)
+        if not _is_variti(r):
+            return r
+        last = r
+        time.sleep(1.5 + i * 1.5)
+    raise RuntimeError(f"Variti 403 на {method} {url}")
+
+
+def register_only(use_proxy=True):
+    proxy = proxy_pool.get_next_proxy() if use_proxy else ""
+    mail = mail_tm.create_account()
+    name = random.choice(FEMALE_NAMES)
+    birth = random_birthdate()
+    device_id = str(uuid.uuid4())
+    print(f"[debug] mail={mail['address']} name={name} birth={birth} device={device_id}")
+
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    session = creq.Session(impersonate="chrome131", proxies=proxies, timeout=25)
+    try:
+        # 1) /pwa/shell -> cookies + s_post
+        r = _req(session, "GET", f"{BASE}/pwa/shell",
+                 headers=_base_headers(device_id, referer=f"{BASE}/service-worker.js"))
+        if r.status_code != 200:
+            raise RuntimeError(f"/pwa/shell: {r.status_code}")
+        m = S_POST_RE.search(r.text)
+        if not m:
+            raise RuntimeError("s_post не найден")
+        csrf = m.group(1)
+        print(f"[debug] csrf={csrf}")
+
+        # 2) registration (пропускаем checkUsername/validateBirthdate — они дают 403 csrf, но не мешают)
+        body = json.dumps({
+            "registration": {"email": mail["address"], "name": name, "gender": "F",
+                             "lookFor": "M", "location": "", "birth": birth},
+            "s_post": csrf,
+        }, ensure_ascii=False).encode()
+        r = _req(session, "POST", f"{BASE}/mobile/api/v5.17.0.0/registration/",
+                 headers={**_base_headers(device_id, None, f"{BASE}/ru/final-step"),
+                          "Content-Type": "text/plain;charset=UTF-8",
+                          "Origin": BASE, "x-requested-with": "XMLHttpRequest"},
+                 data=body, params={"lang_id": "ru"})
+        if r.status_code != 200:
+            raise RuntimeError(f"registration: {r.status_code} {r.text[:400]}")
+        data = r.json()
+        print(f"[debug] registration isAuth={data.get('isAuth')}")
+        if not data.get("isAuth"):
+            raise RuntimeError(f"registration failed: {data}")
+
+        profile = data.get("profile", {})
+        profile_id = profile.get("id")
+        auth_secret = data.get("authSecret")
+        login = profile.get("login") or f"mb{profile_id}"
+        print(f"[debug] profile_id={profile_id} login={login}")
+
+        # 3) deeplink Telegram — через cookie как в браузере
+        # В браузере cookie содержат auth, mmbUID, UID, LOGIN, mambaSecret, SECRET.
+        cookies = session.cookies.get_dict()
+        cookie_updates = {
+            "auth": auth_secret,
+            "mmbUID": str(profile_id),
+            "UID": str(profile_id),
+            "LOGIN": login,
+            "mmbSecret": session.cookies.get_dict().get("mmbSecret", ""),
+            "SECRET": session.cookies.get_dict().get("SECRET", ""),
+            "registered_once": "1",
+            "level": "Low",
+        }
+        for k, v in cookie_updates.items():
+            if v:
+                session.cookies.set(k, v, domain=".mamba.ru")
+        print("[debug] cookies обновлены для deeplink")
+
+        r = _req(session, "GET", f"{BASE}/api/real_user/external_confirmation_url",
+                 headers={**_base_headers(device_id, None, f"{BASE}/ru/profile/settings/verification"),
+                          "Origin": BASE, "x-requested-with": "XMLHttpRequest"},
+                 params={"method": "telegram", "_loc[locale]": "ru"})
+        print(f"[debug] external_confirmation_url: {r.status_code} {r.text[:400]}")
+        deeplink = None
+        if r.status_code == 200:
+            try:
+                d = r.json()
+            except Exception:
+                d = None
+            if isinstance(d, str):
+                deeplink = d
+            elif isinstance(d, dict):
+                deeplink = d.get("url") or d.get("link") or d.get("deeplink") or ""
+                if not deeplink and d.get("token"):
+                    deeplink = f"tg://resolve?domain=mambarubot&start={d['token']}"
+            else:
+                deeplink = r.text.strip().strip('"')
+
+        record = {
+            "profile_id": profile_id,
+            "login": login,
+            "name": profile.get("name"),
+            "gender": profile.get("gender"),
+            "email": mail["address"],
+            "email_password": mail.get("password", ""),
+            "email_token": mail.get("token", ""),
+            "auth_secret": auth_secret,
+            "device_id": device_id,
+            "csrf": csrf,
+            "proxy": proxy,
+            "deeplink": deeplink,
+            "registered_at": datetime.now(timezone.utc).isoformat(),
+        }
+        return record, deeplink
+    finally:
+        session.close()
+
+
+async def send_deeplink_to_bot(deeplink: str):
+    from telethon import TelegramClient
+
+    m = re.search(r"start=([^&]+)", deeplink or "")
+    if not m:
+        raise RuntimeError(f"не найден start в deeplink: {deeplink}")
+    token = m.group(1)
+    print(f"[debug] token={token}")
+
+    client = TelegramClient(TG_SESSION, api_id=2040, api_hash="b18441a1ff607e10a989891a5462e627")
+    await client.connect()
+    try:
+        if not await client.is_user_authorized():
+            print("[!] TG-сессия не авторизована")
+            return False
+        me = await client.get_me()
+        print(f"[+] TG аккаунт: id={me.id} @{me.username}")
+
+        await client.send_message("mambarubot", f"/start {token}")
+        print("[debug] /start отправлен, ждём ответ…")
+
+        for _ in range(15):
+            msgs = await client.get_messages("mambarubot", limit=3)
+            if msgs:
+                latest = msgs[0]
+                txt = latest.text or ""
+                print(f"[debug] бот: {txt!r}")
+                if any(w in txt.lower() for w in ("подтвержд", "успеш", "verified", "готово", "отлично")):
+                    print("[+] Подтверждено!")
+                    return True
+                if latest.buttons:
+                    try:
+                        print("[debug] жмём кнопку…")
+                        await latest.click(0)
+                    except Exception as e:
+                        print(f"[debug] click error: {e}")
+            await asyncio.sleep(2)
+        print("[!] ответ не получен (возможно бот Mamba временно сломан)")
+        return False
+    finally:
+        await client.disconnect()
+
+
+def _save_record(record: dict):
+    with _lock:
+        data = json.loads(ACCOUNTS_FILE.read_text(encoding="utf-8")) if ACCOUNTS_FILE.exists() else {}
+        data[str(record["profile_id"])] = record
+        ACCOUNTS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    record, deeplink = register_only(use_proxy=True)
+    print("\n[+] Аккаунт зарегистрирован:")
+    print(json.dumps(record, ensure_ascii=False, indent=2))
+    _save_record(record)
+
+    if deeplink:
+        print(f"\n[+] Deeplink: {deeplink}")
+        try:
+            ok = asyncio.run(send_deeplink_to_bot(deeplink))
+            record["telegram_verified"] = bool(ok)
+            _save_record(record)
+            print(f"\n[+] Telegram verified: {ok}")
+        except Exception as e:
+            print(f"[!] Ошибка отправки боту: {e}")
+    else:
+        print("\n[!] deeplink не получен — регистрация прошла, но ссылку не дали")
