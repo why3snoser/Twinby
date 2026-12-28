@@ -201,6 +201,7 @@
       "auth": "1846827199***$2y$10$E32XkcdlYmeQD/DqumoNdO6bx3uSoqgSSwGq0F03sP5puY0U0dvpW***1813968969***@mmb@",
       "level": "Low"
     },
-    "telegram_verified": true
+    "telegram_verified": true,
+    "preset": null
   }
 }

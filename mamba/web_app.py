@@ -1,5 +1,5 @@
 """Веб-интерфейс для автоматизации Mamba: загрузка Telegram-сессий,
-регистрация аккаунтов, статистика и логи лайкинга.
+регистрация аккаунтов (по пресетам), статистика и логи лайкинга.
 
 Отдельное Flask-приложение (не трогает app.py Twinby). Запуск:
     python web_app.py
@@ -18,13 +18,19 @@ from flask import Flask, jsonify, render_template_string, request
 
 import autopilot_actions
 import register_and_verify
-from mamba_actions import MambaAccount
+from mamba_actions import (
+    MambaAccount, MESSAGE_TEXT, LIKE_DELAY_MIN, LIKE_DELAY_MAX,
+    MSG_DELAY_MIN, MSG_DELAY_MAX, AGE_DAYS_MIN, AGE_DAYS_MAX,
+    ENABLE_LIKES, ENABLE_MESSAGES,
+)
 
 BASE_DIR = Path(__file__).parent
 ACCOUNTS_FILE = BASE_DIR / "accounts.json"
 LIKES_LOG_FILE = BASE_DIR / "likes_log.json"
 SESSIONS_DIR = BASE_DIR / "tg_sessions"
 SESSIONS_POOL_FILE = BASE_DIR / "tg_sessions_pool.json"
+PRESETS_FILE = BASE_DIR / "presets.json"
+SETTINGS_FILE = BASE_DIR / "mamba_settings.json"
 SESSIONS_DIR.mkdir(exist_ok=True)
 
 _load_json = autopilot_actions._load_json
@@ -126,12 +132,145 @@ def api_sessions_list():
                    free=sum(1 for i in items if not i.get("used")))
 
 
+# -------------------------------- пресеты -------------------------------------------
+# Пресет — набор минимальных фильтров кандидата для ленты лайкинга + параметры
+# самого прогона. "Расстояние" у Mamba не отдельный радиус (в отличие от VK/Twinby) —
+# подтверждённый трафиком API фильтрует кандидатов только по городу (location),
+# поэтому вместо радиуса тут "город (гео)": пусто = авто по прокси аккаунта.
+PRESET_DEFAULTS = {
+    "gender": "M",          # кого лайкать: M/F
+    "age_from": 18,
+    "age_to": 45,
+    "reg_age_min_days": AGE_DAYS_MIN,   # дата регистрации анкеты кандидата — не младше N дней
+    "reg_age_max_days": AGE_DAYS_MAX,   # и не старше N дней
+    "location": "",         # "countryId_regionId_cityId_metroId"; пусто = авто по прокси
+    "max_likes": 50,
+}
+
+
+def _load_presets():
+    return _load_json(PRESETS_FILE, {})
+
+
+def _save_presets(data):
+    _save_json(PRESETS_FILE, data)
+
+
+def _preset_with_defaults(cfg: dict) -> dict:
+    out = dict(PRESET_DEFAULTS)
+    out.update({k: v for k, v in (cfg or {}).items() if k in PRESET_DEFAULTS})
+    return out
+
+
+@app.route("/api/presets", methods=["GET"])
+def api_presets_list():
+    presets = _load_presets()
+    accounts = _load_json(ACCOUNTS_FILE, {})
+    counts = {}
+    for acc in accounts.values():
+        p = acc.get("preset")
+        if p:
+            counts[p] = counts.get(p, 0) + 1
+    return jsonify(ok=True, presets={name: _preset_with_defaults(cfg) for name, cfg in presets.items()},
+                   account_counts=counts)
+
+
+@app.route("/api/presets/save", methods=["POST"])
+def api_presets_save():
+    data = request.get_json(force=True) or {}
+    name = (data.get("name") or "").strip()
+    if not name:
+        return jsonify(ok=False, error="укажи имя пресета")
+    cfg = _preset_with_defaults(data.get("config") or {})
+    presets = _load_presets()
+    presets[name] = cfg
+    _save_presets(presets)
+    return jsonify(ok=True)
+
+
+@app.route("/api/presets/delete", methods=["POST"])
+def api_presets_delete():
+    data = request.get_json(force=True) or {}
+    name = (data.get("name") or "").strip()
+    accounts = _load_json(ACCOUNTS_FILE, {})
+    if any(acc.get("preset") == name for acc in accounts.values()):
+        return jsonify(ok=False, error="у пресета есть аккаунты — сначала переназначь их")
+    presets = _load_presets()
+    presets.pop(name, None)
+    _save_presets(presets)
+    return jsonify(ok=True)
+
+
+@app.route("/api/accounts/<pid>/preset", methods=["POST"])
+def api_account_set_preset(pid):
+    data = request.get_json(force=True) or {}
+    preset = (data.get("preset") or "").strip()
+    accounts = _load_json(ACCOUNTS_FILE, {})
+    acc = accounts.get(pid)
+    if not acc:
+        return jsonify(ok=False, error="аккаунт не найден")
+    acc["preset"] = preset or None
+    _save_json(ACCOUNTS_FILE, accounts)
+    return jsonify(ok=True)
+
+
+@app.route("/api/geo/detect", methods=["GET"])
+def api_geo_detect():
+    """Подсматривает текущую гео (по прокси) любого верифицированного аккаунта —
+    чтобы заполнить поле "город" пресета реальным значением, не зная кодов руками."""
+    accounts = _load_json(ACCOUNTS_FILE, {})
+    for acc in accounts.values():
+        if acc.get("auth_secret") and acc.get("telegram_verified"):
+            m = MambaAccount(acc)
+            try:
+                loc = m.get_location_current()
+                if loc.get("location"):
+                    return jsonify(ok=True, location=loc["location"], city=loc.get("cityName"))
+            except Exception as e:
+                return jsonify(ok=False, error=str(e))
+            finally:
+                m.close()
+    return jsonify(ok=False, error="нет верифицированного аккаунта, чтобы определить гео")
+
+
+# -------------------------------- настройки -----------------------------------------
+SETTINGS_DEFAULTS = {
+    "message_text": MESSAGE_TEXT,
+    "like_delay_min": LIKE_DELAY_MIN,
+    "like_delay_max": LIKE_DELAY_MAX,
+    "msg_delay_min": MSG_DELAY_MIN,
+    "msg_delay_max": MSG_DELAY_MAX,
+    "enable_likes": ENABLE_LIKES,
+    "enable_messages": ENABLE_MESSAGES,
+}
+
+
+def _load_settings():
+    out = dict(SETTINGS_DEFAULTS)
+    out.update({k: v for k, v in _load_json(SETTINGS_FILE, {}).items() if k in SETTINGS_DEFAULTS})
+    return out
+
+
+@app.route("/api/settings", methods=["GET"])
+def api_settings_get():
+    return jsonify(ok=True, settings=_load_settings())
+
+
+@app.route("/api/settings", methods=["POST"])
+def api_settings_save():
+    data = request.get_json(force=True) or {}
+    cfg = _load_settings()
+    cfg.update({k: v for k, v in data.items() if k in SETTINGS_DEFAULTS})
+    _save_json(SETTINGS_FILE, cfg)
+    return jsonify(ok=True)
+
+
 # ------------------------------- регистрация ----------------------------------------
-REG_JOB = {"running": False, "log": [], "id": ""}
+REG_JOB = {"running": False, "log": [], "id": "", "preset": ""}
 REG_LOCK = threading.Lock()
 
 
-def _run_registration():
+def _run_registration(preset_name):
     job = REG_JOB
     _bind_job_log(job)
     session_name = None
@@ -144,6 +283,9 @@ def _run_registration():
 
         record, deeplink = register_and_verify.register_only(use_proxy=True)
         print(f"[+] Зарегистрирован {record['profile_id']} ({record.get('name')})")
+        if preset_name:
+            record["preset"] = preset_name
+            print(f"[+] Привязан к пресету «{preset_name}»")
         register_and_verify._save_record(record)
 
         if not deeplink:
@@ -166,13 +308,16 @@ def _run_registration():
 
 @app.route("/api/register", methods=["POST"])
 def api_register():
+    data = request.get_json(silent=True) or {}
+    preset_name = (data.get("preset") or "").strip()
     with REG_LOCK:
         if REG_JOB["running"]:
             return jsonify(ok=False, error="регистрация уже идёт")
         REG_JOB["running"] = True
         REG_JOB["log"] = []
         REG_JOB["id"] = uuid.uuid4().hex
-    threading.Thread(target=_run_registration, daemon=True).start()
+        REG_JOB["preset"] = preset_name
+    threading.Thread(target=_run_registration, args=(preset_name,), daemon=True).start()
     return jsonify(ok=True, job_id=REG_JOB["id"])
 
 
@@ -187,11 +332,18 @@ LIKE_JOBS = {}
 LIKE_JOBS_LOCK = threading.Lock()
 
 
-def _run_like_job(job, acc, max_likes, age_from, age_to, gender):
+def _run_like_job(job, acc, cfg, settings):
     _bind_job_log(job)
     try:
-        autopilot_actions.run_account(acc, max_likes=max_likes, age_from=age_from, age_to=age_to,
-                                      gender=gender, stop_event=job["stop_event"])
+        autopilot_actions.run_account(
+            acc, max_likes=cfg["max_likes"], age_from=cfg["age_from"], age_to=cfg["age_to"],
+            gender=cfg["gender"], location=cfg["location"] or None, stop_event=job["stop_event"],
+            reg_age_min_days=cfg["reg_age_min_days"], reg_age_max_days=cfg["reg_age_max_days"],
+            message_text=settings["message_text"],
+            like_delay=(settings["like_delay_min"], settings["like_delay_max"]),
+            msg_delay=(settings["msg_delay_min"], settings["msg_delay_max"]),
+            enable_likes=settings["enable_likes"], enable_messages=settings["enable_messages"],
+        )
     except Exception as e:
         print(f"[!] Ошибка: {e}")
     finally:
@@ -209,15 +361,16 @@ def api_like_start():
         return jsonify(ok=False, error="аккаунт не найден")
     if not acc.get("telegram_verified"):
         return jsonify(ok=False, error="аккаунт не верифицирован через Telegram")
+    presets = _load_presets()
+    cfg = _preset_with_defaults(presets.get(acc.get("preset") or ""))
+    settings = _load_settings()
     with LIKE_JOBS_LOCK:
         existing = LIKE_JOBS.get(pid)
         if existing and existing.get("running"):
             return jsonify(ok=False, error="этот аккаунт уже лайкает")
         job = {"id": uuid.uuid4().hex, "running": True, "log": [], "stop_event": threading.Event()}
         LIKE_JOBS[pid] = job
-    th = threading.Thread(target=_run_like_job, args=(
-        job, acc, int(data.get("max_likes") or 50), int(data.get("age_from") or 18),
-        int(data.get("age_to") or 45), data.get("gender") or "M"), daemon=True)
+    th = threading.Thread(target=_run_like_job, args=(job, acc, cfg, settings), daemon=True)
     th.start()
     return jsonify(ok=True, job_id=job["id"])
 
@@ -258,6 +411,7 @@ def api_accounts():
             "profile_id": pid,
             "name": acc.get("name"),
             "login": acc.get("login"),
+            "preset": acc.get("preset") or "",
             "telegram_verified": bool(acc.get("telegram_verified")),
             "registered_at": acc.get("registered_at"),
             "likes": len(likes_log.get(pid, [])),
@@ -307,18 +461,27 @@ PAGE = """
   }
   h1 { font-size: 20px; margin: 0 0 4px; }
   h2 { font-size: 15px; margin: 0 0 12px; color: var(--muted); font-weight: 600; }
-  .sub { color: var(--muted); margin-bottom: 24px; }
+  .sub { color: var(--muted); margin-bottom: 20px; }
+  .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--line); margin-bottom: 20px; }
+  .tab {
+    padding: 9px 16px; cursor: pointer; color: var(--muted); font-size: 13px; font-weight: 600;
+    border-bottom: 2px solid transparent; user-select: none;
+  }
+  .tab.active { color: var(--ink); border-bottom-color: var(--accent); }
+  .view { display: none; }
+  .view.active { display: block; }
   .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 24px; }
   .stat { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
   .stat .n { font-size: 24px; font-weight: 700; }
   .stat .l { color: var(--muted); font-size: 12px; }
   .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 18px; }
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-  input[type=text], input[type=number], select {
+  input[type=text], input[type=number], select, textarea {
     background: var(--field); border: 1px solid var(--line); color: var(--ink);
-    border-radius: 7px; padding: 7px 10px; font-size: 13px;
+    border-radius: 7px; padding: 7px 10px; font-size: 13px; font-family: inherit;
   }
   input[type=number] { width: 70px; }
+  input[type=text] { width: 180px; }
   label { color: var(--muted); font-size: 12px; margin-right: 4px; }
   button {
     background: var(--ink); color: #15151a; border: none; border-radius: 7px;
@@ -345,59 +508,118 @@ PAGE = """
   }
   .drop.over { border-color: var(--accent); color: var(--accent); }
   .muted { color: var(--muted); }
+  .preset-card { border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 12px; background: var(--field); }
+  .preset-card .name { font-weight: 700; margin-bottom: 8px; }
+  .fieldset { display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-end; }
+  .fieldset .f { display: flex; flex-direction: column; gap: 3px; }
+  .fieldset .f label { margin: 0; }
+  textarea { width: 100%; min-height: 60px; resize: vertical; }
+  .toggle-row { display: flex; align-items: center; gap: 8px; }
 </style>
 </head>
 <body>
   <h1>Mamba — панель управления</h1>
   <div class="sub">Регистрация аккаунтов, Telegram-верификация, лайкинг и статистика</div>
 
-  <div class="grid" id="stats">
-    <div class="stat"><div class="n" id="stAccounts">—</div><div class="l">аккаунтов</div></div>
-    <div class="stat"><div class="n" id="stVerified">—</div><div class="l">verified</div></div>
-    <div class="stat"><div class="n" id="stLikes">—</div><div class="l">лайков всего</div></div>
-    <div class="stat"><div class="n" id="stFreeSessions">—</div><div class="l">свободных TG-сессий</div></div>
+  <div class="tabs">
+    <div class="tab active" data-view="accounts">Аккаунты</div>
+    <div class="tab" data-view="presets">Пресеты</div>
+    <div class="tab" data-view="settings">Настройки</div>
   </div>
 
-  <div class="card">
-    <h2>Telegram-сессии</h2>
-    <div class="drop" id="drop">Перетащи .session файлы сюда, или нажми, чтобы выбрать</div>
-    <input type="file" id="fileInput" multiple accept=".session" style="display:none">
-    <div id="sessionsList" class="muted" style="margin-top:10px; font-size:12px;"></div>
-  </div>
-
-  <div class="card">
-    <h2>Регистрация</h2>
-    <div class="row">
-      <button id="btnRegister" onclick="startRegister()">Зарегистрировать аккаунт</button>
-      <span class="muted" id="regHint"></span>
+  <!-- ===================== АККАУНТЫ ===================== -->
+  <div class="view active" id="view-accounts">
+    <div class="grid" id="stats">
+      <div class="stat"><div class="n" id="stAccounts">—</div><div class="l">аккаунтов</div></div>
+      <div class="stat"><div class="n" id="stVerified">—</div><div class="l">verified</div></div>
+      <div class="stat"><div class="n" id="stLikes">—</div><div class="l">лайков всего</div></div>
+      <div class="stat"><div class="n" id="stFreeSessions">—</div><div class="l">свободных TG-сессий</div></div>
     </div>
-    <div class="log" id="regLog" style="display:none"></div>
-  </div>
 
-  <div class="card">
-    <h2>Параметры лайкинга (применяются при нажатии «Лайкать»)</h2>
-    <div class="row">
-      <label>лимит</label><input type="number" id="pMax" value="50">
-      <label>возраст от</label><input type="number" id="pAgeFrom" value="18">
-      <label>до</label><input type="number" id="pAgeTo" value="45">
-      <label>пол</label>
-      <select id="pGender"><option value="M">мужчины</option><option value="F">женщины</option></select>
+    <div class="card">
+      <h2>Аккаунты</h2>
+      <table>
+        <thead><tr><th>ID</th><th>Имя</th><th>Пресет</th><th>Verified</th><th>Лайков</th><th></th></tr></thead>
+        <tbody id="accRows"></tbody>
+      </table>
+      <div class="log" id="likeLog" style="display:none"></div>
     </div>
   </div>
 
-  <div class="card">
-    <h2>Аккаунты</h2>
-    <table>
-      <thead><tr><th>ID</th><th>Имя</th><th>Verified</th><th>Лайков</th><th></th></tr></thead>
-      <tbody id="accRows"></tbody>
-    </table>
-    <div class="log" id="likeLog" style="display:none"></div>
+  <!-- ===================== ПРЕСЕТЫ ===================== -->
+  <div class="view" id="view-presets">
+    <div class="card">
+      <h2>Новый пресет</h2>
+      <div class="fieldset">
+        <div class="f"><label>имя</label><input type="text" id="npName" placeholder="например: msk-m-18-30"></div>
+        <div class="f"><label>лайкать</label>
+          <select id="npGender"><option value="M">мужчин</option><option value="F">женщин</option></select></div>
+        <div class="f"><label>возраст от</label><input type="number" id="npAgeFrom" value="18"></div>
+        <div class="f"><label>до</label><input type="number" id="npAgeTo" value="45"></div>
+        <div class="f"><label>регистрация не младше (дней)</label><input type="number" id="npRegMin" value="0"></div>
+        <div class="f"><label>не старше (дней)</label><input type="number" id="npRegMax" value="40"></div>
+        <div class="f"><label>лимит лайков за прогон</label><input type="number" id="npMax" value="50"></div>
+        <div class="f"><label>город (гео, пусто = авто по прокси)</label>
+          <div class="row"><input type="text" id="npLocation" placeholder="3159_4312_4400_0">
+          <button class="secondary" onclick="detectGeo('npLocation')">Определить</button></div></div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button onclick="createPreset()">Создать пресет</button>
+        <span class="muted" id="presetHint"></span>
+      </div>
+    </div>
+
+    <div id="presetList"></div>
+  </div>
+
+  <!-- ===================== НАСТРОЙКИ ===================== -->
+  <div class="view" id="view-settings">
+    <div class="card">
+      <h2>Telegram-сессии</h2>
+      <div class="drop" id="drop">Перетащи .session файлы сюда, или нажми, чтобы выбрать</div>
+      <input type="file" id="fileInput" multiple accept=".session" style="display:none">
+      <div id="sessionsList" class="muted" style="margin-top:10px; font-size:12px;"></div>
+    </div>
+
+    <div class="card">
+      <h2>Общие настройки лайкинга/сообщений</h2>
+      <div class="fieldset">
+        <div class="f"><label>задержка между лайками, сек: от</label><input type="number" id="stLikeMin"></div>
+        <div class="f"><label>до</label><input type="number" id="stLikeMax"></div>
+        <div class="f"><label>задержка перед сообщением, сек: от</label><input type="number" id="stMsgMin"></div>
+        <div class="f"><label>до</label><input type="number" id="stMsgMax"></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <label class="toggle-row"><input type="checkbox" id="stEnableLikes"> лайки включены</label>
+        <label class="toggle-row"><input type="checkbox" id="stEnableMessages"> сообщения при матче включены</label>
+      </div>
+      <div style="margin-top:10px">
+        <label>Текст сообщения при матче</label>
+        <textarea id="stMessageText"></textarea>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button onclick="saveSettings()">Сохранить настройки</button>
+        <span class="muted" id="settingsHint"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Регистрация аккаунта</h2>
+      <div class="row">
+        <label>пресет</label>
+        <select id="regPreset"><option value="">без пресета</option></select>
+        <button id="btnRegister" onclick="startRegister()">Зарегистрировать аккаунт</button>
+        <span class="muted" id="regHint"></span>
+      </div>
+      <div class="log" id="regLog" style="display:none"></div>
+    </div>
   </div>
 
 <script>
 let regPollTimer = null;
 let likePollTimer = null;
 let activeLikePid = null;
+let presetsCache = {};
 
 async function j(url, opts) {
   const r = await fetch(url, opts);
@@ -406,6 +628,15 @@ async function j(url, opts) {
 
 function esc(s) { return (s ?? "").toString().replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
 
+// ---------------- вкладки ----------------
+document.querySelectorAll(".tab").forEach(t => t.onclick = () => {
+  document.querySelectorAll(".tab").forEach(x => x.classList.remove("active"));
+  document.querySelectorAll(".view").forEach(x => x.classList.remove("active"));
+  t.classList.add("active");
+  document.getElementById("view-" + t.dataset.view).classList.add("active");
+});
+
+// ---------------- сессии ----------------
 async function refreshSessions() {
   const d = await j("/api/sessions");
   document.getElementById("stFreeSessions").textContent = d.free;
@@ -414,15 +645,37 @@ async function refreshSessions() {
     : "сессий нет";
 }
 
+const drop = document.getElementById("drop");
+const fileInput = document.getElementById("fileInput");
+drop.onclick = () => fileInput.click();
+drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); uploadSessions(e.dataTransfer.files); };
+fileInput.onchange = () => uploadSessions(fileInput.files);
+
+async function uploadSessions(files) {
+  const fd = new FormData();
+  for (const f of files) fd.append("files", f);
+  const r = await j("/api/sessions/upload", {method: "POST", body: fd});
+  if (!r.ok) alert(r.error);
+  refreshSessions();
+}
+
+// ---------------- аккаунты ----------------
 async function refreshAccounts() {
   const d = await j("/api/accounts");
   document.getElementById("stAccounts").textContent = d.total_accounts;
   document.getElementById("stVerified").textContent = d.verified_count;
   document.getElementById("stLikes").textContent = d.total_likes;
-  const rows = d.accounts.map(a => `
+  const presetNames = Object.keys(presetsCache);
+  const rows = d.accounts.map(a => {
+    const options = ['<option value="">без пресета</option>']
+      .concat(presetNames.map(p => `<option value="${esc(p)}" ${p === a.preset ? "selected" : ""}>${esc(p)}</option>`));
+    return `
     <tr>
       <td>${esc(a.profile_id)}</td>
       <td>${esc(a.name)}</td>
+      <td><select onchange="setPreset('${a.profile_id}', this.value)">${options.join("")}</select></td>
       <td>${a.telegram_verified ? '<span class="badge ok">verified</span>' : '<span class="badge no">нет</span>'}</td>
       <td>${a.likes}</td>
       <td>
@@ -431,45 +684,17 @@ async function refreshAccounts() {
           : `<button class="secondary" onclick="startLike('${a.profile_id}')" ${a.telegram_verified ? '' : 'disabled'}>Лайкать</button>`}
         <button class="secondary" onclick="showLog('${a.profile_id}')">Логи</button>
       </td>
-    </tr>`).join("");
-  document.getElementById("accRows").innerHTML = rows || '<tr><td colspan="5" class="muted">аккаунтов пока нет</td></tr>';
+    </tr>`;
+  }).join("");
+  document.getElementById("accRows").innerHTML = rows || '<tr><td colspan="6" class="muted">аккаунтов пока нет</td></tr>';
 }
 
-async function startRegister() {
-  const btn = document.getElementById("btnRegister");
-  const r = await j("/api/register", {method: "POST"});
-  if (!r.ok) { document.getElementById("regHint").textContent = r.error; return; }
-  btn.disabled = true;
-  document.getElementById("regLog").style.display = "block";
-  document.getElementById("regHint").textContent = "";
-  pollRegister();
-}
-
-function pollRegister() {
-  clearInterval(regPollTimer);
-  regPollTimer = setInterval(async () => {
-    const d = await j("/api/register/status");
-    const box = document.getElementById("regLog");
-    box.textContent = d.log.join("\\n");
-    box.scrollTop = box.scrollHeight;
-    if (!d.running) {
-      clearInterval(regPollTimer);
-      document.getElementById("btnRegister").disabled = false;
-      refreshAccounts();
-      refreshSessions();
-    }
-  }, 1500);
+async function setPreset(pid, preset) {
+  await j(`/api/accounts/${pid}/preset`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({preset})});
 }
 
 async function startLike(pid) {
-  const body = {
-    profile_id: pid,
-    max_likes: +document.getElementById("pMax").value,
-    age_from: +document.getElementById("pAgeFrom").value,
-    age_to: +document.getElementById("pAgeTo").value,
-    gender: document.getElementById("pGender").value,
-  };
-  const r = await j("/api/like/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  const r = await j("/api/like/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({profile_id: pid})});
   if (!r.ok) { alert(r.error); return; }
   showLog(pid);
   refreshAccounts();
@@ -498,25 +723,161 @@ function pollLike() {
   }, 1500);
 }
 
-const drop = document.getElementById("drop");
-const fileInput = document.getElementById("fileInput");
-drop.onclick = () => fileInput.click();
-drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
-drop.ondragleave = () => drop.classList.remove("over");
-drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); uploadSessions(e.dataTransfer.files); };
-fileInput.onchange = () => uploadSessions(fileInput.files);
-
-async function uploadSessions(files) {
-  const fd = new FormData();
-  for (const f of files) fd.append("files", f);
-  const r = await j("/api/sessions/upload", {method: "POST", body: fd});
-  if (!r.ok) alert(r.error);
-  refreshSessions();
+// ---------------- регистрация ----------------
+async function startRegister() {
+  const btn = document.getElementById("btnRegister");
+  const preset = document.getElementById("regPreset").value;
+  const r = await j("/api/register", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({preset})});
+  if (!r.ok) { document.getElementById("regHint").textContent = r.error; return; }
+  btn.disabled = true;
+  document.getElementById("regLog").style.display = "block";
+  document.getElementById("regHint").textContent = "";
+  pollRegister();
 }
 
-refreshSessions();
-refreshAccounts();
-setInterval(refreshAccounts, 5000);
+function pollRegister() {
+  clearInterval(regPollTimer);
+  regPollTimer = setInterval(async () => {
+    const d = await j("/api/register/status");
+    const box = document.getElementById("regLog");
+    box.textContent = d.log.join("\\n");
+    box.scrollTop = box.scrollHeight;
+    if (!d.running) {
+      clearInterval(regPollTimer);
+      document.getElementById("btnRegister").disabled = false;
+      refreshAccounts();
+      refreshSessions();
+    }
+  }, 1500);
+}
+
+// ---------------- пресеты ----------------
+async function refreshPresets() {
+  const d = await j("/api/presets");
+  presetsCache = d.presets;
+  const regSelect = document.getElementById("regPreset");
+  regSelect.innerHTML = '<option value="">без пресета</option>' +
+    Object.keys(d.presets).map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+
+  const list = document.getElementById("presetList");
+  const names = Object.keys(d.presets);
+  if (!names.length) { list.innerHTML = '<div class="muted">пресетов пока нет</div>'; return; }
+  list.innerHTML = names.map(name => {
+    const c = d.presets[name];
+    const count = d.account_counts[name] || 0;
+    const id = "p_" + name.replace(/[^a-zA-Z0-9]/g, "_");
+    return `
+    <div class="preset-card">
+      <div class="name">${esc(name)} <span class="muted">· ${count} аккаунт(ов)</span></div>
+      <div class="fieldset">
+        <div class="f"><label>лайкать</label>
+          <select id="${id}_gender"><option value="M" ${c.gender==="M"?"selected":""}>мужчин</option><option value="F" ${c.gender==="F"?"selected":""}>женщин</option></select></div>
+        <div class="f"><label>возраст от</label><input type="number" id="${id}_ageFrom" value="${c.age_from}"></div>
+        <div class="f"><label>до</label><input type="number" id="${id}_ageTo" value="${c.age_to}"></div>
+        <div class="f"><label>регистрация не младше (дней)</label><input type="number" id="${id}_regMin" value="${c.reg_age_min_days}"></div>
+        <div class="f"><label>не старше (дней)</label><input type="number" id="${id}_regMax" value="${c.reg_age_max_days}"></div>
+        <div class="f"><label>лимит лайков за прогон</label><input type="number" id="${id}_max" value="${c.max_likes}"></div>
+        <div class="f"><label>город (гео)</label>
+          <div class="row"><input type="text" id="${id}_location" value="${esc(c.location)}" placeholder="авто по прокси">
+          <button class="secondary" onclick="detectGeo('${id}_location')">Определить</button></div></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button class="secondary" onclick="savePreset('${name}', '${id}')">Сохранить изменения</button>
+        <button class="danger" onclick="deletePreset('${name}')">Удалить пресет</button>
+        <button onclick="registerForPreset('${name}')">Зарегистрировать анкету сюда</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function readPresetForm(id) {
+  return {
+    gender: document.getElementById(id + "_gender").value,
+    age_from: +document.getElementById(id + "_ageFrom").value,
+    age_to: +document.getElementById(id + "_ageTo").value,
+    reg_age_min_days: +document.getElementById(id + "_regMin").value,
+    reg_age_max_days: +document.getElementById(id + "_regMax").value,
+    max_likes: +document.getElementById(id + "_max").value,
+    location: document.getElementById(id + "_location").value.trim(),
+  };
+}
+
+async function createPreset() {
+  const name = document.getElementById("npName").value.trim();
+  if (!name) { document.getElementById("presetHint").textContent = "укажи имя"; return; }
+  const config = {
+    gender: document.getElementById("npGender").value,
+    age_from: +document.getElementById("npAgeFrom").value,
+    age_to: +document.getElementById("npAgeTo").value,
+    reg_age_min_days: +document.getElementById("npRegMin").value,
+    reg_age_max_days: +document.getElementById("npRegMax").value,
+    max_likes: +document.getElementById("npMax").value,
+    location: document.getElementById("npLocation").value.trim(),
+  };
+  const r = await j("/api/presets/save", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name, config})});
+  document.getElementById("presetHint").textContent = r.ok ? "создан" : r.error;
+  if (r.ok) { document.getElementById("npName").value = ""; refreshPresets(); }
+}
+
+async function savePreset(name, id) {
+  const config = readPresetForm(id);
+  await j("/api/presets/save", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name, config})});
+  refreshPresets();
+}
+
+async function deletePreset(name) {
+  const r = await j("/api/presets/delete", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name})});
+  if (!r.ok) { alert(r.error); return; }
+  refreshPresets();
+}
+
+async function registerForPreset(name) {
+  document.getElementById("regPreset").value = name;
+  document.querySelector('.tab[data-view="settings"]').click();
+  startRegister();
+}
+
+async function detectGeo(inputId) {
+  const r = await j("/api/geo/detect");
+  if (!r.ok) { alert(r.error); return; }
+  document.getElementById(inputId).value = r.location;
+}
+
+// ---------------- настройки ----------------
+async function refreshSettings() {
+  const d = await j("/api/settings");
+  const s = d.settings;
+  document.getElementById("stLikeMin").value = s.like_delay_min;
+  document.getElementById("stLikeMax").value = s.like_delay_max;
+  document.getElementById("stMsgMin").value = s.msg_delay_min;
+  document.getElementById("stMsgMax").value = s.msg_delay_max;
+  document.getElementById("stEnableLikes").checked = s.enable_likes;
+  document.getElementById("stEnableMessages").checked = s.enable_messages;
+  document.getElementById("stMessageText").value = s.message_text;
+}
+
+async function saveSettings() {
+  const body = {
+    like_delay_min: +document.getElementById("stLikeMin").value,
+    like_delay_max: +document.getElementById("stLikeMax").value,
+    msg_delay_min: +document.getElementById("stMsgMin").value,
+    msg_delay_max: +document.getElementById("stMsgMax").value,
+    enable_likes: document.getElementById("stEnableLikes").checked,
+    enable_messages: document.getElementById("stEnableMessages").checked,
+    message_text: document.getElementById("stMessageText").value,
+  };
+  const r = await j("/api/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  document.getElementById("settingsHint").textContent = r.ok ? "сохранено" : r.error;
+}
+
+async function init() {
+  await refreshPresets();
+  await refreshSettings();
+  await refreshSessions();
+  await refreshAccounts();
+  setInterval(refreshAccounts, 5000);
+}
+init();
 </script>
 </body>
 </html>

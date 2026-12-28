@@ -49,10 +49,16 @@ def human_sleep(mn, mx, stop_event=None):
 
 
 def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int = 45,
-                gender: str = "M", location: str | None = None, stop_event=None):
+                gender: str = "M", location: str | None = None, stop_event=None,
+                reg_age_min_days: int = AGE_DAYS_MIN, reg_age_max_days: int = AGE_DAYS_MAX,
+                message_text: str = MESSAGE_TEXT, like_delay: tuple[float, float] = (LIKE_DELAY_MIN, LIKE_DELAY_MAX),
+                msg_delay: tuple[float, float] = (MSG_DELAY_MIN, MSG_DELAY_MAX),
+                enable_likes: bool = ENABLE_LIKES, enable_messages: bool = ENABLE_MESSAGES):
     """location — строка "countryId_regionId_cityId_metroId"; если не задана, берём
     текущую гео сессии (по IP/прокси) через get_location_current(). stop_event —
-    threading.Event для досрочной остановки (например, из веб-интерфейса)."""
+    threading.Event для досрочной остановки (например, из веб-интерфейса). Остальные
+    необязательные параметры — то, что задаётся пресетом в веб-панели; без них
+    берутся дефолты из mamba_actions.py (как раньше для CLI-запуска через main())."""
     print(f"\n=== аккаунт {acc['profile_id']} ({acc.get('name')}) ===")
     m = MambaAccount(acc)
     try:
@@ -61,8 +67,8 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
             location = loc.get("location") or "3159_4312_4400_0"
             print(f"[geo] текущая локация: {location} ({loc.get('cityName')})")
 
-        id_min, id_max = get_id_range(AGE_DAYS_MIN, AGE_DAYS_MAX)
-        print(f"[filter] ID {id_min}..{id_max} (не старше {AGE_DAYS_MAX} / не младше {AGE_DAYS_MIN} дней)")
+        id_min, id_max = get_id_range(reg_age_min_days, reg_age_max_days)
+        print(f"[filter] ID {id_min}..{id_max} (не старше {reg_age_max_days} / не младше {reg_age_min_days} дней)")
 
         likes_done = 0
         msgs_sent = 0
@@ -74,7 +80,7 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
             if stop_event and stop_event.is_set():
                 print("[!] остановлено пользователем")
                 break
-            if not ENABLE_LIKES:
+            if not enable_likes:
                 print("[!] лайки выключены")
                 break
 
@@ -121,12 +127,12 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
                 else:
                     print(f"[like] user={uid} photo={photo_id} — ошибка")
 
-                human_sleep(LIKE_DELAY_MIN, LIKE_DELAY_MAX, stop_event)
+                human_sleep(*like_delay, stop_event)
 
-                if ENABLE_MESSAGES and ok:
-                    human_sleep(MSG_DELAY_MIN, MSG_DELAY_MAX, stop_event)
+                if enable_messages and ok:
+                    human_sleep(*msg_delay, stop_event)
                     if m.check_match(uid):
-                        if m.send_message(uid, MESSAGE_TEXT):
+                        if m.send_message(uid, message_text):
                             msgs_sent += 1
                             print(f"[msg] {uid} — отправлено (матч)")
                         else:
