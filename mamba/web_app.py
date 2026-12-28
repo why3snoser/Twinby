@@ -469,16 +469,6 @@ def _register_one_account(preset_name: str) -> bool | None:
             print(f"[+] Привязан к пресету «{preset_name}»")
         register_and_verify._save_record(record)
 
-        city = _next_city(settings["cities"])
-        if city:
-            point_name, lat, lon = random.choice(cities.get_city_points(city))
-            m = MambaAccount(record)
-            try:
-                coords_ok = m.set_coords(lat, lon)
-            finally:
-                m.close()
-            print(f"[{'+' if coords_ok else '!'}] Город «{city}» ({point_name}): coords {'OK' if coords_ok else 'не удались'}")
-
         if not deeplink:
             print("[!] deeplink не получен — регистрация прошла, но без верификации")
             return False
@@ -490,6 +480,19 @@ def _register_one_account(preset_name: str) -> bool | None:
         _release_session(session_name, record["profile_id"], ok)
 
         if ok:
+            # Координаты ставятся только ПОСЛЕ Telegram-верификации — до неё сервер
+            # отвечает 403 {"code":"real_status"} (не даёт заявлять гео неподтверждённой
+            # анкете), сверено живым тестом.
+            city = _next_city(settings["cities"])
+            if city:
+                point_name, lat, lon = random.choice(cities.get_city_points(city))
+                m = MambaAccount(record)
+                try:
+                    coords_ok = m.set_coords(lat, lon)
+                finally:
+                    m.close()
+                print(f"[{'+' if coords_ok else '!'}] Город «{city}» ({point_name}): coords {'OK' if coords_ok else 'не удались'}")
+
             height_range = (settings["height_min"], settings["height_max"])
             profile_actions.fill_profile(
                 record, about_me=settings["about_me"], look_for=settings["look_for"],
