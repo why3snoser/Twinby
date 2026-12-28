@@ -32,10 +32,11 @@ MSG_DELAY_MAX = 40
 MESSAGE_TEXT = "Привет) Как настроение? 😉"
 
 # ===== ФИЛЬТР ПО ДАТЕ РЕГИСТРАЦИИ (ID) =====
+# Как в Twinby: один параметр "не старше N дней с регистрации" (0 = выкл), без
+# отдельного "не младше" — самые свежие анкеты не отсеиваются.
 BASE_ID = 1846822310
 BASE_DATE_TS = 1798398660
 DAYS_PER_ID = 12000
-AGE_DAYS_MIN = 5
 AGE_DAYS_MAX = 40
 
 
@@ -72,15 +73,14 @@ def _req(session, method, url, *, headers, data=None, params=None, multipart=Non
     raise RuntimeError(f"Variti 403 на {method} {url}")
 
 
-def get_id_range(age_days_min: int, age_days_max: int,
-                 base_id: int = BASE_ID, days_per_id: int = DAYS_PER_ID) -> tuple[int, int]:
-    id_max = base_id - int(age_days_min * days_per_id)
-    id_min = base_id - int(age_days_max * days_per_id)
-    return id_min, id_max
+def get_id_min(age_days_max: int, base_id: int = BASE_ID, days_per_id: int = DAYS_PER_ID) -> int:
+    """Минимальный ID анкеты, чья примерная дата регистрации не старше age_days_max
+    дней назад (0 и меньше — фильтр отключён, вызывающий код get_id_min не зовёт)."""
+    return base_id - int(age_days_max * days_per_id)
 
 
-def filter_by_id_range(user_ids: list[int], id_min: int, id_max: int) -> list[int]:
-    return [u for u in user_ids if id_min <= u <= id_max]
+def filter_by_id_range(user_ids: list[int], id_min: int) -> list[int]:
+    return [u for u in user_ids if u >= id_min]
 
 
 # Дефолтный набор полей для mutation SearchUpdateFilters (SearchFilterInput) — сверен

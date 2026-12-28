@@ -24,7 +24,7 @@ import proxy_pool
 import register_and_verify
 from mamba_actions import (
     MambaAccount, MESSAGE_TEXT, LIKE_DELAY_MIN, LIKE_DELAY_MAX,
-    MSG_DELAY_MIN, MSG_DELAY_MAX, AGE_DAYS_MIN, AGE_DAYS_MAX,
+    MSG_DELAY_MIN, MSG_DELAY_MAX, AGE_DAYS_MAX,
     ENABLE_LIKES, ENABLE_MESSAGES,
 )
 from profile_actions import (
@@ -167,16 +167,14 @@ def api_sessions_list():
 
 # -------------------------------- пресеты -------------------------------------------
 # Пресет — набор минимальных фильтров кандидата для ленты лайкинга + параметры
-# самого прогона. "Расстояние" у Mamba не отдельный радиус (в отличие от VK/Twinby) —
-# подтверждённый трафиком API фильтрует кандидатов только по городу (location),
-# поэтому вместо радиуса тут "город (гео)": пусто = авто по прокси аккаунта.
+# самого прогона. Город отдельно в пресете не задаётся (как и просили) — лента ищет
+# в том же городе, что и сам аккаунт (см. "Город для регистрации анкет" в настройках);
+# у Mamba это не радиус, как в Twinby, а прямое совпадение города.
 PRESET_DEFAULTS = {
     "gender": "M",          # кого лайкать: M/F
     "age_from": 18,
     "age_to": 45,
-    "reg_age_min_days": AGE_DAYS_MIN,   # дата регистрации анкеты кандидата — не младше N дней
-    "reg_age_max_days": AGE_DAYS_MAX,   # и не старше N дней
-    "location": "",         # "countryId_regionId_cityId_metroId"; пусто = авто по прокси
+    "reg_age_days": AGE_DAYS_MAX,   # анкета зарегистрирована не раньше N дней назад (0 = выкл), как в Twinby
     "max_likes": 50,
 }
 
@@ -557,8 +555,8 @@ def _run_like_job(job, acc, cfg, settings):
     try:
         autopilot_actions.run_account(
             acc, max_likes=cfg["max_likes"], age_from=cfg["age_from"], age_to=cfg["age_to"],
-            gender=cfg["gender"], location=cfg["location"] or None, stop_event=job["stop_event"],
-            reg_age_min_days=cfg["reg_age_min_days"], reg_age_max_days=cfg["reg_age_max_days"],
+            gender=cfg["gender"], stop_event=job["stop_event"],
+            reg_age_days=cfg["reg_age_days"],
             message_texts=settings["message_texts"],
             like_delay=(settings["like_delay_min"], settings["like_delay_max"]),
             msg_delay=(settings["msg_delay_min"], settings["msg_delay_max"]),
@@ -907,9 +905,10 @@ pre { max-height: 300px; padding: 14px; overflow: auto; border: 1px solid var(--
 
         <!-- ===================== ПРЕСЕТЫ ===================== -->
         <div class="view" id="view-presets" hidden>
-          <p class="hint first">Пресет — фильтр кандидатов для лайкинга (возраст, пол, город, дата регистрации анкеты) плюс
-            лимит лайков за прогон. Регистрация анкет под пресет настраивается на вкладке «Настройки» — профиль анкеты
-            общий для всех пресетов, пресет лишь определяет, кого лайкать.</p>
+          <p class="hint first">Пресет — фильтр кандидатов для лайкинга (возраст, пол, дата регистрации анкеты) плюс
+            лимит лайков за прогон. Город не задаётся в пресете — лента ищет в городе самого аккаунта
+            (см. «Город для регистрации анкет» в настройках). Регистрация анкет под пресет настраивается
+            на вкладке «Настройки» — профиль анкеты общий для всех пресетов, пресет лишь определяет, кого лайкать.</p>
           <fieldset>
             <legend>Новый пресет</legend>
             <div class="form-panel wide">
@@ -918,12 +917,8 @@ pre { max-height: 300px; padding: 14px; overflow: auto; border: 1px solid var(--
                 <select id="npGender"><option value="M">мужчин</option><option value="F">женщин</option></select></div>
               <div><label class="l" for="npAgeFrom">Возраст от</label><input type="number" id="npAgeFrom" placeholder="18"></div>
               <div><label class="l" for="npAgeTo">До</label><input type="number" id="npAgeTo" placeholder="45"></div>
-              <div><label class="l" for="npRegMin">Регистрация не младше, дней (0 = выкл)</label><input type="number" id="npRegMin" placeholder="0"></div>
-              <div><label class="l" for="npRegMax">Не старше, дней</label><input type="number" id="npRegMax" placeholder="40"></div>
+              <div><label class="l" for="npRegDays">Анкета зарегистрирована не раньше, дней назад (0 = выкл)</label><input type="number" id="npRegDays" placeholder="40"></div>
               <div><label class="l" for="npMax">Лимит лайков за прогон</label><input type="number" id="npMax" placeholder="50"></div>
-              <div><label class="l" for="npLocation">Город (гео, пусто = авто по прокси)</label>
-                <div class="row"><input type="text" id="npLocation" placeholder="авто по прокси" style="flex:1">
-                <button class="go alt small" onclick="detectGeo('npLocation')">Определить</button></div></div>
               <button class="go" onclick="createPreset()">Создать пресет</button>
             </div>
             <p class="hint" id="presetHint"></p>
@@ -1234,12 +1229,8 @@ async function refreshPresets() {
           <select id="${id}_gender"><option value="M" ${c.gender==="M"?"selected":""}>мужчин</option><option value="F" ${c.gender==="F"?"selected":""}>женщин</option></select></div>
         <div><label class="l">Возраст от</label><input type="number" id="${id}_ageFrom" value="${c.age_from}"></div>
         <div><label class="l">До</label><input type="number" id="${id}_ageTo" value="${c.age_to}"></div>
-        <div><label class="l">Регистрация не младше, дней</label><input type="number" id="${id}_regMin" value="${c.reg_age_min_days}"></div>
-        <div><label class="l">Не старше, дней</label><input type="number" id="${id}_regMax" value="${c.reg_age_max_days}"></div>
+        <div><label class="l">Анкета зарегистрирована не раньше, дней назад (0 = выкл)</label><input type="number" id="${id}_regDays" value="${c.reg_age_days}"></div>
         <div><label class="l">Лимит лайков за прогон</label><input type="number" id="${id}_max" value="${c.max_likes}"></div>
-        <div style="grid-column:span 2"><label class="l">Город (гео — не радиус: у Mamba только город)</label>
-          <div class="row"><input type="text" id="${id}_location" value="${esc(c.location)}" placeholder="авто по прокси" style="flex:1">
-          <button class="go alt small" onclick="detectGeo('${id}_location')">Определить</button></div></div>
       </div>
       <div class="row">
         <button class="go alt small" onclick="savePreset('${name}', '${id}')">Сохранить фильтр</button>
@@ -1322,10 +1313,8 @@ function readPresetForm(id) {
     gender: document.getElementById(id + "_gender").value,
     age_from: numOrUndef(id + "_ageFrom"),
     age_to: numOrUndef(id + "_ageTo"),
-    reg_age_min_days: numOrUndef(id + "_regMin"),
-    reg_age_max_days: numOrUndef(id + "_regMax"),
+    reg_age_days: numOrUndef(id + "_regDays"),
     max_likes: numOrUndef(id + "_max"),
-    location: document.getElementById(id + "_location").value.trim(),
   };
 }
 
@@ -1336,10 +1325,8 @@ async function createPreset() {
     gender: document.getElementById("npGender").value,
     age_from: numOrUndef("npAgeFrom"),
     age_to: numOrUndef("npAgeTo"),
-    reg_age_min_days: numOrUndef("npRegMin"),
-    reg_age_max_days: numOrUndef("npRegMax"),
+    reg_age_days: numOrUndef("npRegDays"),
     max_likes: numOrUndef("npMax"),
-    location: document.getElementById("npLocation").value.trim(),
   };
   const r = await j("/api/presets/save", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name, config})});
   document.getElementById("presetHint").textContent = r.ok ? "создан" : r.error;

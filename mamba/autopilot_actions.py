@@ -10,7 +10,7 @@ from pathlib import Path
 from mamba_actions import (
     MambaAccount, ENABLE_LIKES, ENABLE_MESSAGES,
     LIKE_DELAY_MIN, LIKE_DELAY_MAX, MSG_DELAY_MIN, MSG_DELAY_MAX, MESSAGE_TEXT,
-    AGE_DAYS_MIN, AGE_DAYS_MAX, get_id_range,
+    AGE_DAYS_MAX, get_id_min,
 )
 
 ACCOUNTS_FILE = Path(__file__).parent / "accounts.json"
@@ -50,7 +50,7 @@ def human_sleep(mn, mx, stop_event=None):
 
 def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int = 45,
                 gender: str = "M", location: str | None = None, stop_event=None,
-                reg_age_min_days: int = AGE_DAYS_MIN, reg_age_max_days: int = AGE_DAYS_MAX,
+                reg_age_days: int = AGE_DAYS_MAX,
                 message_texts: list[str] | None = None, like_delay: tuple[float, float] = (LIKE_DELAY_MIN, LIKE_DELAY_MAX),
                 msg_delay: tuple[float, float] = (MSG_DELAY_MIN, MSG_DELAY_MAX),
                 enable_likes: bool = ENABLE_LIKES, enable_messages: bool = ENABLE_MESSAGES):
@@ -68,8 +68,11 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
             location = loc.get("location") or "3159_4312_4400_0"
             print(f"[geo] текущая локация: {location} ({loc.get('cityName')})")
 
-        id_min, id_max = get_id_range(reg_age_min_days, reg_age_max_days)
-        print(f"[filter] ID {id_min}..{id_max} (не старше {reg_age_max_days} / не младше {reg_age_min_days} дней)")
+        id_min = get_id_min(reg_age_days) if reg_age_days > 0 else None
+        if id_min is not None:
+            print(f"[filter] ID >= {id_min} (анкета зарегистрирована не раньше {reg_age_days} дней назад)")
+        else:
+            print("[filter] фильтр по дате регистрации выключен")
 
         likes_done = 0
         msgs_sent = 0
@@ -116,8 +119,8 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
                     break
                 uid = cand["user_id"]
                 photo_id = cand["photo_id"]
-                if not (id_min <= uid <= id_max):
-                    continue  # анкета вне нужного диапазона дат регистрации
+                if id_min is not None and uid < id_min:
+                    continue  # анкета зарегистрирована раньше разрешённого
 
                 result = m.like(photo_id)
                 ok = result is not None
