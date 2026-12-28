@@ -4707,7 +4707,13 @@ def _run_full_onboarding_once(c, settings: dict, tee, *, preset: str, label: str
 
     c.call("POST", tw.API["agreement"])
     c.call("PATCH", tw.API["me"], json={"name": name, "language": "RU"})
-    c.call("PATCH", tw.API["me"], json={"birthday": birthday_iso})
+    try:
+        c.call("PATCH", tw.API["me"], json={"birthday": birthday_iso})
+    except _WebClientResponseError as e:
+        if e.status_code == 400 and "not editable" in e.response.text.lower():
+            tee("  дата рождения уже зафиксирована у Twinby (повторный онбординг), пропускаю смену")
+        else:
+            raise
     c.call("PATCH", tw.API["me"], json={"onboardingStep": 1})
     c.call("PATCH", tw.API["me"], json={"gender": gender})
     c.call("PATCH", tw.API["me"], json={"onboardingStep": 2})
