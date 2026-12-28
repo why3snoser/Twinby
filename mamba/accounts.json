@@ -239,7 +239,8 @@
       "auth": "1846827403***$2y$10$/.tLjT/c4JAne.yoaNdpk.sZtwBbwyCRv1doADPlXwO3khdGYr9HS***1813970486***@mmb@",
       "level": "Low"
     },
-    "telegram_verified": true
+    "telegram_verified": true,
+    "preset": null
   },
   "1846827469": {
     "profile_id": 1846827469,
@@ -350,7 +351,8 @@
       "auth": "1846827549***$2y$10$t9uqTyb/DXf2ejKjXP/14OFzkYkYfGuKeUYYL/C9E0Ko8azIPoVkG***1813971654***@mmb@",
       "level": "Low"
     },
-    "telegram_verified": true
+    "telegram_verified": true,
+    "preset": null
   },
   "1846827588": {
     "profile_id": 1846827588,
@@ -387,6 +389,7 @@
       "auth": "1846827588***$2y$10$4VkdQQ3BUWY/h2LWuNnhEe0JH4.PWQRF8Xu/KpGHkbhw/qIoA1uyu***1813971931***@mmb@",
       "level": "Low"
     },
-    "telegram_verified": true
+    "telegram_verified": true,
+    "preset": null
   }
 }

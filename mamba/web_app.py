@@ -179,13 +179,26 @@ def _preset_with_defaults(cfg: dict) -> dict:
 def api_presets_list():
     presets = _load_presets()
     accounts = _load_json(ACCOUNTS_FILE, {})
-    counts = {}
-    for acc in accounts.values():
+    likes_log = _load_json(LIKES_LOG_FILE, {})
+    with LIKE_JOBS_LOCK:
+        running_ids = {pid for pid, j in LIKE_JOBS.items() if j.get("running")}
+    counts, verified_counts, running_counts, likes_counts = {}, {}, {}, {}
+    for pid, acc in accounts.items():
         p = acc.get("preset")
-        if p:
-            counts[p] = counts.get(p, 0) + 1
+        if not p:
+            continue
+        counts[p] = counts.get(p, 0) + 1
+        if acc.get("telegram_verified"):
+            verified_counts[p] = verified_counts.get(p, 0) + 1
+        if pid in running_ids:
+            running_counts[p] = running_counts.get(p, 0) + 1
+        likes_counts[p] = likes_counts.get(p, 0) + len(likes_log.get(pid, []))
+    with PRESET_REG_LOCK:
+        registering = {name for name, job in PRESET_REG_JOBS.items() if job.get("running")}
     return jsonify(ok=True, presets={name: _preset_with_defaults(cfg) for name, cfg in presets.items()},
-                   account_counts=counts)
+                   account_counts=counts, verified_counts=verified_counts,
+                   running_counts=running_counts, likes_counts=likes_counts,
+                   registering=list(registering))
 
 
 @app.route("/api/presets/save", methods=["POST"])
@@ -218,12 +231,15 @@ def api_presets_delete():
 def api_account_set_preset(pid):
     data = request.get_json(force=True) or {}
     preset = (data.get("preset") or "").strip()
-    accounts = _load_json(ACCOUNTS_FILE, {})
-    acc = accounts.get(pid)
-    if not acc:
-        return jsonify(ok=False, error="аккаунт не найден")
-    acc["preset"] = preset or None
-    _save_json(ACCOUNTS_FILE, accounts)
+    # тот же lock, что register_and_verify._save_record — иначе параллельное назначение
+    # пресета двум аккаунтам подряд может затереть друг друга в accounts.json.
+    with register_and_verify._lock:
+        accounts = _load_json(ACCOUNTS_FILE, {})
+        acc = accounts.get(pid)
+        if not acc:
+            return jsonify(ok=False, error="аккаунт не найден")
+        acc["preset"] = preset or None
+        _save_json(ACCOUNTS_FILE, accounts)
     return jsonify(ok=True)
 
 
@@ -383,16 +399,18 @@ REG_JOB = {"running": False, "log": [], "id": "", "preset": ""}
 REG_LOCK = threading.Lock()
 
 
-def _run_registration(preset_name):
-    job = REG_JOB
-    _bind_job_log(job)
+def _register_one_account(preset_name: str) -> bool | None:
+    """Регистрация + Telegram-верификация + заполнение анкеты ОДНОГО аккаунта.
+    Профиль всегда берётся из общих настроек (вкладка «Настройки») — как и просили,
+    "рега анкет из пресета должна быть по настройкам в настройках". Возвращает True/False
+    (верифицирован или нет), либо None, если свободных TG-сессий не осталось вовсе."""
     session_name = None
     try:
         settings = _load_settings()
         session_name = _pick_free_session()
         if not session_name:
             print("[!] Нет свободных Telegram-сессий — загрузите .session файл")
-            return
+            return None
         session_path = str(SESSIONS_DIR / session_name[:-len(".session")])
 
         record, deeplink = register_and_verify.register_only(
@@ -406,7 +424,7 @@ def _run_registration(preset_name):
 
         if not deeplink:
             print("[!] deeplink не получен — регистрация прошла, но без верификации")
-            return
+            return False
 
         ok = asyncio.run(register_and_verify.send_deeplink_to_bot(deeplink, tg_session=session_path))
         record["telegram_verified"] = bool(ok)
@@ -423,10 +441,19 @@ def _run_registration(preset_name):
                 random_profile=settings["random_profile"],
                 extra_photo_count=settings["extra_photo_count"],
             )
+        return ok
     except Exception as e:
         print(f"[!] Ошибка регистрации: {e}")
         if session_name:
             _release_session(session_name, None, False)
+        return False
+
+
+def _run_registration(preset_name):
+    job = REG_JOB
+    _bind_job_log(job)
+    try:
+        _register_one_account(preset_name)
     finally:
         with REG_LOCK:
             job["running"] = False
@@ -451,6 +478,50 @@ def api_register():
 def api_register_status():
     with REG_LOCK:
         return jsonify(ok=True, running=REG_JOB["running"], log=list(REG_JOB["log"]), job_id=REG_JOB["id"])
+
+
+# ---------------------- массовая регистрация анкет ИЗ пресета -------------------------
+PRESET_REG_JOBS = {}   # имя пресета -> {running, log, id}
+PRESET_REG_LOCK = threading.Lock()
+
+
+def _run_preset_registration(name: str, count: int):
+    job = PRESET_REG_JOBS[name]
+    _bind_job_log(job)
+    done = 0
+    for i in range(count):
+        print(f"--- анкета {i + 1}/{count} для пресета «{name}» ---")
+        result = _register_one_account(name)
+        if result is None:
+            print("[!] свободные TG-сессии закончились — останавливаюсь")
+            break
+        done += 1
+    print(f"[=] готово: {done}/{count}")
+    with PRESET_REG_LOCK:
+        job["running"] = False
+
+
+@app.route("/api/presets/<name>/register", methods=["POST"])
+def api_preset_register(name):
+    data = request.get_json(silent=True) or {}
+    count = max(1, min(int(data.get("count") or 1), 20))
+    with PRESET_REG_LOCK:
+        job = PRESET_REG_JOBS.get(name)
+        if job and job.get("running"):
+            return jsonify(ok=False, error="регистрация для этого пресета уже идёт")
+        job = {"running": True, "log": [], "id": uuid.uuid4().hex}
+        PRESET_REG_JOBS[name] = job
+    threading.Thread(target=_run_preset_registration, args=(name, count), daemon=True).start()
+    return jsonify(ok=True, job_id=job["id"])
+
+
+@app.route("/api/presets/<name>/register/status", methods=["GET"])
+def api_preset_register_status(name):
+    with PRESET_REG_LOCK:
+        job = PRESET_REG_JOBS.get(name)
+        if not job:
+            return jsonify(ok=True, running=False, log=[])
+        return jsonify(ok=True, running=job["running"], log=list(job["log"][-400:]), job_id=job["id"])
 
 
 # -------------------------------- лайкинг ---------------------------------------------
@@ -520,6 +591,51 @@ def api_like_status():
         if not job:
             return jsonify(ok=True, running=False, log=[])
         return jsonify(ok=True, running=job["running"], log=list(job["log"][-400:]), job_id=job["id"])
+
+
+# ---------------------- лайкинг ВСЕМИ анкетами пресета сразу (1 кнопка) ----------------
+@app.route("/api/presets/<name>/like/start", methods=["POST"])
+def api_preset_like_start(name):
+    presets = _load_presets()
+    if name not in presets:
+        return jsonify(ok=False, error="пресет не найден")
+    cfg = _preset_with_defaults(presets.get(name))
+    settings = _load_settings()
+    accounts = _load_json(ACCOUNTS_FILE, {})
+    started, skipped = 0, 0
+    for pid, acc in accounts.items():
+        if not acc.get("auth_secret") or acc.get("preset") != name:
+            continue
+        if not acc.get("telegram_verified"):
+            skipped += 1
+            continue
+        with LIKE_JOBS_LOCK:
+            existing = LIKE_JOBS.get(pid)
+            if existing and existing.get("running"):
+                skipped += 1
+                continue
+            job = {"id": uuid.uuid4().hex, "running": True, "log": [], "stop_event": threading.Event()}
+            LIKE_JOBS[pid] = job
+        threading.Thread(target=_run_like_job, args=(job, acc, cfg, settings), daemon=True).start()
+        started += 1
+    if started == 0 and skipped == 0:
+        return jsonify(ok=False, error="у пресета нет анкет — зарегистрируй выше")
+    return jsonify(ok=True, started=started, skipped=skipped)
+
+
+@app.route("/api/presets/<name>/like/stop", methods=["POST"])
+def api_preset_like_stop(name):
+    accounts = _load_json(ACCOUNTS_FILE, {})
+    stopped = 0
+    with LIKE_JOBS_LOCK:
+        for pid, acc in accounts.items():
+            if acc.get("preset") != name:
+                continue
+            job = LIKE_JOBS.get(pid)
+            if job and job.get("running"):
+                job["stop_event"].set()
+                stopped += 1
+    return jsonify(ok=True, stopped=stopped)
 
 
 # -------------------------------- аккаунты + статистика --------------------------------
@@ -697,6 +813,11 @@ PAGE = """
 
     <div id="presetList"></div>
   </div>
+
+  <style>
+    .preset-stats { display: flex; gap: 16px; margin: 6px 0 12px; font-size: 12px; color: var(--muted); }
+    .preset-stats b { color: var(--ink); }
+  </style>
 
   <!-- ===================== НАСТРОЙКИ ===================== -->
   <div class="view" id="view-settings">
@@ -942,6 +1063,8 @@ function pollRegister() {
 }
 
 // ---------------- пресеты ----------------
+let presetPollTimers = {};
+
 async function refreshPresets() {
   const d = await j("/api/presets");
   presetsCache = d.presets;
@@ -955,29 +1078,117 @@ async function refreshPresets() {
   list.innerHTML = names.map(name => {
     const c = d.presets[name];
     const count = d.account_counts[name] || 0;
+    const verified = d.verified_counts[name] || 0;
+    const running = d.running_counts[name] || 0;
+    const likes = d.likes_counts[name] || 0;
+    const registering = (d.registering || []).includes(name);
     const id = "p_" + name.replace(/[^a-zA-Z0-9]/g, "_");
     return `
     <div class="preset-card">
-      <div class="name">${esc(name)} <span class="muted">· ${count} аккаунт(ов)</span></div>
-      <div class="fieldset">
+      <div class="name">${esc(name)}</div>
+      <div class="preset-stats" id="${id}_stats">
+        <span>анкет: <b id="${id}_nCount">${count}</b></span>
+        <span>verified: <b id="${id}_nVerified">${verified}</b></span>
+        <span>лайкает сейчас: <b id="${id}_nRunning">${running}</b></span>
+        <span>лайков всего: <b id="${id}_nLikes">${likes}</b></span>
+      </div>
+
+      <div class="row" style="margin-bottom:10px">
+        <label>докинуть ещё анкет</label>
+        <input type="number" id="${id}_regCount" value="1" min="1" max="20" style="width:60px">
+        <button class="secondary" id="${id}_regBtn" ${registering ? "disabled" : ""} onclick="registerPreset('${name}','${id}')">Зарегать</button>
+        <span id="${id}_likeBtnWrap">${running > 0
+          ? `<button class="danger" onclick="stopPresetLike('${name}')">Стоп (${running})</button>`
+          : `<button onclick="startPresetLike('${name}')" ${verified ? "" : "disabled"}>Лайкать всеми анкетами пресета</button>`}</span>
+      </div>
+      <div class="log" id="${id}_regLog" style="display:${registering ? "block" : "none"}"></div>
+
+      <div class="fieldset" style="margin-top:12px">
         <div class="f"><label>лайкать</label>
           <select id="${id}_gender"><option value="M" ${c.gender==="M"?"selected":""}>мужчин</option><option value="F" ${c.gender==="F"?"selected":""}>женщин</option></select></div>
         <div class="f"><label>возраст от</label><input type="number" id="${id}_ageFrom" value="${c.age_from}"></div>
         <div class="f"><label>до</label><input type="number" id="${id}_ageTo" value="${c.age_to}"></div>
         <div class="f"><label>регистрация не младше (дней)</label><input type="number" id="${id}_regMin" value="${c.reg_age_min_days}"></div>
         <div class="f"><label>не старше (дней)</label><input type="number" id="${id}_regMax" value="${c.reg_age_max_days}"></div>
-        <div class="f"><label>лимит лайков за прогон</label><input type="number" id="${id}_max" value="${c.max_likes}"></div>
-        <div class="f"><label>город (гео)</label>
+        <div class="f"><label>лимит лайков за прогон (на анкету)</label><input type="number" id="${id}_max" value="${c.max_likes}"></div>
+        <div class="f"><label>город (гео, он же для поиска кандидатов — не радиус: у Mamba только город)</label>
           <div class="row"><input type="text" id="${id}_location" value="${esc(c.location)}" placeholder="авто по прокси">
           <button class="secondary" onclick="detectGeo('${id}_location')">Определить</button></div></div>
       </div>
       <div class="row" style="margin-top:10px">
-        <button class="secondary" onclick="savePreset('${name}', '${id}')">Сохранить изменения</button>
+        <button class="secondary" onclick="savePreset('${name}', '${id}')">Сохранить фильтр</button>
         <button class="danger" onclick="deletePreset('${name}')">Удалить пресет</button>
-        <button onclick="registerForPreset('${name}')">Зарегистрировать анкету сюда</button>
       </div>
     </div>`;
   }).join("");
+
+  names.forEach(name => {
+    if ((d.registering || []).includes(name)) pollPresetRegister(name);
+  });
+}
+
+async function refreshPresetStatsOnly() {
+  // лёгкое обновление цифр/кнопок без полной перерисовки карточек — иначе ввод
+  // в полях фильтра или счётчика "докинуть анкет" сбивался бы каждые 5 секунд.
+  const d = await j("/api/presets");
+  const names = Object.keys(d.presets);
+  if (names.length !== Object.keys(presetsCache || {}).length) { refreshPresets(); return; }
+  presetsCache = d.presets;
+  names.forEach(name => {
+    const id = "p_" + name.replace(/[^a-zA-Z0-9]/g, "_");
+    const running = d.running_counts[name] || 0;
+    const verified = d.verified_counts[name] || 0;
+    const set = (suffix, val) => { const el = document.getElementById(id + suffix); if (el) el.textContent = val; };
+    set("_nCount", d.account_counts[name] || 0);
+    set("_nVerified", verified);
+    set("_nRunning", running);
+    set("_nLikes", d.likes_counts[name] || 0);
+    const wrap = document.getElementById(id + "_likeBtnWrap");
+    if (wrap) {
+      wrap.innerHTML = running > 0
+        ? `<button class="danger" onclick="stopPresetLike('${name}')">Стоп (${running})</button>`
+        : `<button onclick="startPresetLike('${name}')" ${verified ? "" : "disabled"}>Лайкать всеми анкетами пресета</button>`;
+    }
+    const regBtn = document.getElementById(id + "_regBtn");
+    if (regBtn) regBtn.disabled = (d.registering || []).includes(name);
+  });
+}
+
+function pollPresetRegister(name) {
+  const id = "p_" + name.replace(/[^a-zA-Z0-9]/g, "_");
+  clearInterval(presetPollTimers[name]);
+  presetPollTimers[name] = setInterval(async () => {
+    const d = await j(`/api/presets/${encodeURIComponent(name)}/register/status`);
+    const box = document.getElementById(id + "_regLog");
+    if (!box) { clearInterval(presetPollTimers[name]); return; }
+    box.textContent = d.log.join("\\n");
+    box.scrollTop = box.scrollHeight;
+    if (!d.running) {
+      clearInterval(presetPollTimers[name]);
+      refreshPresets();
+      refreshAccounts();
+      refreshSessions();
+    }
+  }, 1500);
+}
+
+async function registerPreset(name, id) {
+  const count = +document.getElementById(id + "_regCount").value || 1;
+  const r = await j(`/api/presets/${encodeURIComponent(name)}/register`,
+    {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({count})});
+  if (!r.ok) { alert(r.error); return; }
+  refreshPresets();
+}
+
+async function startPresetLike(name) {
+  const r = await j(`/api/presets/${encodeURIComponent(name)}/like/start`, {method: "POST"});
+  if (!r.ok) { alert(r.error); return; }
+  refreshPresets();
+}
+
+async function stopPresetLike(name) {
+  await j(`/api/presets/${encodeURIComponent(name)}/like/stop`, {method: "POST"});
+  refreshPresets();
 }
 
 function readPresetForm(id) {
@@ -1019,12 +1230,6 @@ async function deletePreset(name) {
   const r = await j("/api/presets/delete", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name})});
   if (!r.ok) { alert(r.error); return; }
   refreshPresets();
-}
-
-async function registerForPreset(name) {
-  document.getElementById("regPreset").value = name;
-  document.querySelector('.tab[data-view="settings"]').click();
-  startRegister();
 }
 
 async function detectGeo(inputId) {
@@ -1148,6 +1353,7 @@ async function init() {
   await refreshPhotoPool("main");
   await refreshPhotoPool("extra");
   setInterval(refreshAccounts, 5000);
+  setInterval(refreshPresetStatsOnly, 5000);
 }
 init();
 </script>
