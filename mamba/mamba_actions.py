@@ -378,6 +378,29 @@ class MambaAccount:
         except Exception:
             return {}
 
+    def set_coords(self, lat: float, lng: float) -> bool:
+        """POST /api/profiles/my/coords — {"lat":.., "lng":..} -> 204. Город в Mamba
+        определяется строго по этим координатам, не по IP прокси (сверено живым HAR: сайт
+        шлёт сюда geolocation, ровно как антидетект-браузер подставляет Custom geolocation
+        для VK/Twinby). get_location_current() эти координаты игнорирует — это отдельный
+        от IP-гео канал."""
+        csrf = self._csrf()
+        headers = {**_headers(self.device_id, csrf, f"{BASE}/ru/search"),
+                   "Content-Type": "application/json; charset=utf-8",
+                   "Mamba-Client-Mode": "Background"}
+        body = json.dumps({"lat": lat, "lng": lng}).encode()
+        for attempt in range(3):
+            r = _req(self.session, "POST", f"{BASE}/api/profiles/my/coords",
+                     headers=headers, data=body, params={"_loc[locale]": "ru"})
+            if _is_variti(r):
+                time.sleep(2.0)
+                continue
+            ok = r.status_code in (200, 204)
+            if not ok:
+                print(f"[coords] {r.status_code} {r.text[:200]}")
+            return ok
+        return False
+
     def upload_photo(self, image_bytes: bytes, filename: str = "photo.jpg",
                      content_type: str = "image/jpeg") -> dict | None:
         """Загрузка фото: GET photos/upload -> {"uploadUrl": "...?s_post=.."}, затем

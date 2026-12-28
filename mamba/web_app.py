@@ -9,6 +9,7 @@ import asyncio
 import io
 import json
 import os
+import random
 import sys
 import threading
 import time
@@ -19,6 +20,7 @@ from pathlib import Path
 from flask import Flask, jsonify, render_template_string, request, send_from_directory
 
 import autopilot_actions
+import cities
 import profile_actions
 import proxy_pool
 import register_and_verify
@@ -378,6 +380,9 @@ SETTINGS_DEFAULTS = {
     "enable_messages": ENABLE_MESSAGES,
     # Профиль/онбординг новых анкет (как в Twinby: случайный профиль на каждую анкету)
     "register_location": "",     # город регистрации; пусто = авто по гео прокси
+    "cities": [],                 # выбранные города (1 в 1 с Twinby): координаты анкеты
+                                   # при регистрации берутся отсюда по кругу, а не по IP
+                                   # прокси — город в Mamba определяется строго по coords
     "register_min_age": 20,
     "register_max_age": 30,
     "about_me": ABOUT_ME,
@@ -404,6 +409,27 @@ def _load_settings():
 @app.route("/api/settings", methods=["GET"])
 def api_settings_get():
     return jsonify(ok=True, settings=_load_settings())
+
+
+@app.route("/api/cities", methods=["GET"])
+def api_cities():
+    return jsonify(ok=True, cities=cities.get_cities_json())
+
+
+_CITY_RR_LOCK = threading.Lock()
+_city_rr_index = 0
+
+
+def _next_city(selected: list[str]) -> str | None:
+    """Город по кругу из выбранных в настройках — чтобы N регистраций подряд
+    распределились по всем N выбранным городам (как и просили), а не рандомом."""
+    global _city_rr_index
+    if not selected:
+        return None
+    with _CITY_RR_LOCK:
+        city = selected[_city_rr_index % len(selected)]
+        _city_rr_index += 1
+    return city
 
 
 @app.route("/api/settings", methods=["POST"])
@@ -442,6 +468,16 @@ def _register_one_account(preset_name: str) -> bool | None:
             record["preset"] = preset_name
             print(f"[+] Привязан к пресету «{preset_name}»")
         register_and_verify._save_record(record)
+
+        city = _next_city(settings["cities"])
+        if city:
+            point_name, lat, lon = random.choice(cities.get_city_points(city))
+            m = MambaAccount(record)
+            try:
+                coords_ok = m.set_coords(lat, lon)
+            finally:
+                m.close()
+            print(f"[{'+' if coords_ok else '!'}] Город «{city}» ({point_name}): coords {'OK' if coords_ok else 'не удались'}")
 
         if not deeplink:
             print("[!] deeplink не получен — регистрация прошла, но без верификации")
@@ -832,6 +868,15 @@ button.go:disabled { opacity: .5; cursor: default; }
 button.go:not(:disabled):hover { filter: brightness(1.08); }
 .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 8px; }
 .row.end { align-items: end; }
+.copy-btn { display: inline-flex; justify-content: center; align-items: center; min-height: 36px; padding: 7px 12px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--field); color: var(--ink); font-size: 13px; font-weight: 650; cursor: pointer; }
+.copy-btn:hover { background-color: var(--hover); }
+.chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
+.chip { position: relative; max-width: 100%; cursor: pointer; }
+.chip input { position: absolute; width: 1px; height: 1px; margin: 0; opacity: 0; }
+.chip span { display: inline-block; padding: 6px 12px; border: 1px solid var(--line); border-radius: 99px; background: var(--field); color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.chip input:checked + span { background: var(--ink); color: var(--button-ink); }
+.chip input:focus-visible + span { outline: 2px solid var(--ink); outline-offset: 2px; }
 .grid-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px,1fr)); gap: 12px; margin-bottom: 10px; }
 .stat-tile { border: 1px solid var(--line); border-radius: var(--site-radius); background: var(--surface); padding: 14px 16px; }
 .stat-tile .n { font-size: 24px; font-weight: 800; color: var(--ink); }
@@ -949,11 +994,27 @@ pre { max-height: 300px; padding: 14px; overflow: auto; border: 1px solid var(--
 
           <fieldset>
             <legend>Город для регистрации анкет</legend>
-            <p class="hint">пусто = гео определяется автоматически по IP прокси</p>
+            <p class="hint">Используется, только если ниже не выбрано ни одного города — тогда гео определяется автоматически по IP прокси</p>
             <div class="row">
               <input type="text" id="stRegisterLocation" placeholder="авто по прокси" style="flex:1;min-width:200px">
               <button class="go alt small" onclick="detectGeo('stRegisterLocation')">Определить</button>
             </div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Города</legend>
+            <p class="hint">При регистрации анкета получает один из выбранных городов по кругу (и случайную точку внутри него) — координатами, 1 в 1 как в Twinby. Если выбрано 5 городов — 5 анкет подряд распределятся по всем пяти.</p>
+            <div class="row" style="gap:6px">
+              <button type="button" class="copy-btn" onclick="filterCities(0)">Все</button>
+              <button type="button" class="copy-btn" onclick="filterCities(100000)">100k+</button>
+              <button type="button" class="copy-btn" onclick="filterCities(200000)">200k+</button>
+              <button type="button" class="copy-btn" onclick="filterCities(500000)">500k+</button>
+              <button type="button" class="copy-btn" onclick="filterCities(1000000)">1M+</button>
+              <button type="button" class="copy-btn" onclick="selectAllVisibleCities()">Выбрать всё</button>
+              <button type="button" class="copy-btn" onclick="deselectAllVisibleCities()">Снять всё</button>
+              <span class="hint" id="cityStats" style="align-self:center"></span>
+            </div>
+            <div id="cityChips" class="chips"></div>
           </fieldset>
 
           <fieldset>
@@ -1374,6 +1435,47 @@ async function refreshSettings() {
   document.getElementById("stExtraPhotoCount").value = s.extra_photo_count;
   document.getElementById("stAboutMe").value = s.about_me;
   document.getElementById("stRandomProfile").checked = s.random_profile;
+  SELECTED_CITIES = new Set(s.cities || []);
+  loadCities();
+}
+
+// ---------------- города (1 в 1 с Twinby) ----------------
+let CITIES = [];
+let CITY_FILTER = 0;
+let SELECTED_CITIES = new Set();
+
+async function loadCities() {
+  const d = await j("/api/cities");
+  CITIES = d.cities || [];
+  renderCities();
+}
+function filterCities(min) { CITY_FILTER = min; renderCities(); }
+async function saveSelectedCities() {
+  await j("/api/settings", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({cities: Array.from(SELECTED_CITIES)})});
+}
+function toggleCity(name) {
+  if (SELECTED_CITIES.has(name)) SELECTED_CITIES.delete(name); else SELECTED_CITIES.add(name);
+  saveSelectedCities(); renderCities();
+}
+function selectAllVisibleCities() {
+  CITIES.filter(c => c.population >= CITY_FILTER).forEach(c => SELECTED_CITIES.add(c.name));
+  saveSelectedCities(); renderCities();
+}
+function deselectAllVisibleCities() {
+  CITIES.filter(c => c.population >= CITY_FILTER).forEach(c => SELECTED_CITIES.delete(c.name));
+  saveSelectedCities(); renderCities();
+}
+function renderCities() {
+  const vis = CITIES.filter(c => c.population >= CITY_FILTER);
+  const box = document.getElementById("cityChips");
+  box.innerHTML = vis.map(c => {
+    const on = SELECTED_CITIES.has(c.name);
+    const pop = c.population.toLocaleString("ru-RU");
+    const pointLabel = c.point_count === 1 ? "1 точка" : c.point_count < 5 ? c.point_count + " точки" : c.point_count + " точек";
+    return '<label class="chip"><input type="checkbox" ' + (on ? "checked" : "") + ' onchange="toggleCity(\\'' + c.name.replace(/'/g, "\\\\'") + '\\')"><span>' + c.name + ' <span style="opacity:.7">' + pop + " · " + pointLabel + '</span></span></label>';
+  }).join("");
+  document.getElementById("cityStats").textContent = "выбрано: " + SELECTED_CITIES.size + " / показано: " + vis.length;
 }
 
 async function saveSettings() {
