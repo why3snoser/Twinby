@@ -7,11 +7,28 @@
     output_bytes = convert_for_liveness(input_path_or_bytes)
 """
 
+import shutil
 import struct
 import subprocess
 import tempfile
 import os
 import time
+
+_FFMPEG_EXE = None
+
+
+def _ffmpeg_path() -> str:
+    """Путь к ffmpeg: системный бинарник, если есть, иначе статический из imageio-ffmpeg
+    (нужно на хостингах вроде Northflank, где ffmpeg не ставится через apt)."""
+    global _FFMPEG_EXE
+    if _FFMPEG_EXE:
+        return _FFMPEG_EXE
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+    _FFMPEG_EXE = exe
+    return exe
 
 # avc1 box из успешного Android-видео (640x480, Baseline@4.1, SPS/PPS от MediaCodec)
 # Включает avcC с правильными SPS/PPS, pasp (1:1), colr (nclx)
@@ -30,7 +47,7 @@ def _ffmpeg_reencode(input_path: str, output_path: str, vflip: bool = False) -> 
     """Перекодирует видео под формат Android фронталки."""
     vf = "scale=640:480,vflip" if vflip else "scale=640:480"
     cmd = [
-        "ffmpeg", "-y",
+        _ffmpeg_path(), "-y",
         "-i", input_path,
         "-vf", vf,
         "-r", "30",
