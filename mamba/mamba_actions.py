@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from curl_cffi import requests as creq
+from curl_cffi import CurlMime
 
 BASE = "https://www.mamba.ru"
 MAMBA_CLIENT = '{"platform":"web","build":852}'
@@ -62,9 +63,9 @@ def _is_variti(resp):
     return resp.status_code == 403 and "<title>Variti</title>" in resp.text[:2000]
 
 
-def _req(session, method, url, *, headers, data=None, params=None, files=None, retries=3):
+def _req(session, method, url, *, headers, data=None, params=None, multipart=None, retries=3):
     for i in range(retries):
-        r = session.request(method, url, headers=headers, data=data, params=params, files=files)
+        r = session.request(method, url, headers=headers, data=data, params=params, multipart=multipart)
         if not _is_variti(r):
             return r
         time.sleep(1.5 + i * 1.5)
@@ -397,9 +398,11 @@ class MambaAccount:
             print(f"[photo] uploadUrl отсутствует: {info}")
             return None
 
+        mime = CurlMime()
+        mime.addpart(name="photo[]", filename=filename, content_type=content_type, data=image_bytes)
         r2 = _req(self.session, "POST", upload_url,
                   headers=_headers(self.device_id, referer=f"{BASE}/ru/"),
-                  files={"photo[]": (filename, image_bytes, content_type)})
+                  multipart=mime)
         if r2.status_code not in (200, 201):
             print(f"[photo] upload (post): {r2.status_code} {r2.text[:300]}")
             return None

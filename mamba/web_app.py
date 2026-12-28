@@ -14,14 +14,20 @@ import time
 import uuid
 from pathlib import Path
 
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, jsonify, render_template_string, request, send_from_directory
 
 import autopilot_actions
+import profile_actions
+import proxy_pool
 import register_and_verify
 from mamba_actions import (
     MambaAccount, MESSAGE_TEXT, LIKE_DELAY_MIN, LIKE_DELAY_MAX,
     MSG_DELAY_MIN, MSG_DELAY_MAX, AGE_DAYS_MIN, AGE_DAYS_MAX,
     ENABLE_LIKES, ENABLE_MESSAGES,
+)
+from profile_actions import (
+    PHOTO_POOL_DIR, EXTRA_PHOTO_POOL_DIR, MIME as PHOTO_MIME,
+    ABOUT_ME, LOOK_FOR, DATING_GOALS, AGE_FROM, AGE_TO, HEIGHT,
 )
 
 BASE_DIR = Path(__file__).parent
@@ -31,7 +37,9 @@ SESSIONS_DIR = BASE_DIR / "tg_sessions"
 SESSIONS_POOL_FILE = BASE_DIR / "tg_sessions_pool.json"
 PRESETS_FILE = BASE_DIR / "presets.json"
 SETTINGS_FILE = BASE_DIR / "mamba_settings.json"
+PROXY_POOL_FILE = BASE_DIR / "proxy_pool.json"
 SESSIONS_DIR.mkdir(exist_ok=True)
+PHOTO_POOLS = {"main": PHOTO_POOL_DIR, "extra": EXTRA_PHOTO_POOL_DIR}
 
 _load_json = autopilot_actions._load_json
 _save_json = autopilot_actions._save_json
@@ -214,6 +222,93 @@ def api_account_set_preset(pid):
     return jsonify(ok=True)
 
 
+@app.route("/api/proxies", methods=["GET"])
+def api_proxies_list():
+    proxies = _load_json(PROXY_POOL_FILE, [])
+    return jsonify(ok=True, proxies=proxies, count=len(proxies))
+
+
+@app.route("/api/proxies/add", methods=["POST"])
+def api_proxies_add():
+    data = request.get_json(force=True) or {}
+    raw = data.get("text") or ""
+    proxies = _load_json(PROXY_POOL_FILE, [])
+    existing = set(proxies)
+    added = 0
+    for line in raw.splitlines():
+        line = line.strip().strip("\"'")
+        if not line or line in existing:
+            continue
+        proxies.append(line)
+        existing.add(line)
+        added += 1
+    _save_json(PROXY_POOL_FILE, proxies)
+    return jsonify(ok=True, added=added, count=len(proxies))
+
+
+@app.route("/api/proxies/clear", methods=["POST"])
+def api_proxies_clear():
+    _save_json(PROXY_POOL_FILE, [])
+    return jsonify(ok=True)
+
+
+# -------------------------------- пулы фото ------------------------------------------
+def _list_pool(pool_dir: Path) -> list[str]:
+    return sorted(p.name for p in pool_dir.iterdir() if p.is_file() and p.suffix.lower() in PHOTO_MIME)
+
+
+@app.route("/api/photos/<pool>", methods=["GET"])
+def api_photos_list(pool):
+    pool_dir = PHOTO_POOLS.get(pool)
+    if pool_dir is None:
+        return jsonify(ok=False, error="неизвестный пул")
+    return jsonify(ok=True, files=_list_pool(pool_dir))
+
+
+@app.route("/api/photos/<pool>/upload", methods=["POST"])
+def api_photos_upload(pool):
+    pool_dir = PHOTO_POOLS.get(pool)
+    if pool_dir is None:
+        return jsonify(ok=False, error="неизвестный пул")
+    files = request.files.getlist("files")
+    added, skipped = 0, 0
+    for f in files:
+        if not f or not f.filename:
+            continue
+        suffix = Path(f.filename).suffix.lower()
+        if suffix not in PHOTO_MIME:
+            skipped += 1
+            continue
+        dest = pool_dir / Path(f.filename).name
+        if dest.exists():
+            dest = pool_dir / f"{uuid.uuid4().hex[:8]}_{Path(f.filename).name}"
+        f.save(dest)
+        added += 1
+    return jsonify(ok=True, added=added, skipped=skipped, files=_list_pool(pool_dir))
+
+
+@app.route("/api/photos/<pool>/delete", methods=["POST"])
+def api_photos_delete(pool):
+    pool_dir = PHOTO_POOLS.get(pool)
+    if pool_dir is None:
+        return jsonify(ok=False, error="неизвестный пул")
+    data = request.get_json(force=True) or {}
+    name = Path(data.get("name") or "").name
+    dest = pool_dir / name
+    if dest.exists():
+        dest.unlink()
+        return jsonify(ok=True)
+    return jsonify(ok=False, error="не найдено")
+
+
+@app.route("/photo-pool-file/<pool>/<path:filename>", methods=["GET"])
+def photo_pool_file(pool, filename):
+    pool_dir = PHOTO_POOLS.get(pool)
+    if pool_dir is None:
+        return "не найдено", 404
+    return send_from_directory(pool_dir, Path(filename).name)
+
+
 @app.route("/api/geo/detect", methods=["GET"])
 def api_geo_detect():
     """Подсматривает текущую гео (по прокси) любого верифицированного аккаунта —
@@ -242,6 +337,19 @@ SETTINGS_DEFAULTS = {
     "msg_delay_max": MSG_DELAY_MAX,
     "enable_likes": ENABLE_LIKES,
     "enable_messages": ENABLE_MESSAGES,
+    # Профиль/онбординг новых анкет (как в Twinby: случайный профиль на каждую анкету)
+    "register_location": "",     # город регистрации; пусто = авто по гео прокси
+    "register_min_age": 20,
+    "register_max_age": 30,
+    "about_me": ABOUT_ME,
+    "look_for": LOOK_FOR,         # кого ищет: M / F / All
+    "dating_goals": DATING_GOALS,
+    "search_age_from": AGE_FROM,  # возрастной диапазон "кого ищет" в самой анкете
+    "search_age_to": AGE_TO,
+    "height_min": HEIGHT,
+    "height_max": HEIGHT,
+    "random_profile": False,      # случайные курение/алкоголь (см. profile_actions.py)
+    "extra_photo_count": 0,
 }
 
 
@@ -275,13 +383,16 @@ def _run_registration(preset_name):
     _bind_job_log(job)
     session_name = None
     try:
+        settings = _load_settings()
         session_name = _pick_free_session()
         if not session_name:
             print("[!] Нет свободных Telegram-сессий — загрузите .session файл")
             return
         session_path = str(SESSIONS_DIR / session_name[:-len(".session")])
 
-        record, deeplink = register_and_verify.register_only(use_proxy=True)
+        record, deeplink = register_and_verify.register_only(
+            use_proxy=True, location=settings["register_location"],
+            min_age=settings["register_min_age"], max_age=settings["register_max_age"])
         print(f"[+] Зарегистрирован {record['profile_id']} ({record.get('name')})")
         if preset_name:
             record["preset"] = preset_name
@@ -297,6 +408,16 @@ def _run_registration(preset_name):
         register_and_verify._save_record(record)
         print(f"[{'+' if ok else '!'}] Telegram verified: {ok}")
         _release_session(session_name, record["profile_id"], ok)
+
+        if ok:
+            height_range = (settings["height_min"], settings["height_max"])
+            profile_actions.fill_profile(
+                record, about_me=settings["about_me"], look_for=settings["look_for"],
+                dating_goals=settings["dating_goals"], age_from=settings["search_age_from"],
+                age_to=settings["search_age_to"], height_range=height_range,
+                random_profile=settings["random_profile"],
+                extra_photo_count=settings["extra_photo_count"],
+            )
     except Exception as e:
         print(f"[!] Ошибка регистрации: {e}")
         if session_name:
@@ -582,6 +703,70 @@ PAGE = """
     </div>
 
     <div class="card">
+      <h2>Прокси</h2>
+      <div class="muted" style="margin-bottom:6px">в пуле: <span id="proxyCount">—</span>. Формат построчно: ip:port:user:pass (как в Twinby)</div>
+      <textarea id="proxyBulk" placeholder="74.81.81.81:10000:user:pass"></textarea>
+      <div class="row" style="margin-top:8px">
+        <button class="secondary" onclick="addProxies()">Добавить</button>
+        <button class="danger" onclick="clearProxies()">Очистить пул</button>
+        <span class="muted" id="proxyHint"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Город для регистрации анкет</h2>
+      <div class="muted" style="margin-bottom:6px">пусто = гео определяется автоматически по IP прокси (как сейчас)</div>
+      <div class="row">
+        <input type="text" id="stRegisterLocation" placeholder="авто по прокси">
+        <button class="secondary" onclick="detectGeo('stRegisterLocation')">Определить</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Профиль новой анкеты</h2>
+      <div class="fieldset">
+        <div class="f"><label>возраст анкеты, лет (от — до)</label>
+          <div class="row"><input type="number" id="stRegAgeMin"> — <input type="number" id="stRegAgeMax"></div></div>
+        <div class="f"><label>рост, см (от — до)</label>
+          <div class="row"><input type="number" id="stHeightMin"> — <input type="number" id="stHeightMax"></div></div>
+        <div class="f"><label>кого ищет</label>
+          <select id="stLookFor"><option value="M">мужчин</option><option value="F">женщин</option><option value="All">всех</option></select></div>
+        <div class="f"><label>цель знакомства</label>
+          <select id="stDatingGoals"><option value="serious">серьёзные отношения</option><option value="dating">свидания</option><option value="chat">общение</option></select></div>
+        <div class="f"><label>возраст "кого ищет" в анкете (от — до)</label>
+          <div class="row"><input type="number" id="stSearchAgeFrom"> — <input type="number" id="stSearchAgeTo"></div></div>
+        <div class="f"><label>доп. фото в анкету, шт</label><input type="number" id="stExtraPhotoCount" min="0" max="6"></div>
+      </div>
+      <div style="margin-top:10px">
+        <label>Текст "о себе"</label>
+        <textarea id="stAboutMe"></textarea>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <label class="toggle-row"><input type="checkbox" id="stRandomProfile"> Случайные курение и алкоголь для каждой анкеты</label>
+      </div>
+      <div class="muted" style="margin-top:6px; font-size:12px">
+        Пока подтверждено трафиком Mamba только для курения/алкоголя — в отличие от Twinby, подтверждённых
+        полей религии/языков/детей/интересов у Mamba нет, поэтому их тут нет.
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Пул основных фото</h2>
+      <div class="muted" style="margin-bottom:6px">1 случайное фото отсюда ставится как главное у каждой новой анкеты</div>
+      <div class="drop" id="dropMain">Перетащи фото сюда, или нажми, чтобы выбрать</div>
+      <input type="file" id="fileInputMain" multiple accept="image/*" style="display:none">
+      <div id="poolMain" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px"></div>
+    </div>
+
+    <div class="card">
+      <h2>Пул доп. фото</h2>
+      <div class="muted" style="margin-bottom:6px">сюда идут доп. фото (природа и т.п.) — сколько штук ставить, см. "доп. фото в анкету" выше</div>
+      <div class="drop" id="dropExtra">Перетащи фото сюда, или нажми, чтобы выбрать</div>
+      <input type="file" id="fileInputExtra" multiple accept="image/*" style="display:none">
+      <div id="poolExtra" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px"></div>
+    </div>
+
+    <div class="card">
       <h2>Общие настройки лайкинга/сообщений</h2>
       <div class="fieldset">
         <div class="f"><label>задержка между лайками, сек: от</label><input type="number" id="stLikeMin"></div>
@@ -854,6 +1039,18 @@ async function refreshSettings() {
   document.getElementById("stEnableLikes").checked = s.enable_likes;
   document.getElementById("stEnableMessages").checked = s.enable_messages;
   document.getElementById("stMessageText").value = s.message_text;
+  document.getElementById("stRegisterLocation").value = s.register_location;
+  document.getElementById("stRegAgeMin").value = s.register_min_age;
+  document.getElementById("stRegAgeMax").value = s.register_max_age;
+  document.getElementById("stHeightMin").value = s.height_min;
+  document.getElementById("stHeightMax").value = s.height_max;
+  document.getElementById("stLookFor").value = s.look_for;
+  document.getElementById("stDatingGoals").value = s.dating_goals;
+  document.getElementById("stSearchAgeFrom").value = s.search_age_from;
+  document.getElementById("stSearchAgeTo").value = s.search_age_to;
+  document.getElementById("stExtraPhotoCount").value = s.extra_photo_count;
+  document.getElementById("stAboutMe").value = s.about_me;
+  document.getElementById("stRandomProfile").checked = s.random_profile;
 }
 
 async function saveSettings() {
@@ -865,16 +1062,86 @@ async function saveSettings() {
     enable_likes: document.getElementById("stEnableLikes").checked,
     enable_messages: document.getElementById("stEnableMessages").checked,
     message_text: document.getElementById("stMessageText").value,
+    register_location: document.getElementById("stRegisterLocation").value.trim(),
+    register_min_age: +document.getElementById("stRegAgeMin").value,
+    register_max_age: +document.getElementById("stRegAgeMax").value,
+    height_min: +document.getElementById("stHeightMin").value,
+    height_max: +document.getElementById("stHeightMax").value,
+    look_for: document.getElementById("stLookFor").value,
+    dating_goals: document.getElementById("stDatingGoals").value,
+    search_age_from: +document.getElementById("stSearchAgeFrom").value,
+    search_age_to: +document.getElementById("stSearchAgeTo").value,
+    extra_photo_count: +document.getElementById("stExtraPhotoCount").value,
+    about_me: document.getElementById("stAboutMe").value,
+    random_profile: document.getElementById("stRandomProfile").checked,
   };
   const r = await j("/api/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
   document.getElementById("settingsHint").textContent = r.ok ? "сохранено" : r.error;
 }
+
+// ---------------- прокси ----------------
+async function refreshProxies() {
+  const d = await j("/api/proxies");
+  document.getElementById("proxyCount").textContent = d.count;
+}
+
+async function addProxies() {
+  const text = document.getElementById("proxyBulk").value;
+  const r = await j("/api/proxies/add", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({text})});
+  document.getElementById("proxyHint").textContent = `добавлено: ${r.added}`;
+  document.getElementById("proxyBulk").value = "";
+  refreshProxies();
+}
+
+async function clearProxies() {
+  if (!confirm("Очистить весь пул прокси?")) return;
+  await j("/api/proxies/clear", {method: "POST"});
+  refreshProxies();
+}
+
+// ---------------- пулы фото ----------------
+async function refreshPhotoPool(pool) {
+  const d = await j(`/api/photos/${pool}`);
+  const el = document.getElementById(pool === "main" ? "poolMain" : "poolExtra");
+  el.innerHTML = d.files.length ? d.files.map(name => `
+    <div style="position:relative">
+      <img src="/photo-pool-file/${pool}/${encodeURIComponent(name)}" style="width:84px;height:84px;object-fit:cover;border-radius:6px;border:1px solid var(--line)">
+      <button class="danger" style="position:absolute;top:-6px;right:-6px;padding:2px 6px;font-size:10px;border-radius:50%" onclick="deletePhoto('${pool}','${name}')">×</button>
+    </div>`).join("") : '<span class="muted">пул пуст</span>';
+}
+
+async function uploadPhotos(pool, files) {
+  const fd = new FormData();
+  for (const f of files) fd.append("files", f);
+  await j(`/api/photos/${pool}/upload`, {method: "POST", body: fd});
+  refreshPhotoPool(pool);
+}
+
+async function deletePhoto(pool, name) {
+  await j(`/api/photos/${pool}/delete`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name})});
+  refreshPhotoPool(pool);
+}
+
+function wirePhotoDrop(dropId, inputId, pool) {
+  const drop = document.getElementById(dropId);
+  const input = document.getElementById(inputId);
+  drop.onclick = () => input.click();
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+  drop.ondragleave = () => drop.classList.remove("over");
+  drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); uploadPhotos(pool, e.dataTransfer.files); };
+  input.onchange = () => uploadPhotos(pool, input.files);
+}
+wirePhotoDrop("dropMain", "fileInputMain", "main");
+wirePhotoDrop("dropExtra", "fileInputExtra", "extra");
 
 async function init() {
   await refreshPresets();
   await refreshSettings();
   await refreshSessions();
   await refreshAccounts();
+  await refreshProxies();
+  await refreshPhotoPool("main");
+  await refreshPhotoPool("extra");
   setInterval(refreshAccounts, 5000);
 }
 init();

@@ -55,7 +55,6 @@ def _base_headers(device_id, csrf=None, referer=None):
         "mamba-device-id": device_id,
     }
     if csrf:
-        h["Csrf-Token"] = csrf
         h["csrf-token"] = csrf
     if referer:
         h["Referer"] = referer
@@ -77,11 +76,14 @@ def _req(session, method, url, *, headers, data=None, params=None, retries=3):
     raise RuntimeError(f"Variti 403 на {method} {url}")
 
 
-def register_only(use_proxy=True):
+def register_only(use_proxy=True, location: str = "", min_age: int = 20, max_age: int = 30):
+    """location — строка "countryId_regionId_cityId_metroId" (как в mamba_actions.get_location_current);
+    пусто = сервер определяет гео сам по IP прокси (как раньше). Поле "location" реально
+    присутствует в теле запроса регистрации — сверено с HAR."""
     proxy = proxy_pool.get_next_proxy() if use_proxy else ""
     mail = mail_tm.create_account()
     name = random.choice(FEMALE_NAMES)
-    birth = random_birthdate()
+    birth = random_birthdate(min_age, max_age)
     device_id = str(uuid.uuid4())
     print(f"[debug] mail={mail['address']} name={name} birth={birth} device={device_id}")
 
@@ -102,7 +104,7 @@ def register_only(use_proxy=True):
         # 2) registration (пропускаем checkUsername/validateBirthdate — они дают 403 csrf, но не мешают)
         body = json.dumps({
             "registration": {"email": mail["address"], "name": name, "gender": "F",
-                             "lookFor": "M", "location": "", "birth": birth},
+                             "lookFor": "M", "location": location or "", "birth": birth},
             "s_post": csrf,
         }, ensure_ascii=False).encode()
         r = _req(session, "POST", f"{BASE}/mobile/api/v5.17.0.0/registration/",

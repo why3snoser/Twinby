@@ -1,0 +1,21 @@
+{
+  "message_text": "Привет) Как настроение? 😉",
+  "like_delay_min": 8,
+  "like_delay_max": 25,
+  "msg_delay_min": 12,
+  "msg_delay_max": 40,
+  "enable_likes": true,
+  "enable_messages": true,
+  "register_location": "",
+  "register_min_age": 20,
+  "register_max_age": 30,
+  "about_me": "Люблю музыку, прогулки и хорошие разговоры. Ищу интересного человека 😊",
+  "look_for": "M",
+  "dating_goals": "serious",
+  "search_age_from": 22,
+  "search_age_to": 40,
+  "height_min": 170,
+  "height_max": 170,
+  "random_profile": false,
+  "extra_photo_count": 0
+}

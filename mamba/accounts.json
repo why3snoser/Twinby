@@ -203,5 +203,42 @@
     },
     "telegram_verified": true,
     "preset": null
+  },
+  "1846827403": {
+    "profile_id": 1846827403,
+    "login": "mb1846827403",
+    "name": "Анна",
+    "gender": "F",
+    "email": "m7erisu3@catchmail.io",
+    "email_password": "",
+    "email_token": "m7erisu3@catchmail.io",
+    "auth_secret": "1846827403***$2y$10$/.tLjT/c4JAne.yoaNdpk.sZtwBbwyCRv1doADPlXwO3khdGYr9HS***1813970486***@mmb@",
+    "device_id": "ee028485-8711-411b-ba19-2f4c595f650f",
+    "csrf": "Sotzar9iK1gmohebvWB3h7niy07txSVT",
+    "proxy": "http://a4ae9fb5a637e03900d8__cr.ru;noasn.34665;anon.1:0576c43a0058b05c@74.81.81.81:10000",
+    "deeplink": "tg://resolve?domain=mambarubot&start=verify_ru_1846827403_2e04af765d5dac19e4e984ad8d370e9017434ee6fcf",
+    "registered_at": "2026-12-28T00:40:30.812398+00:00",
+    "cookies": {
+      "ipp_uid": "1798418483749/lhcBa2rjUeZDogZJ/Qq+2RGixcLLUruAvSHqRww==",
+      "ipp_key": "v1798418483749/757d9908cbd5f3/loeBzVVZVkHLKS+Lpe7Kp6pyA0O5oTxvkaPnZCNp+4nndtZIAmcBFvO2wILIGzNPRNwlrzOSNEIsoK/jCqrdyg==",
+      "mb_track_id": "19345551052",
+      "mb_track_source_id": "496071",
+      "mb_source_info": "organic",
+      "s_post": "Sotzar9iK1gmohebvWB3h7niy07txSVT",
+      "mmbUID": "1846827403",
+      "UID": "1846827403",
+      "mmbSECRET": "1846827403%2A%2A%2A%242y%2410%24%2F.tLjT%2Fc4JAne.yoaNdpk.sZtwBbwyCRv1doADPlXwO3khdGYr9HS%2A%2A%2A1813970486%2A%2A%2A%40mmb%40",
+      "SECRET": "1846827403%2A%2A%2A%242y%2410%24%2F.tLjT%2Fc4JAne.yoaNdpk.sZtwBbwyCRv1doADPlXwO3khdGYr9HS%2A%2A%2A1813970486%2A%2A%2A%40mmb%40",
+      "LEVEL": "Low",
+      "mmbTracker": "1798418486_dGlVeEM5WUhoUHBJNXp4eFZxcVBNUmI3bDFobW9RbEozQVFSaVc5SGFOcWRidWhRemNLaFVqTXd2REhpUVdQTlA4bFdwSEN1alRSSHFteUhsZ1NqbUhQU0lmbGQ3OVJHd3hQY04",
+      "mmbTrackerTarget": ".mamba.ru",
+      "LOGIN": "mb1846827403",
+      "start_with_auth_form": "1",
+      "registered_once": "1",
+      "mmbsid": "LirqJ7G0a09wSSxNrJAsjMzQwASebTdm_20261228034126_.mamba.ru",
+      "auth": "1846827403***$2y$10$/.tLjT/c4JAne.yoaNdpk.sZtwBbwyCRv1doADPlXwO3khdGYr9HS***1813970486***@mmb@",
+      "level": "Low"
+    },
+    "telegram_verified": true
   }
 }
