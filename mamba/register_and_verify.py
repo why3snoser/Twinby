@@ -20,7 +20,7 @@ import proxy_pool
 
 BASE = "https://www.mamba.ru"
 ACCOUNTS_FILE = Path(__file__).parent / "accounts.json"
-TG_SESSION = "lzt_session"   # без .session — Telethon допишет сам
+TG_SESSION = "283311987_telethon"   # без .session — Telethon допишет сам
 _lock = threading.Lock()
 
 MAMBA_CLIENT = '{"platform":"web","build":852}'
@@ -175,13 +175,16 @@ def register_only(use_proxy=True):
             "proxy": proxy,
             "deeplink": deeplink,
             "registered_at": datetime.now(timezone.utc).isoformat(),
+            # Полный cookie jar (включая mmbsid) — без него MambaAccount не сможет
+            # позже восстановить авторизованную сессию (см. mamba_actions.py).
+            "cookies": session.cookies.get_dict(),
         }
         return record, deeplink
     finally:
         session.close()
 
 
-async def send_deeplink_to_bot(deeplink: str):
+async def send_deeplink_to_bot(deeplink: str, tg_session: str | None = None):
     from telethon import TelegramClient
 
     m = re.search(r"start=([^&]+)", deeplink or "")
@@ -190,7 +193,7 @@ async def send_deeplink_to_bot(deeplink: str):
     token = m.group(1)
     print(f"[debug] token={token}")
 
-    client = TelegramClient(TG_SESSION, api_id=2040, api_hash="b18441a1ff607e10a989891a5462e627")
+    client = TelegramClient(tg_session or TG_SESSION, api_id=2040, api_hash="b18441a1ff607e10a989891a5462e627")
     await client.connect()
     try:
         if not await client.is_user_authorized():

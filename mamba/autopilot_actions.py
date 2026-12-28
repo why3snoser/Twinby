@@ -33,14 +33,26 @@ def _save_json(p, data):
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def human_sleep(mn, mx):
-    time.sleep(random.uniform(mn, mx))
+def _interruptible_sleep(seconds, stop_event=None):
+    if not stop_event:
+        time.sleep(seconds)
+        return
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if stop_event.is_set():
+            return
+        time.sleep(min(2.0, end - time.monotonic()))
+
+
+def human_sleep(mn, mx, stop_event=None):
+    _interruptible_sleep(random.uniform(mn, mx), stop_event)
 
 
 def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int = 45,
-                gender: str = "M", location: str | None = None):
+                gender: str = "M", location: str | None = None, stop_event=None):
     """location — строка "countryId_regionId_cityId_metroId"; если не задана, берём
-    текущую гео сессии (по IP/прокси) через get_location_current()."""
+    текущую гео сессии (по IP/прокси) через get_location_current(). stop_event —
+    threading.Event для досрочной остановки (например, из веб-интерфейса)."""
     print(f"\n=== аккаунт {acc['profile_id']} ({acc.get('name')}) ===")
     m = MambaAccount(acc)
     try:
@@ -59,6 +71,9 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
         empty_rounds = 0
 
         while likes_done < max_likes:
+            if stop_event and stop_event.is_set():
+                print("[!] остановлено пользователем")
+                break
             if not ENABLE_LIKES:
                 print("[!] лайки выключены")
                 break
@@ -68,7 +83,7 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
             if left is not None and left <= 0:
                 wait = min(limits.get("limitRenewalIn") or LIMIT_WAIT_CAP_SEC, LIMIT_WAIT_CAP_SEC)
                 print(f"[!] серверный лимит лайков исчерпан, жду {wait}с")
-                time.sleep(wait)
+                _interruptible_sleep(wait, stop_event)
                 continue
 
             candidates, offset_photo_id = m.get_rating_feed(
@@ -78,7 +93,7 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
             if not candidates:
                 empty_rounds += 1
                 print(f"[feed] пусто (попытка {empty_rounds}) · жду {EMPTY_FEED_WAIT_SEC}с")
-                time.sleep(EMPTY_FEED_WAIT_SEC)
+                _interruptible_sleep(EMPTY_FEED_WAIT_SEC, stop_event)
                 if empty_rounds >= 5:
                     print("[!] лента долго пуста — стоп")
                     break
@@ -88,6 +103,9 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
             for cand in candidates:
                 if likes_done >= max_likes:
                     print("[!] локальный лимит лайков")
+                    break
+                if stop_event and stop_event.is_set():
+                    print("[!] остановлено пользователем")
                     break
                 uid = cand["user_id"]
                 photo_id = cand["photo_id"]
@@ -103,10 +121,10 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
                 else:
                     print(f"[like] user={uid} photo={photo_id} — ошибка")
 
-                human_sleep(LIKE_DELAY_MIN, LIKE_DELAY_MAX)
+                human_sleep(LIKE_DELAY_MIN, LIKE_DELAY_MAX, stop_event)
 
                 if ENABLE_MESSAGES and ok:
-                    human_sleep(MSG_DELAY_MIN, MSG_DELAY_MAX)
+                    human_sleep(MSG_DELAY_MIN, MSG_DELAY_MAX, stop_event)
                     if m.check_match(uid):
                         if m.send_message(uid, MESSAGE_TEXT):
                             msgs_sent += 1

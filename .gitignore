@@ -1,1 +1,5 @@
 mamba/lzt_config.json
+mamba/*.session
+mamba/*.session-journal
+mamba/tg_sessions/
+mamba/tg_sessions_pool.json
