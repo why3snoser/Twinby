@@ -351,7 +351,7 @@ def api_geo_detect():
 
 # -------------------------------- настройки -----------------------------------------
 SETTINGS_DEFAULTS = {
-    "message_text": MESSAGE_TEXT,
+    "message_texts": [MESSAGE_TEXT],  # несколько шаблонов — при матче уйдёт случайный, {name} подставится
     "like_delay_min": LIKE_DELAY_MIN,
     "like_delay_max": LIKE_DELAY_MAX,
     "msg_delay_min": MSG_DELAY_MIN,
@@ -376,7 +376,10 @@ SETTINGS_DEFAULTS = {
 
 def _load_settings():
     out = dict(SETTINGS_DEFAULTS)
-    out.update({k: v for k, v in _load_json(SETTINGS_FILE, {}).items() if k in SETTINGS_DEFAULTS})
+    raw = _load_json(SETTINGS_FILE, {})
+    out.update({k: v for k, v in raw.items() if k in SETTINGS_DEFAULTS})
+    if "message_texts" not in raw and raw.get("message_text"):
+        out["message_texts"] = [raw["message_text"]]  # миграция со старого формата (1 текст)
     return out
 
 
@@ -536,7 +539,7 @@ def _run_like_job(job, acc, cfg, settings):
             acc, max_likes=cfg["max_likes"], age_from=cfg["age_from"], age_to=cfg["age_to"],
             gender=cfg["gender"], location=cfg["location"] or None, stop_event=job["stop_event"],
             reg_age_min_days=cfg["reg_age_min_days"], reg_age_max_days=cfg["reg_age_max_days"],
-            message_text=settings["message_text"],
+            message_texts=settings["message_texts"],
             like_delay=(settings["like_delay_min"], settings["like_delay_max"]),
             msg_delay=(settings["msg_delay_min"], settings["msg_delay_max"]),
             enable_likes=settings["enable_likes"], enable_messages=settings["enable_messages"],
@@ -905,8 +908,8 @@ PAGE = """
         <label class="toggle-row"><input type="checkbox" id="stEnableMessages"> сообщения при матче включены</label>
       </div>
       <div style="margin-top:10px">
-        <label>Текст сообщения при матче</label>
-        <textarea id="stMessageText"></textarea>
+        <label>Тексты сообщений при матче — по одному на строку, при матче уйдёт случайный. {name} подставит имя собеседника</label>
+        <textarea id="stMessageText" rows="4"></textarea>
       </div>
       <div class="row" style="margin-top:12px">
         <button onclick="saveSettings()">Сохранить настройки</button>
@@ -1248,7 +1251,7 @@ async function refreshSettings() {
   document.getElementById("stMsgMax").value = s.msg_delay_max;
   document.getElementById("stEnableLikes").checked = s.enable_likes;
   document.getElementById("stEnableMessages").checked = s.enable_messages;
-  document.getElementById("stMessageText").value = s.message_text;
+  document.getElementById("stMessageText").value = (s.message_texts || []).join("\\n");
   document.getElementById("stRegisterLocation").value = s.register_location;
   document.getElementById("stRegAgeMin").value = s.register_min_age;
   document.getElementById("stRegAgeMax").value = s.register_max_age;
@@ -1271,7 +1274,7 @@ async function saveSettings() {
     msg_delay_max: +document.getElementById("stMsgMax").value,
     enable_likes: document.getElementById("stEnableLikes").checked,
     enable_messages: document.getElementById("stEnableMessages").checked,
-    message_text: document.getElementById("stMessageText").value,
+    message_texts: document.getElementById("stMessageText").value.split("\\n").map(s => s.trim()).filter(Boolean),
     register_location: document.getElementById("stRegisterLocation").value.trim(),
     register_min_age: +document.getElementById("stRegAgeMin").value,
     register_max_age: +document.getElementById("stRegAgeMax").value,

@@ -51,7 +51,7 @@ def human_sleep(mn, mx, stop_event=None):
 def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int = 45,
                 gender: str = "M", location: str | None = None, stop_event=None,
                 reg_age_min_days: int = AGE_DAYS_MIN, reg_age_max_days: int = AGE_DAYS_MAX,
-                message_text: str = MESSAGE_TEXT, like_delay: tuple[float, float] = (LIKE_DELAY_MIN, LIKE_DELAY_MAX),
+                message_texts: list[str] | None = None, like_delay: tuple[float, float] = (LIKE_DELAY_MIN, LIKE_DELAY_MAX),
                 msg_delay: tuple[float, float] = (MSG_DELAY_MIN, MSG_DELAY_MAX),
                 enable_likes: bool = ENABLE_LIKES, enable_messages: bool = ENABLE_MESSAGES):
     """location — строка "countryId_regionId_cityId_metroId"; если не задана, берём
@@ -60,6 +60,7 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
     необязательные параметры — то, что задаётся пресетом в веб-панели; без них
     берутся дефолты из mamba_actions.py (как раньше для CLI-запуска через main())."""
     print(f"\n=== аккаунт {acc['profile_id']} ({acc.get('name')}) ===")
+    texts = [t for t in (message_texts or [MESSAGE_TEXT]) if t.strip()] or [MESSAGE_TEXT]
     m = MambaAccount(acc)
     try:
         if not location:
@@ -132,7 +133,8 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
                 if enable_messages and ok:
                     human_sleep(*msg_delay, stop_event)
                     if m.check_match(uid):
-                        if m.send_message(uid, message_text):
+                        text = random.choice(texts).replace("{name}", cand.get("name") or "")
+                        if m.send_message(uid, text):
                             msgs_sent += 1
                             print(f"[msg] {uid} — отправлено (матч)")
                         else:
