@@ -204,6 +204,11 @@ async def send_deeplink_to_bot(deeplink: str, tg_session: str | None = None):
         me = await client.get_me()
         print(f"[+] TG аккаунт: id={me.id} @{me.username}")
 
+        try:
+            await client.unblock("mambarubot")
+        except Exception:
+            pass
+
         await client.send_message("mambarubot", f"/start {token}")
         print("[debug] /start отправлен, ждём ответ…")
 
