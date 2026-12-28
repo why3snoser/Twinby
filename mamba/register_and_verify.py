@@ -23,6 +23,26 @@ ACCOUNTS_FILE = Path(__file__).parent / "accounts.json"
 TG_SESSION = "283311987_telethon"   # без .session — Telethon допишет сам
 _lock = threading.Lock()
 
+# api_id/api_hash по умолчанию (Telegram Desktop) — подходит не всем купленным сессиям:
+# некоторые привязаны к другим api_id (например официальному мобильному, api_id=4) и с
+# чужим api_id просто не авторизуются. Если рядом с сессией лежит "<session>.json" с
+# полями api_id/api_hash (как в выгрузках из маркетплейсов сессий) — берём их оттуда.
+DEFAULT_TG_API_ID = 2040
+DEFAULT_TG_API_HASH = "b18441a1ff607e10a989891a5462e627"
+
+
+def _tg_api_creds(tg_session: str) -> tuple[int, str]:
+    meta_path = Path(f"{tg_session}.json")
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            api_id, api_hash = meta.get("api_id"), meta.get("api_hash")
+            if api_id and api_hash:
+                return int(api_id), api_hash
+        except Exception:
+            pass
+    return DEFAULT_TG_API_ID, DEFAULT_TG_API_HASH
+
 MAMBA_CLIENT = '{"platform":"web","build":852}'
 MAMBA_FEATURES = (
     '{"features":"0001000A000C0025000F000300100018001F00200023002400270029'
@@ -195,7 +215,9 @@ async def send_deeplink_to_bot(deeplink: str, tg_session: str | None = None):
     token = m.group(1)
     print(f"[debug] token={token}")
 
-    client = TelegramClient(tg_session or TG_SESSION, api_id=2040, api_hash="b18441a1ff607e10a989891a5462e627")
+    session_name = tg_session or TG_SESSION
+    api_id, api_hash = _tg_api_creds(session_name)
+    client = TelegramClient(session_name, api_id=api_id, api_hash=api_hash)
     await client.connect()
     try:
         if not await client.is_user_authorized():

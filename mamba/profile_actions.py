@@ -153,11 +153,14 @@ def fill_profile(acc: dict, *, about_me: str = ABOUT_ME, look_for: str = LOOK_FO
         ok &= post("/api/dating-profile/changeDatingGoals", {"datingGoals": goals})
         ok &= post("/api/dating-profile/changeLookForAgeRange",
                    {"lookForAgeRange": {"from": age_from, "to": age_to}})
-        ok &= post("/api/dating-profile/changeHeight", {"height": height})
-        ok &= post("/api/dating-profile/changeWeight", {"weight": weight})
-        ok &= post("/api/dating-profile/changeEducation", {"education": education})
-        ok &= post("/api/dating-profile/changeSmokingAttitude", {"smokingAttitude": smoking})
-        ok &= post("/api/dating-profile/changeAlcoholAttitude", {"alcoholAttitude": alcohol})
+        # Имена полей тела НЕ совпадают с именем в пути (сверено живыми запросами:
+        # голый "height"/"weight"/"education"/"smokingAttitude"/"alcoholAttitude" даёт
+        # 400 invalid_input, а "{}" — 204, т.е. сервер молча игнорирует неизвестные поля).
+        ok &= post("/api/dating-profile/changeHeight", {"heightCm": height})
+        ok &= post("/api/dating-profile/changeWeight", {"weightKg": weight})
+        ok &= post("/api/dating-profile/changeEducation", {"educationLevel": education})
+        ok &= post("/api/dating-profile/changeSmokingAttitude", {"smokingAttitudeLevel": smoking})
+        ok &= post("/api/dating-profile/changeAlcoholAttitude", {"alcoholAttitudeLevel": alcohol})
         print(f"[profile] онбординг {'OK' if ok else 'частично'}")
 
         main_photo, extra_accepted = upload_photos(m, extra_photo_count)

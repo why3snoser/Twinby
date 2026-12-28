@@ -122,6 +122,11 @@ def api_sessions_upload():
         saved = []
         for f in files:
             name = Path(f.filename).name
+            # .json рядом с .session (например из выгрузки маркетплейса сессий) — там
+            # может лежать "родной" api_id/api_hash этого аккаунта; see register_and_verify._tg_api_creds.
+            if name.endswith(".json"):
+                f.save(SESSIONS_DIR / name)
+                continue
             if not name.endswith(".session"):
                 continue
             f.save(SESSIONS_DIR / name)
@@ -698,7 +703,7 @@ PAGE = """
     <div class="card">
       <h2>Telegram-сессии</h2>
       <div class="drop" id="drop">Перетащи .session файлы сюда, или нажми, чтобы выбрать</div>
-      <input type="file" id="fileInput" multiple accept=".session" style="display:none">
+      <input type="file" id="fileInput" multiple accept=".session,.json" style="display:none">
       <div id="sessionsList" class="muted" style="margin-top:10px; font-size:12px;"></div>
     </div>
 
