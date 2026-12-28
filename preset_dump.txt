@@ -1,0 +1,2 @@
+preset count: 1
+Рыбак -> {"like_ignore_messaged_until": 0}

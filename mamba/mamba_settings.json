@@ -11,6 +11,7 @@
   "enable_likes": true,
   "enable_messages": true,
   "register_location": "",
+  "cities": [],
   "register_min_age": 20,
   "register_max_age": 30,
   "about_me": "Люблю музыку, прогулки и хорошие разговоры. Ищу интересного человека 😊",

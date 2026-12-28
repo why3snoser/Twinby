@@ -9371,7 +9371,7 @@ def _redo_onboarding_worker(label: str, job: dict) -> None:
             job["running"] = False
 
 
-def _redo_job_payload(job: dict | None) -> dict:
+def _redo_job_payload(job: dict | None, label: str = "") -> dict:
     """Снимок задачи. Вызывать только под REDO_JOBS_LOCK, если job не None."""
     if not job:
         return {"ok": True, "running": False, "log": [], "onboarded": False, "error": "",
@@ -9399,7 +9399,7 @@ def api_accounts_redo_onboarding():
         if not label:
             return jsonify(ok=False, error="Укажи аккаунт."), 400
         with REDO_JOBS_LOCK:
-            return jsonify(_redo_job_payload(REDO_JOBS.get(label)))
+            return jsonify(_redo_job_payload(REDO_JOBS.get(label), label))
 
     data = request.get_json(silent=True) or {}
     label = data.get("label") if isinstance(data, dict) else None
