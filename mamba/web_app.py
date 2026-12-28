@@ -6,12 +6,14 @@
 по умолчанию слушает http://127.0.0.1:5050 (порт можно сменить переменной PORT).
 """
 import asyncio
+import io
 import json
 import os
 import sys
 import threading
 import time
 import uuid
+import zipfile
 from pathlib import Path
 
 from flask import Flask, jsonify, render_template_string, request, send_from_directory
@@ -112,6 +114,21 @@ def _release_session(fname, profile_id=None, ok=None):
             _save_pool(pool)
 
 
+def _store_session_file(name: str, data: bytes, pool: dict, saved: list):
+    """Сохранить один .session/.json (имя уже без пути — защита от zip-slip) и,
+    если это .session, зарегистрировать в пуле. Общая логика для одиночной
+    загрузки файлов и для распаковки .zip-архива (как sessions.zip)."""
+    name = Path(name).name
+    if name.endswith(".json"):
+        (SESSIONS_DIR / name).write_bytes(data)
+        return
+    if not name.endswith(".session"):
+        return
+    (SESSIONS_DIR / name).write_bytes(data)
+    pool.setdefault(name, {"used": False})
+    saved.append(name)
+
+
 @app.route("/api/sessions/upload", methods=["POST"])
 def api_sessions_upload():
     files = request.files.getlist("files")
@@ -122,16 +139,19 @@ def api_sessions_upload():
         saved = []
         for f in files:
             name = Path(f.filename).name
-            # .json рядом с .session (например из выгрузки маркетплейса сессий) — там
-            # может лежать "родной" api_id/api_hash этого аккаунта; see register_and_verify._tg_api_creds.
-            if name.endswith(".json"):
-                f.save(SESSIONS_DIR / name)
+            if name.lower().endswith(".zip"):
+                # архив вроде sessions.zip — распаковываем .session/.json прямо из него,
+                # без ручной распаковки на диске перед загрузкой.
+                try:
+                    with zipfile.ZipFile(io.BytesIO(f.read())) as zf:
+                        for info in zf.infolist():
+                            if info.is_dir():
+                                continue
+                            _store_session_file(info.filename, zf.read(info), pool, saved)
+                except zipfile.BadZipFile:
+                    return jsonify(ok=False, error=f"{name}: повреждённый .zip")
                 continue
-            if not name.endswith(".session"):
-                continue
-            f.save(SESSIONS_DIR / name)
-            pool.setdefault(name, {"used": False})
-            saved.append(name)
+            _store_session_file(name, f.read(), pool, saved)
         _save_pool(pool)
     return jsonify(ok=True, saved=saved)
 
@@ -171,7 +191,7 @@ def _save_presets(data):
 
 def _preset_with_defaults(cfg: dict) -> dict:
     out = dict(PRESET_DEFAULTS)
-    out.update({k: v for k, v in (cfg or {}).items() if k in PRESET_DEFAULTS})
+    out.update({k: v for k, v in (cfg or {}).items() if k in PRESET_DEFAULTS and v not in (None, "")})
     return out
 
 
@@ -686,254 +706,352 @@ def api_account_location(pid):
 
 
 # ------------------------------------- страница -----------------------------------------
+# Оформление 1:1 позаимствовано у панели Twinby (app.py: PAGE_LAYOUT) — тот же
+# twinby-theme.css (шрифты Onest/Unbounded, переменные --site-*), та же структура
+# шапки/вкладок/карточек/кнопок. Сами же данные и JS-логика — свои, Mamba-шные:
+# никаких VK-токенов/траффик-пресетов и прочего, чего у Mamba нет.
 PAGE = """
 <!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#05060a">
 <title>Mamba — панель</title>
+<link rel="stylesheet" href="/static/twinby-theme.css">
+<script>
+try {
+  if (localStorage.getItem('mamba-theme') === 'light') {
+    document.documentElement.dataset.theme = 'light';
+    document.querySelector('meta[name="theme-color"]').content = '#f5efe2';
+  }
+} catch {}
+</script>
 <style>
-  :root {
-    color-scheme: dark;
-    --bg: #0c0c10; --surface: #121217; --field: #16161c; --line: #27272f;
-    --ink: #f1ece0; --muted: #9b968b; --accent: #a6ceba; --danger: #ffacac; --warn: #eccd8d;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; background: var(--bg); color: var(--ink);
-    font: 14px/1.5 -apple-system, "Segoe UI", sans-serif; padding: 24px;
-  }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  h2 { font-size: 15px; margin: 0 0 12px; color: var(--muted); font-weight: 600; }
-  .sub { color: var(--muted); margin-bottom: 20px; }
-  .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--line); margin-bottom: 20px; }
-  .tab {
-    padding: 9px 16px; cursor: pointer; color: var(--muted); font-size: 13px; font-weight: 600;
-    border-bottom: 2px solid transparent; user-select: none;
-  }
-  .tab.active { color: var(--ink); border-bottom-color: var(--accent); }
-  .view { display: none; }
-  .view.active { display: block; }
-  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 24px; }
-  .stat { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
-  .stat .n { font-size: 24px; font-weight: 700; }
-  .stat .l { color: var(--muted); font-size: 12px; }
-  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 18px; }
-  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-  input[type=text], input[type=number], select, textarea {
-    background: var(--field); border: 1px solid var(--line); color: var(--ink);
-    border-radius: 7px; padding: 7px 10px; font-size: 13px; font-family: inherit;
-  }
-  input[type=number] { width: 70px; }
-  input[type=text] { width: 180px; }
-  label { color: var(--muted); font-size: 12px; margin-right: 4px; }
-  button {
-    background: var(--ink); color: #15151a; border: none; border-radius: 7px;
-    padding: 7px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
-  }
-  button.secondary { background: var(--field); color: var(--ink); border: 1px solid var(--line); }
-  button.danger { background: var(--danger); color: #3a0d0d; }
-  button:disabled { opacity: .45; cursor: default; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); }
-  th { color: var(--muted); font-weight: 500; font-size: 12px; }
-  .badge { padding: 2px 8px; border-radius: 20px; font-size: 11px; font-weight: 600; }
-  .badge.ok { background: rgba(166,206,186,.18); color: var(--accent); }
-  .badge.no { background: rgba(255,172,172,.15); color: var(--danger); }
-  .badge.run { background: rgba(236,205,141,.18); color: var(--warn); }
-  .log {
-    background: #08080a; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
-    font: 12px/1.5 "SF Mono", Consolas, monospace; max-height: 260px; overflow-y: auto;
-    white-space: pre-wrap; margin-top: 10px; color: #c9c4b6;
-  }
-  .drop {
-    border: 1px dashed var(--line); border-radius: 8px; padding: 16px; text-align: center;
-    color: var(--muted); cursor: pointer; font-size: 13px;
-  }
-  .drop.over { border-color: var(--accent); color: var(--accent); }
-  .muted { color: var(--muted); }
-  .preset-card { border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 12px; background: var(--field); }
-  .preset-card .name { font-weight: 700; margin-bottom: 8px; }
-  .fieldset { display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-end; }
-  .fieldset .f { display: flex; flex-direction: column; gap: 3px; }
-  .fieldset .f label { margin: 0; }
-  textarea { width: 100%; min-height: 60px; resize: vertical; }
-  .toggle-row { display: flex; align-items: center; gap: 8px; }
+:root {
+  color-scheme: dark;
+  --toolbar: rgba(5, 6, 10, .86);
+  --toolbar-fade: rgba(5, 6, 10, .2);
+  --dock: #0c0c10;
+  --dock-glass: rgba(8, 9, 14, .95);
+  --surface: rgba(12, 12, 16, .84);
+  --field: #101014;
+  --hover: #242328;
+  --ink: var(--site-cream);
+  --muted: var(--site-muted);
+  --quiet: #a9a296;
+  --line: var(--site-line);
+  --rim: var(--site-rim);
+  --active: rgba(245, 239, 226, .12);
+  --button-fill: var(--site-cream);
+  --button-ink: var(--site-ink);
+  --danger: #ffacac;
+  --warn: #eccd8d;
+  --success: #a6ceba;
+  font-family: var(--site-text);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --toolbar: rgba(245, 239, 226, .96);
+  --toolbar-fade: rgba(245, 239, 226, .9);
+  --dock: #f5efe2;
+  --dock-glass: rgba(245, 239, 226, .96);
+  --surface: #fffcf6;
+  --field: #f8f3e9;
+  --hover: #ede6d8;
+  --ink: var(--site-ink);
+  --muted: #4c473e;
+  --quiet: #5e574c;
+  --line: rgba(18, 18, 16, .16);
+  --rim: rgba(18, 18, 16, .28);
+  --active: rgba(18, 18, 16, .08);
+  --button-fill: var(--site-ink);
+  --button-ink: var(--site-cream);
+  --danger: #a02d35;
+  --warn: #785816;
+  --success: #306445;
+}
+* { box-sizing: border-box; }
+html { min-height: 100%; background: var(--site-night); }
+body { margin: 0; min-height: 100vh; color: var(--ink); font-size: 15px; font-weight: 500; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+button, input, select, textarea { font: inherit; }
+button, select, input[type="checkbox"] { cursor: pointer; }
+.skip-link { position: fixed; top: 8px; left: 12px; z-index: 60; padding: 8px 14px; border-radius: 12px; background: var(--surface); transform: translateY(-160%); }
+.skip-link:focus { transform: none; }
+.site-backdrop { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none;
+  background: radial-gradient(120% 60% at 50% 62%, #241a36 0%, #120f1f 38%, transparent 70%), linear-gradient(#030408 0%, #0b0a14 55%, var(--site-night) 100%); }
+:root[data-theme="light"] .site-backdrop { background: var(--site-cream); }
+.app-shell { display: flex; flex-direction: column; min-height: 100vh; }
+.app-sidebar { position: sticky; top: 0; z-index: 30; border-bottom: 1px solid var(--line); background: var(--toolbar); }
+.sidebar-inner { display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr); gap: 14px; align-items: center; min-height: 76px; padding: 0 clamp(16px,3vw,44px); }
+.brand { display: flex; align-items: center; gap: 10px; color: var(--ink); white-space: nowrap; font-family: var(--site-display); font-size: 14px; font-weight: 800; letter-spacing: -.035em; }
+.brand-mark { display: grid; flex: 0 0 auto; place-items: center; width: 36px; height: 36px; border: 1px solid var(--rim); border-radius: 50%; font-size: 15px; font-weight: 900; }
+.tabs { display: flex; align-items: center; gap: clamp(5px,1.1vw,16px); }
+.tabs a { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 44px; padding: 8px 15px; border: 1px solid transparent; border-radius: 999px; background: transparent; color: var(--muted); font-size: 13px; font-weight: 650; text-decoration: none; letter-spacing: .09em; text-transform: uppercase; transition: background .25s, color .25s; cursor: pointer; }
+.tabs a[aria-current="page"] { background: var(--button-fill); color: var(--button-ink); }
+.theme-toggle { justify-self: end; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 15px; border: 1px solid var(--rim); border-radius: 999px; background: transparent; color: var(--muted); font-size: 13px; font-weight: 650; white-space: nowrap; }
+.nav-icon, .theme-icon { position: relative; display: inline-block; flex: 0 0 20px; width: 20px; height: 20px; }
+.nav-icon::before, .nav-icon::after { content: ""; position: absolute; box-sizing: border-box; }
+.icon-accounts::before { top: 1px; left: 6px; width: 8px; height: 8px; border: 1.7px solid currentColor; border-radius: 50%; }
+.icon-accounts::after { bottom: 1px; left: 2px; width: 16px; height: 8px; border: 1.7px solid currentColor; border-radius: 8px 8px 3px 3px; }
+.icon-settings { background: linear-gradient(currentColor,currentColor) center 5px/17px 1.6px no-repeat, linear-gradient(currentColor,currentColor) center 14px/17px 1.6px no-repeat; }
+.icon-settings::before, .icon-settings::after { width: 3.5px; height: 7px; border-radius: 2px; background: currentColor; }
+.icon-settings::before { top: 2.5px; left: 5px; }
+.icon-settings::after { top: 11.5px; right: 5px; }
+.icon-presets::before { top: 2px; left: 2px; width: 6.5px; height: 6.5px; border-radius: 1.8px; background: currentColor; box-shadow: 9px 0, 0 9px, 9px 9px; }
+.theme-icon::before { content: ""; position: absolute; inset: 2px; border: 1.6px solid currentColor; border-radius: 50%; background: linear-gradient(90deg, currentColor 50%, transparent 50%); }
+.app-content { flex: 1; display: flex; flex-direction: column; min-width: 0; padding: 0 clamp(16px,3vw,44px) 60px; }
+.page-inner { flex: 1; display: flex; flex-direction: column; width: 100%; max-width: 1400px; margin-inline: auto; }
+.page-heading { display: grid; place-items: center start; min-height: clamp(70px,10svh,110px); padding: clamp(12px,2vh,20px) 0; }
+.page-heading h1 { margin: 0; font-size: clamp(26px,2.6vw,38px); font-family: var(--site-display); font-weight: 900; letter-spacing: -.045em; color: var(--ink); }
+.page-body { flex: 1; border-top: 1px solid var(--line); padding-top: 18px; }
+.view[hidden] { display: none; }
+h2, h3 { margin: 24px 0 10px; font-weight: 800; letter-spacing: -.03em; color: var(--ink); }
+h3 { font-size: 19px; }
+p { margin: 10px 0; }
+.hint { color: var(--muted); font-size: 13px; line-height: 1.55; }
+.hint.first { max-width: 78ch; margin: 0 0 22px; font-size: 14px; }
+fieldset, .form-panel, .acct-card { min-width: 0; border: 1px solid var(--line); border-radius: var(--site-radius); background: var(--surface); }
+fieldset { margin: 20px 0; padding: 12px 22px 22px; }
+legend { max-width: 100%; padding: 0 6px; font-size: 16px; font-weight: 800; letter-spacing: -.02em; color: var(--ink); }
+.form-panel { display: grid; grid-template-columns: minmax(0,1fr) minmax(95px,170px) auto; align-items: end; gap: 14px; padding: 20px; }
+.form-panel.wide { grid-template-columns: repeat(auto-fit, minmax(140px,1fr)) auto; }
+label.l { display: block; margin-top: 15px; color: var(--muted); font-size: 13px; font-weight: 550; }
+input[type="text"], input[type="number"], input[type="file"], select, textarea {
+  display: block; width: 100%; min-width: 0; min-height: 44px; margin-top: 6px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 11px; background: var(--field); color: var(--ink); font-size: 15px; line-height: 1.4;
+}
+textarea { min-height: 76px; resize: vertical; }
+input::placeholder, textarea::placeholder { color: var(--quiet); opacity: 1; }
+input[type="file"] { padding: 6px; color: var(--muted); }
+input[type="checkbox"] { accent-color: var(--ink); width: 18px; height: 18px; }
+button.go { display: inline-flex; justify-content: center; align-items: center; min-height: 44px; padding: 8px 16px; margin-top: 14px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--button-fill); color: var(--button-ink); font-size: 14px; font-weight: 650; cursor: pointer; transition: filter .2s, translate .2s; }
+button.go.alt { background: var(--field); color: var(--ink); }
+button.go.danger { background: var(--field); color: var(--danger); }
+button.go.small { min-height: 36px; margin-top: 0; padding: 7px 12px; font-size: 13px; }
+button.go:disabled { opacity: .5; cursor: default; }
+button.go:not(:disabled):hover { filter: brightness(1.08); }
+.row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 8px; }
+.row.end { align-items: end; }
+.grid-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px,1fr)); gap: 12px; margin-bottom: 10px; }
+.stat-tile { border: 1px solid var(--line); border-radius: var(--site-radius); background: var(--surface); padding: 14px 16px; }
+.stat-tile .n { font-size: 24px; font-weight: 800; color: var(--ink); }
+.stat-tile .l { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.acct-card { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin: 9px 0; padding: 16px 18px; }
+.acct-card > .info { min-width: 0; flex: 1 1 220px; }
+.account-title { font-weight: 650; color: var(--ink); }
+.account-number { color: var(--muted); font-variant-numeric: tabular-nums; margin-left: 6px; }
+.account-summary, .account-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.account-summary { margin-top: 8px; color: var(--muted); font-size: 13px; }
+.account-status { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 99px; background: var(--field); }
+.account-status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.account-status[data-state="ok"] { color: var(--success); }
+.account-status[data-state="no"] { color: var(--muted); }
+.account-status[data-state="run"] { color: var(--warn); }
+select.preset-select { min-width: 160px; }
+pre { max-height: 300px; padding: 14px; overflow: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--field); color: var(--ink); font: 13px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 10px; }
+.drop { border: 1px dashed var(--line); border-radius: var(--site-radius); padding: 16px; text-align: center; color: var(--muted); cursor: pointer; font-size: 13px; transition: border-color .2s, color .2s; }
+.drop.over { border-color: var(--ink); color: var(--ink); }
+.photo-thumb { position: relative; }
+.photo-thumb img { width: 84px; height: 84px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); }
+.photo-thumb button { position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; padding: 0; border-radius: 50%; font-size: 11px; line-height: 1; }
+.preset-card { margin: 16px 0; }
+.preset-card .pc-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 4px; }
+.preset-card .pc-name { font-size: 17px; font-weight: 800; color: var(--ink); }
+.preset-stats { display: flex; flex-wrap: wrap; gap: 14px; margin: 4px 0 2px; font-size: 12px; color: var(--muted); }
+.preset-stats b { color: var(--ink); }
+@media (max-width: 760px) {
+  .sidebar-inner { grid-template-columns: minmax(0,1fr) auto; min-height: 62px; }
+  .brand { font-size: 13px; }
+  .theme-toggle .theme-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .tabs { position: fixed; z-index: 20; right: 12px; bottom: 10px; left: 12px; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 2px; max-width: 396px; margin: 0 auto; padding: 5px; border: 1px solid var(--rim); border-radius: 999px; background: var(--dock); box-shadow: 0 8px 30px rgba(0,0,0,.5); }
+  .tabs a { flex-direction: column; justify-content: center; gap: 4px; min-height: 49px; padding: 4px; font-size: 11px; letter-spacing: 0; text-transform: none; }
+  .form-panel { grid-template-columns: minmax(0,1fr); }
+}
 </style>
 </head>
 <body>
-  <h1>Mamba — панель управления</h1>
-  <div class="sub">Регистрация аккаунтов, Telegram-верификация, лайкинг и статистика</div>
-
-  <div class="tabs">
-    <div class="tab active" data-view="accounts">Аккаунты</div>
-    <div class="tab" data-view="presets">Пресеты</div>
-    <div class="tab" data-view="settings">Настройки</div>
-  </div>
-
-  <!-- ===================== АККАУНТЫ ===================== -->
-  <div class="view active" id="view-accounts">
-    <div class="grid" id="stats">
-      <div class="stat"><div class="n" id="stAccounts">—</div><div class="l">аккаунтов</div></div>
-      <div class="stat"><div class="n" id="stVerified">—</div><div class="l">verified</div></div>
-      <div class="stat"><div class="n" id="stLikes">—</div><div class="l">лайков всего</div></div>
-      <div class="stat"><div class="n" id="stFreeSessions">—</div><div class="l">свободных TG-сессий</div></div>
+<div class="site-backdrop" aria-hidden="true"></div>
+<a class="skip-link" href="#content">К содержимому</a>
+<div class="app-shell">
+  <header class="app-sidebar">
+    <div class="sidebar-inner">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">M</span><span class="brand-name">Mamba <span>Tool</span></span></div>
+      <nav class="tabs" aria-label="Основная навигация">
+        <a href="#" data-view="accounts" aria-current="page"><span class="nav-icon icon-accounts" aria-hidden="true"></span><span>Аккаунты</span></a>
+        <a href="#" data-view="presets"><span class="nav-icon icon-presets" aria-hidden="true"></span><span>Пресеты</span></a>
+        <a href="#" data-view="settings"><span class="nav-icon icon-settings" aria-hidden="true"></span><span>Настройки</span></a>
+      </nav>
+      <button class="theme-toggle" id="themeToggle" type="button" aria-label="Включить светлую тему">
+        <span class="theme-icon" aria-hidden="true"></span><span class="theme-label">Светлая тема</span>
+      </button>
     </div>
+  </header>
+  <main class="app-content" id="content" tabindex="-1">
+    <div class="page-inner">
+      <header class="page-heading"><h1 id="pageTitle">Аккаунты</h1></header>
+      <div class="page-body">
 
-    <div class="card">
-      <h2>Аккаунты</h2>
-      <table>
-        <thead><tr><th>ID</th><th>Имя</th><th>Пресет</th><th>Verified</th><th>Лайков</th><th></th></tr></thead>
-        <tbody id="accRows"></tbody>
-      </table>
-      <div class="log" id="likeLog" style="display:none"></div>
+        <!-- ===================== АККАУНТЫ ===================== -->
+        <div class="view" id="view-accounts">
+          <div class="grid-stats">
+            <div class="stat-tile"><div class="n" id="stAccounts">—</div><div class="l">аккаунтов</div></div>
+            <div class="stat-tile"><div class="n" id="stVerified">—</div><div class="l">verified</div></div>
+            <div class="stat-tile"><div class="n" id="stLikes">—</div><div class="l">лайков всего</div></div>
+            <div class="stat-tile"><div class="n" id="stFreeSessions">—</div><div class="l">свободных TG-сессий</div></div>
+          </div>
+          <div id="accRows"></div>
+          <pre id="likeLog" style="display:none"></pre>
+        </div>
+
+        <!-- ===================== ПРЕСЕТЫ ===================== -->
+        <div class="view" id="view-presets" hidden>
+          <p class="hint first">Пресет — фильтр кандидатов для лайкинга (возраст, пол, город, дата регистрации анкеты) плюс
+            лимит лайков за прогон. Регистрация анкет под пресет настраивается на вкладке «Настройки» — профиль анкеты
+            общий для всех пресетов, пресет лишь определяет, кого лайкать.</p>
+          <fieldset>
+            <legend>Новый пресет</legend>
+            <div class="form-panel wide">
+              <div><label class="l" for="npName">Имя пресета</label><input type="text" id="npName" placeholder="например: msk-m-18-30"></div>
+              <div><label class="l" for="npGender">Лайкать</label>
+                <select id="npGender"><option value="M">мужчин</option><option value="F">женщин</option></select></div>
+              <div><label class="l" for="npAgeFrom">Возраст от</label><input type="number" id="npAgeFrom" placeholder="18"></div>
+              <div><label class="l" for="npAgeTo">До</label><input type="number" id="npAgeTo" placeholder="45"></div>
+              <div><label class="l" for="npRegMin">Регистрация не младше, дней (0 = выкл)</label><input type="number" id="npRegMin" placeholder="0"></div>
+              <div><label class="l" for="npRegMax">Не старше, дней</label><input type="number" id="npRegMax" placeholder="40"></div>
+              <div><label class="l" for="npMax">Лимит лайков за прогон</label><input type="number" id="npMax" placeholder="50"></div>
+              <div><label class="l" for="npLocation">Город (гео, пусто = авто по прокси)</label>
+                <div class="row"><input type="text" id="npLocation" placeholder="авто по прокси" style="flex:1">
+                <button class="go alt small" onclick="detectGeo('npLocation')">Определить</button></div></div>
+              <button class="go" onclick="createPreset()">Создать пресет</button>
+            </div>
+            <p class="hint" id="presetHint"></p>
+          </fieldset>
+          <div id="presetList"></div>
+        </div>
+
+        <!-- ===================== НАСТРОЙКИ ===================== -->
+        <div class="view" id="view-settings" hidden>
+          <fieldset>
+            <legend>Telegram-сессии</legend>
+            <p class="hint">Можно загрузить россыпью .session(+.json) файлы или сразу .zip-архивом (как sessions.zip) — архив распаковывается автоматически.</p>
+            <div class="drop" id="drop">Перетащи .session/.zip сюда, или нажми, чтобы выбрать</div>
+            <input type="file" id="fileInput" multiple accept=".session,.json,.zip" style="display:none">
+            <div id="sessionsList" class="hint" style="margin-top:10px"></div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Прокси</legend>
+            <p class="hint">в пуле: <span id="proxyCount">—</span>. Формат построчно: ip:port:user:pass (как в Twinby)</p>
+            <textarea id="proxyBulk" placeholder="74.81.81.81:10000:user:pass"></textarea>
+            <div class="row">
+              <button class="go alt" onclick="addProxies()">Добавить</button>
+              <button class="go danger" onclick="clearProxies()">Очистить пул</button>
+              <span class="hint" id="proxyHint"></span>
+            </div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Город для регистрации анкет</legend>
+            <p class="hint">пусто = гео определяется автоматически по IP прокси</p>
+            <div class="row">
+              <input type="text" id="stRegisterLocation" placeholder="авто по прокси" style="flex:1;min-width:200px">
+              <button class="go alt small" onclick="detectGeo('stRegisterLocation')">Определить</button>
+            </div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Профиль новой анкеты</legend>
+            <div class="form-panel wide" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr))">
+              <div><label class="l">Возраст анкеты от</label><input type="number" id="stRegAgeMin" placeholder="20"></div>
+              <div><label class="l">До</label><input type="number" id="stRegAgeMax" placeholder="30"></div>
+              <div><label class="l">Рост, см от</label><input type="number" id="stHeightMin" placeholder="165"></div>
+              <div><label class="l">До</label><input type="number" id="stHeightMax" placeholder="175"></div>
+              <div><label class="l">Кого ищет</label>
+                <select id="stLookFor"><option value="M">мужчин</option><option value="F">женщин</option><option value="All">всех</option></select></div>
+              <div><label class="l">Цель знакомства</label>
+                <select id="stDatingGoals"><option value="serious">серьёзные отношения</option><option value="dating">свидания</option><option value="chat">общение</option></select></div>
+              <div><label class="l">Возраст "кого ищет" от</label><input type="number" id="stSearchAgeFrom" placeholder="18"></div>
+              <div><label class="l">До</label><input type="number" id="stSearchAgeTo" placeholder="40"></div>
+              <div><label class="l">Доп. фото в анкету, шт</label><input type="number" id="stExtraPhotoCount" min="0" max="6" placeholder="0"></div>
+            </div>
+            <label class="l" for="stAboutMe">Текст «о себе»</label>
+            <textarea id="stAboutMe" placeholder="О себе..."></textarea>
+            <div class="row"><label class="row" style="gap:8px"><input type="checkbox" id="stRandomProfile"> Случайные курение и алкоголь для каждой анкеты</label></div>
+            <p class="hint">Пока подтверждено трафиком Mamba только для курения/алкоголя — в отличие от Twinby, подтверждённых
+              полей религии/языков/детей/интересов у Mamba нет, поэтому их тут нет.</p>
+          </fieldset>
+
+          <fieldset>
+            <legend>Пул основных фото</legend>
+            <p class="hint">1 случайное фото отсюда ставится как главное у каждой новой анкеты</p>
+            <div class="drop" id="dropMain">Перетащи фото сюда, или нажми, чтобы выбрать</div>
+            <input type="file" id="fileInputMain" multiple accept="image/*" style="display:none">
+            <div id="poolMain" class="row"></div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Пул доп. фото</legend>
+            <p class="hint">доп. фото (природа и т.п.) — сколько штук ставить, см. «доп. фото в анкету» выше</p>
+            <div class="drop" id="dropExtra">Перетащи фото сюда, или нажми, чтобы выбрать</div>
+            <input type="file" id="fileInputExtra" multiple accept="image/*" style="display:none">
+            <div id="poolExtra" class="row"></div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Общие настройки лайкинга/сообщений</legend>
+            <div class="form-panel wide" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr))">
+              <div><label class="l">Задержка между лайками, сек от</label><input type="number" id="stLikeMin" placeholder="8"></div>
+              <div><label class="l">До</label><input type="number" id="stLikeMax" placeholder="25"></div>
+              <div><label class="l">Задержка перед сообщением, сек от</label><input type="number" id="stMsgMin" placeholder="12"></div>
+              <div><label class="l">До</label><input type="number" id="stMsgMax" placeholder="40"></div>
+            </div>
+            <div class="row">
+              <label class="row" style="gap:8px"><input type="checkbox" id="stEnableLikes"> лайки включены</label>
+              <label class="row" style="gap:8px"><input type="checkbox" id="stEnableMessages"> сообщения при матче включены</label>
+            </div>
+            <label class="l" for="stMessageText">Тексты сообщений при матче — по одному на строку, при матче уйдёт случайный. {name} подставит имя собеседника</label>
+            <textarea id="stMessageText" rows="4" placeholder="Привет! Как дела?&#10;Привет, {name}! Что интересного?"></textarea>
+            <div class="row"><button class="go" onclick="saveSettings()">Сохранить настройки</button><span class="hint" id="settingsHint"></span></div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Регистрация аккаунта</legend>
+            <div class="row end">
+              <div><label class="l" for="regPreset">Пресет</label><select id="regPreset" class="preset-select"><option value="">без пресета</option></select></div>
+              <button class="go" id="btnRegister" onclick="startRegister()">Зарегистрировать аккаунт</button>
+              <span class="hint" id="regHint"></span>
+            </div>
+            <pre id="regLog" style="display:none"></pre>
+          </fieldset>
+        </div>
+
+      </div>
     </div>
-  </div>
-
-  <!-- ===================== ПРЕСЕТЫ ===================== -->
-  <div class="view" id="view-presets">
-    <div class="card">
-      <h2>Новый пресет</h2>
-      <div class="fieldset">
-        <div class="f"><label>имя</label><input type="text" id="npName" placeholder="например: msk-m-18-30"></div>
-        <div class="f"><label>лайкать</label>
-          <select id="npGender"><option value="M">мужчин</option><option value="F">женщин</option></select></div>
-        <div class="f"><label>возраст от</label><input type="number" id="npAgeFrom" value="18"></div>
-        <div class="f"><label>до</label><input type="number" id="npAgeTo" value="45"></div>
-        <div class="f"><label>регистрация не младше (дней)</label><input type="number" id="npRegMin" value="0"></div>
-        <div class="f"><label>не старше (дней)</label><input type="number" id="npRegMax" value="40"></div>
-        <div class="f"><label>лимит лайков за прогон</label><input type="number" id="npMax" value="50"></div>
-        <div class="f"><label>город (гео, пусто = авто по прокси)</label>
-          <div class="row"><input type="text" id="npLocation" placeholder="3159_4312_4400_0">
-          <button class="secondary" onclick="detectGeo('npLocation')">Определить</button></div></div>
-      </div>
-      <div class="row" style="margin-top:12px">
-        <button onclick="createPreset()">Создать пресет</button>
-        <span class="muted" id="presetHint"></span>
-      </div>
-    </div>
-
-    <div id="presetList"></div>
-  </div>
-
-  <style>
-    .preset-stats { display: flex; gap: 16px; margin: 6px 0 12px; font-size: 12px; color: var(--muted); }
-    .preset-stats b { color: var(--ink); }
-  </style>
-
-  <!-- ===================== НАСТРОЙКИ ===================== -->
-  <div class="view" id="view-settings">
-    <div class="card">
-      <h2>Telegram-сессии</h2>
-      <div class="drop" id="drop">Перетащи .session файлы сюда, или нажми, чтобы выбрать</div>
-      <input type="file" id="fileInput" multiple accept=".session,.json" style="display:none">
-      <div id="sessionsList" class="muted" style="margin-top:10px; font-size:12px;"></div>
-    </div>
-
-    <div class="card">
-      <h2>Прокси</h2>
-      <div class="muted" style="margin-bottom:6px">в пуле: <span id="proxyCount">—</span>. Формат построчно: ip:port:user:pass (как в Twinby)</div>
-      <textarea id="proxyBulk" placeholder="74.81.81.81:10000:user:pass"></textarea>
-      <div class="row" style="margin-top:8px">
-        <button class="secondary" onclick="addProxies()">Добавить</button>
-        <button class="danger" onclick="clearProxies()">Очистить пул</button>
-        <span class="muted" id="proxyHint"></span>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>Город для регистрации анкет</h2>
-      <div class="muted" style="margin-bottom:6px">пусто = гео определяется автоматически по IP прокси (как сейчас)</div>
-      <div class="row">
-        <input type="text" id="stRegisterLocation" placeholder="авто по прокси">
-        <button class="secondary" onclick="detectGeo('stRegisterLocation')">Определить</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>Профиль новой анкеты</h2>
-      <div class="fieldset">
-        <div class="f"><label>возраст анкеты, лет (от — до)</label>
-          <div class="row"><input type="number" id="stRegAgeMin"> — <input type="number" id="stRegAgeMax"></div></div>
-        <div class="f"><label>рост, см (от — до)</label>
-          <div class="row"><input type="number" id="stHeightMin"> — <input type="number" id="stHeightMax"></div></div>
-        <div class="f"><label>кого ищет</label>
-          <select id="stLookFor"><option value="M">мужчин</option><option value="F">женщин</option><option value="All">всех</option></select></div>
-        <div class="f"><label>цель знакомства</label>
-          <select id="stDatingGoals"><option value="serious">серьёзные отношения</option><option value="dating">свидания</option><option value="chat">общение</option></select></div>
-        <div class="f"><label>возраст "кого ищет" в анкете (от — до)</label>
-          <div class="row"><input type="number" id="stSearchAgeFrom"> — <input type="number" id="stSearchAgeTo"></div></div>
-        <div class="f"><label>доп. фото в анкету, шт</label><input type="number" id="stExtraPhotoCount" min="0" max="6"></div>
-      </div>
-      <div style="margin-top:10px">
-        <label>Текст "о себе"</label>
-        <textarea id="stAboutMe"></textarea>
-      </div>
-      <div class="row" style="margin-top:10px">
-        <label class="toggle-row"><input type="checkbox" id="stRandomProfile"> Случайные курение и алкоголь для каждой анкеты</label>
-      </div>
-      <div class="muted" style="margin-top:6px; font-size:12px">
-        Пока подтверждено трафиком Mamba только для курения/алкоголя — в отличие от Twinby, подтверждённых
-        полей религии/языков/детей/интересов у Mamba нет, поэтому их тут нет.
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>Пул основных фото</h2>
-      <div class="muted" style="margin-bottom:6px">1 случайное фото отсюда ставится как главное у каждой новой анкеты</div>
-      <div class="drop" id="dropMain">Перетащи фото сюда, или нажми, чтобы выбрать</div>
-      <input type="file" id="fileInputMain" multiple accept="image/*" style="display:none">
-      <div id="poolMain" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px"></div>
-    </div>
-
-    <div class="card">
-      <h2>Пул доп. фото</h2>
-      <div class="muted" style="margin-bottom:6px">сюда идут доп. фото (природа и т.п.) — сколько штук ставить, см. "доп. фото в анкету" выше</div>
-      <div class="drop" id="dropExtra">Перетащи фото сюда, или нажми, чтобы выбрать</div>
-      <input type="file" id="fileInputExtra" multiple accept="image/*" style="display:none">
-      <div id="poolExtra" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px"></div>
-    </div>
-
-    <div class="card">
-      <h2>Общие настройки лайкинга/сообщений</h2>
-      <div class="fieldset">
-        <div class="f"><label>задержка между лайками, сек: от</label><input type="number" id="stLikeMin"></div>
-        <div class="f"><label>до</label><input type="number" id="stLikeMax"></div>
-        <div class="f"><label>задержка перед сообщением, сек: от</label><input type="number" id="stMsgMin"></div>
-        <div class="f"><label>до</label><input type="number" id="stMsgMax"></div>
-      </div>
-      <div class="row" style="margin-top:10px">
-        <label class="toggle-row"><input type="checkbox" id="stEnableLikes"> лайки включены</label>
-        <label class="toggle-row"><input type="checkbox" id="stEnableMessages"> сообщения при матче включены</label>
-      </div>
-      <div style="margin-top:10px">
-        <label>Тексты сообщений при матче — по одному на строку, при матче уйдёт случайный. {name} подставит имя собеседника</label>
-        <textarea id="stMessageText" rows="4"></textarea>
-      </div>
-      <div class="row" style="margin-top:12px">
-        <button onclick="saveSettings()">Сохранить настройки</button>
-        <span class="muted" id="settingsHint"></span>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>Регистрация аккаунта</h2>
-      <div class="row">
-        <label>пресет</label>
-        <select id="regPreset"><option value="">без пресета</option></select>
-        <button id="btnRegister" onclick="startRegister()">Зарегистрировать аккаунт</button>
-        <span class="muted" id="regHint"></span>
-      </div>
-      <div class="log" id="regLog" style="display:none"></div>
-    </div>
-  </div>
+  </main>
+</div>
 
 <script>
+const themeToggle = document.getElementById('themeToggle');
+function updateThemeToggle() {
+  const light = document.documentElement.dataset.theme === 'light';
+  themeToggle.querySelector('.theme-label').textContent = light ? 'Тёмная тема' : 'Светлая тема';
+  document.querySelector('meta[name="theme-color"]').content = light ? '#f5efe2' : '#05060a';
+}
+themeToggle.addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('mamba-theme', next); } catch {}
+  updateThemeToggle();
+});
+updateThemeToggle();
+
 let regPollTimer = null;
 let likePollTimer = null;
 let activeLikePid = null;
 let presetsCache = {};
+const PAGE_TITLES = {accounts: "Аккаунты", presets: "Пресеты", settings: "Настройки"};
 
 async function j(url, opts) {
   const r = await fetch(url, opts);
@@ -941,13 +1059,16 @@ async function j(url, opts) {
 }
 
 function esc(s) { return (s ?? "").toString().replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
+function numOrUndef(id) { const v = document.getElementById(id).value; return v === "" ? undefined : +v; }
 
 // ---------------- вкладки ----------------
-document.querySelectorAll(".tab").forEach(t => t.onclick = () => {
-  document.querySelectorAll(".tab").forEach(x => x.classList.remove("active"));
-  document.querySelectorAll(".view").forEach(x => x.classList.remove("active"));
-  t.classList.add("active");
-  document.getElementById("view-" + t.dataset.view).classList.add("active");
+document.querySelectorAll(".tabs a").forEach(a => a.onclick = (e) => {
+  e.preventDefault();
+  document.querySelectorAll(".tabs a").forEach(x => x.removeAttribute("aria-current"));
+  document.querySelectorAll(".view").forEach(x => x.hidden = true);
+  a.setAttribute("aria-current", "page");
+  document.getElementById("view-" + a.dataset.view).hidden = false;
+  document.getElementById("pageTitle").textContent = PAGE_TITLES[a.dataset.view];
 });
 
 // ---------------- сессии ----------------
@@ -985,22 +1106,25 @@ async function refreshAccounts() {
   const rows = d.accounts.map(a => {
     const options = ['<option value="">без пресета</option>']
       .concat(presetNames.map(p => `<option value="${esc(p)}" ${p === a.preset ? "selected" : ""}>${esc(p)}</option>`));
+    const status = a.running
+      ? '<span class="account-status" data-state="run">лайкает</span>'
+      : (a.telegram_verified ? '<span class="account-status" data-state="ok">verified</span>' : '<span class="account-status" data-state="no">не verified</span>');
     return `
-    <tr>
-      <td>${esc(a.profile_id)}</td>
-      <td>${esc(a.name)}</td>
-      <td><select onchange="setPreset('${a.profile_id}', this.value)">${options.join("")}</select></td>
-      <td>${a.telegram_verified ? '<span class="badge ok">verified</span>' : '<span class="badge no">нет</span>'}</td>
-      <td>${a.likes}</td>
-      <td>
+    <div class="acct-card">
+      <div class="info">
+        <span class="account-title">${esc(a.name)}</span><span class="account-number">#${esc(a.profile_id)}</span>
+        <div class="account-summary">${status} <span>лайков: <b>${a.likes}</b></span></div>
+      </div>
+      <div class="account-actions">
+        <select class="preset-select" onchange="setPreset('${a.profile_id}', this.value)">${options.join("")}</select>
         ${a.running
-          ? `<span class="badge run">лайкает</span> <button class="danger" onclick="stopLike('${a.profile_id}')">Стоп</button>`
-          : `<button class="secondary" onclick="startLike('${a.profile_id}')" ${a.telegram_verified ? '' : 'disabled'}>Лайкать</button>`}
-        <button class="secondary" onclick="showLog('${a.profile_id}')">Логи</button>
-      </td>
-    </tr>`;
+          ? `<button class="go danger small" onclick="stopLike('${a.profile_id}')">Стоп</button>`
+          : `<button class="go alt small" onclick="startLike('${a.profile_id}')" ${a.telegram_verified ? '' : 'disabled'}>Лайкать</button>`}
+        <button class="go alt small" onclick="showLog('${a.profile_id}')">Логи</button>
+      </div>
+    </div>`;
   }).join("");
-  document.getElementById("accRows").innerHTML = rows || '<tr><td colspan="6" class="muted">аккаунтов пока нет</td></tr>';
+  document.getElementById("accRows").innerHTML = rows || '<p class="hint">аккаунтов пока нет</p>';
 }
 
 async function setPreset(pid, preset) {
@@ -1077,7 +1201,7 @@ async function refreshPresets() {
 
   const list = document.getElementById("presetList");
   const names = Object.keys(d.presets);
-  if (!names.length) { list.innerHTML = '<div class="muted">пресетов пока нет</div>'; return; }
+  if (!names.length) { list.innerHTML = '<p class="hint">пресетов пока нет</p>'; return; }
   list.innerHTML = names.map(name => {
     const c = d.presets[name];
     const count = d.account_counts[name] || 0;
@@ -1087,8 +1211,8 @@ async function refreshPresets() {
     const registering = (d.registering || []).includes(name);
     const id = "p_" + name.replace(/[^a-zA-Z0-9]/g, "_");
     return `
-    <div class="preset-card">
-      <div class="name">${esc(name)}</div>
+    <fieldset class="preset-card">
+      <legend>${esc(name)}</legend>
       <div class="preset-stats" id="${id}_stats">
         <span>анкет: <b id="${id}_nCount">${count}</b></span>
         <span>verified: <b id="${id}_nVerified">${verified}</b></span>
@@ -1096,33 +1220,32 @@ async function refreshPresets() {
         <span>лайков всего: <b id="${id}_nLikes">${likes}</b></span>
       </div>
 
-      <div class="row" style="margin-bottom:10px">
-        <label>докинуть ещё анкет</label>
-        <input type="number" id="${id}_regCount" value="1" min="1" max="20" style="width:60px">
-        <button class="secondary" id="${id}_regBtn" ${registering ? "disabled" : ""} onclick="registerPreset('${name}','${id}')">Зарегать</button>
+      <div class="row end">
+        <div><label class="l">Докинуть ещё анкет</label><input type="number" id="${id}_regCount" min="1" max="20" placeholder="1" style="width:90px"></div>
+        <button class="go alt small" id="${id}_regBtn" ${registering ? "disabled" : ""} onclick="registerPreset('${name}','${id}')">Зарегать</button>
         <span id="${id}_likeBtnWrap">${running > 0
-          ? `<button class="danger" onclick="stopPresetLike('${name}')">Стоп (${running})</button>`
-          : `<button onclick="startPresetLike('${name}')" ${verified ? "" : "disabled"}>Лайкать всеми анкетами пресета</button>`}</span>
+          ? `<button class="go danger small" onclick="stopPresetLike('${name}')">Стоп (${running})</button>`
+          : `<button class="go small" onclick="startPresetLike('${name}')" ${verified ? "" : "disabled"}>Лайкать всеми анкетами пресета</button>`}</span>
       </div>
-      <div class="log" id="${id}_regLog" style="display:${registering ? "block" : "none"}"></div>
+      <pre id="${id}_regLog" style="display:${registering ? "block" : "none"}"></pre>
 
-      <div class="fieldset" style="margin-top:12px">
-        <div class="f"><label>лайкать</label>
+      <div class="form-panel wide" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr));margin-top:12px">
+        <div><label class="l">Лайкать</label>
           <select id="${id}_gender"><option value="M" ${c.gender==="M"?"selected":""}>мужчин</option><option value="F" ${c.gender==="F"?"selected":""}>женщин</option></select></div>
-        <div class="f"><label>возраст от</label><input type="number" id="${id}_ageFrom" value="${c.age_from}"></div>
-        <div class="f"><label>до</label><input type="number" id="${id}_ageTo" value="${c.age_to}"></div>
-        <div class="f"><label>регистрация не младше (дней)</label><input type="number" id="${id}_regMin" value="${c.reg_age_min_days}"></div>
-        <div class="f"><label>не старше (дней)</label><input type="number" id="${id}_regMax" value="${c.reg_age_max_days}"></div>
-        <div class="f"><label>лимит лайков за прогон (на анкету)</label><input type="number" id="${id}_max" value="${c.max_likes}"></div>
-        <div class="f"><label>город (гео, он же для поиска кандидатов — не радиус: у Mamba только город)</label>
-          <div class="row"><input type="text" id="${id}_location" value="${esc(c.location)}" placeholder="авто по прокси">
-          <button class="secondary" onclick="detectGeo('${id}_location')">Определить</button></div></div>
+        <div><label class="l">Возраст от</label><input type="number" id="${id}_ageFrom" value="${c.age_from}"></div>
+        <div><label class="l">До</label><input type="number" id="${id}_ageTo" value="${c.age_to}"></div>
+        <div><label class="l">Регистрация не младше, дней</label><input type="number" id="${id}_regMin" value="${c.reg_age_min_days}"></div>
+        <div><label class="l">Не старше, дней</label><input type="number" id="${id}_regMax" value="${c.reg_age_max_days}"></div>
+        <div><label class="l">Лимит лайков за прогон</label><input type="number" id="${id}_max" value="${c.max_likes}"></div>
+        <div style="grid-column:span 2"><label class="l">Город (гео — не радиус: у Mamba только город)</label>
+          <div class="row"><input type="text" id="${id}_location" value="${esc(c.location)}" placeholder="авто по прокси" style="flex:1">
+          <button class="go alt small" onclick="detectGeo('${id}_location')">Определить</button></div></div>
       </div>
-      <div class="row" style="margin-top:10px">
-        <button class="secondary" onclick="savePreset('${name}', '${id}')">Сохранить фильтр</button>
-        <button class="danger" onclick="deletePreset('${name}')">Удалить пресет</button>
+      <div class="row">
+        <button class="go alt small" onclick="savePreset('${name}', '${id}')">Сохранить фильтр</button>
+        <button class="go danger small" onclick="deletePreset('${name}')">Удалить пресет</button>
       </div>
-    </div>`;
+    </fieldset>`;
   }).join("");
 
   names.forEach(name => {
@@ -1149,8 +1272,8 @@ async function refreshPresetStatsOnly() {
     const wrap = document.getElementById(id + "_likeBtnWrap");
     if (wrap) {
       wrap.innerHTML = running > 0
-        ? `<button class="danger" onclick="stopPresetLike('${name}')">Стоп (${running})</button>`
-        : `<button onclick="startPresetLike('${name}')" ${verified ? "" : "disabled"}>Лайкать всеми анкетами пресета</button>`;
+        ? `<button class="go danger small" onclick="stopPresetLike('${name}')">Стоп (${running})</button>`
+        : `<button class="go small" onclick="startPresetLike('${name}')" ${verified ? "" : "disabled"}>Лайкать всеми анкетами пресета</button>`;
     }
     const regBtn = document.getElementById(id + "_regBtn");
     if (regBtn) regBtn.disabled = (d.registering || []).includes(name);
@@ -1176,7 +1299,7 @@ function pollPresetRegister(name) {
 }
 
 async function registerPreset(name, id) {
-  const count = +document.getElementById(id + "_regCount").value || 1;
+  const count = numOrUndef(id + "_regCount") || 1;
   const r = await j(`/api/presets/${encodeURIComponent(name)}/register`,
     {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({count})});
   if (!r.ok) { alert(r.error); return; }
@@ -1197,11 +1320,11 @@ async function stopPresetLike(name) {
 function readPresetForm(id) {
   return {
     gender: document.getElementById(id + "_gender").value,
-    age_from: +document.getElementById(id + "_ageFrom").value,
-    age_to: +document.getElementById(id + "_ageTo").value,
-    reg_age_min_days: +document.getElementById(id + "_regMin").value,
-    reg_age_max_days: +document.getElementById(id + "_regMax").value,
-    max_likes: +document.getElementById(id + "_max").value,
+    age_from: numOrUndef(id + "_ageFrom"),
+    age_to: numOrUndef(id + "_ageTo"),
+    reg_age_min_days: numOrUndef(id + "_regMin"),
+    reg_age_max_days: numOrUndef(id + "_regMax"),
+    max_likes: numOrUndef(id + "_max"),
     location: document.getElementById(id + "_location").value.trim(),
   };
 }
@@ -1211,11 +1334,11 @@ async function createPreset() {
   if (!name) { document.getElementById("presetHint").textContent = "укажи имя"; return; }
   const config = {
     gender: document.getElementById("npGender").value,
-    age_from: +document.getElementById("npAgeFrom").value,
-    age_to: +document.getElementById("npAgeTo").value,
-    reg_age_min_days: +document.getElementById("npRegMin").value,
-    reg_age_max_days: +document.getElementById("npRegMax").value,
-    max_likes: +document.getElementById("npMax").value,
+    age_from: numOrUndef("npAgeFrom"),
+    age_to: numOrUndef("npAgeTo"),
+    reg_age_min_days: numOrUndef("npRegMin"),
+    reg_age_max_days: numOrUndef("npRegMax"),
+    max_likes: numOrUndef("npMax"),
     location: document.getElementById("npLocation").value.trim(),
   };
   const r = await j("/api/presets/save", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name, config})});
@@ -1317,10 +1440,10 @@ async function refreshPhotoPool(pool) {
   const d = await j(`/api/photos/${pool}`);
   const el = document.getElementById(pool === "main" ? "poolMain" : "poolExtra");
   el.innerHTML = d.files.length ? d.files.map(name => `
-    <div style="position:relative">
-      <img src="/photo-pool-file/${pool}/${encodeURIComponent(name)}" style="width:84px;height:84px;object-fit:cover;border-radius:6px;border:1px solid var(--line)">
-      <button class="danger" style="position:absolute;top:-6px;right:-6px;padding:2px 6px;font-size:10px;border-radius:50%" onclick="deletePhoto('${pool}','${name}')">×</button>
-    </div>`).join("") : '<span class="muted">пул пуст</span>';
+    <div class="photo-thumb">
+      <img src="/photo-pool-file/${pool}/${encodeURIComponent(name)}">
+      <button class="go danger small" onclick="deletePhoto('${pool}','${name}')">×</button>
+    </div>`).join("") : '<span class="hint">пул пуст</span>';
 }
 
 async function uploadPhotos(pool, files) {
