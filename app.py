@@ -6509,6 +6509,35 @@ async function checkPresetVerification(button){
   }
 }
 
+async function checkPresetStatus(button){
+  const preset=OPEN_PRESET;
+  if(!preset) return;
+  const status=document.getElementById('checkPresetStatusLine');
+  button.disabled=true;
+  status.textContent='Сверяю статус со всеми анкетами в Twinby...';
+  try {
+    const response=await fetch('/api/presets/check-status',{
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({preset})
+    });
+    const data=await response.json();
+    if(!response.ok || !data.ok) throw new Error(data.error || 'Не удалось проверить статус.');
+    for(const label of data.newly_blocked){
+      for(const accounts of [ACCOUNTS_CACHE, window._ACCOUNTS]){
+        if(accounts?.[label]) accounts[label].moderation_status=3;
+      }
+    }
+    if(data.checked===0) status.textContent='Нет активных анкет для проверки.';
+    else status.textContent='Проверено '+data.checked+': онбординг пройден у '+data.onboarded
+      +(data.newly_blocked.length?', заблокировано '+data.newly_blocked.length:'')
+      +(data.errors?', ошибок '+data.errors:'')+'.';
+    if(OPEN_PRESET===preset) renderPresetDetail();
+  } catch(error) {
+    status.textContent=error.message;
+  } finally {
+    button.disabled=false;
+  }
+}
+
 async function deletePresetAccount(button){
   const card=button.closest('[data-account-label]');
   const label=card.dataset.accountLabel;
@@ -6962,7 +6991,10 @@ function renderPresetDetail(){
     +'<span id="removeBlockedStatus" class="hint" role="status"></span>'
     +'<button type="button" class="copy-btn" onclick="checkPresetVerification(this)"'
     +(accs.length?'':' disabled')+'>Проверить верификацию</button>'
-    +'<span id="checkVerificationStatus" class="hint" role="status"></span></div>';
+    +'<span id="checkVerificationStatus" class="hint" role="status"></span>'
+    +'<button type="button" class="copy-btn" onclick="checkPresetStatus(this)"'
+    +(accs.length?'':' disabled')+'>Проверить статус у всех</button>'
+    +'<span id="checkPresetStatusLine" class="hint" role="status"></span></div>';
   html+='<div class="account-summary" aria-label="Статистика за запуск">'
     +'<span>За запуск</span>'
     +'<span>Лайки <strong data-preset-run-job="like" data-preset-run-total="liked">0</strong></span>'
@@ -9701,28 +9733,22 @@ def api_downloader_verified():
     return jsonify(ok=True, updated=len(matched), unknown=sorted(wanted - found))
 
 
-@app.route("/api/accounts/onboarding-status", methods=["POST"])
-def api_accounts_check_onboarding():
-    """Сверяет локальный статус онбординга с профилем в Twinby."""
-    data = request.get_json(silent=True)
-    label = data.get("label") if isinstance(data, dict) else None
-    if not isinstance(label, str) or not label:
-        return jsonify(ok=False, error="Укажи аккаунт."), 400
-
+def _check_account_onboarding_status(label: str, account: dict) -> dict:
+    """Сверяет локальный статус онбординга с профилем в Twinby. Общая логика для
+    одиночной кнопки «Проверить статус» в карточке анкеты и кнопки «Проверить
+    статус у всех» в пресете. Возвращает dict с ключом 'status' — HTTP-код для
+    одиночного роута; массовая проверка смотрит только на ok/blocked/onboarded."""
     with ACCOUNTS_LOCK:
-        account = ACCOUNTS.get(label)
-        if account is None:
-            return jsonify(ok=False, error="Аккаунт не найден."), 404
         if _account_is_blocked(account):
-            return jsonify(ok=False, blocked=True, error=ACCOUNT_BLOCKED_MESSAGE), 409
+            return {"ok": False, "blocked": True, "error": ACCOUNT_BLOCKED_MESSAGE, "status": 409}
         before = account.copy()
 
     token = before.get("jwt")
     if not isinstance(token, str) or not token:
-        return jsonify(ok=False, error="У аккаунта нет JWT."), 409
+        return {"ok": False, "error": "У аккаунта нет JWT.", "status": 409}
     proxy = before.get("proxy") or ""
     if not isinstance(proxy, str):
-        return jsonify(ok=False, error="В аккаунте сохранён некорректный прокси."), 409
+        return {"ok": False, "error": "В аккаунте сохранён некорректный прокси.", "status": 409}
 
     try:
         with httpx.Client(
@@ -9733,43 +9759,102 @@ def api_accounts_check_onboarding():
             response = client.get(tw.API["me"])
             response.raise_for_status()
     except httpx.TimeoutException:
-        return jsonify(ok=False, error="Истекло время ожидания ответа Twinby. Попробуй ещё раз."), 504
+        return {"ok": False, "error": "Истекло время ожидания ответа Twinby. Попробуй ещё раз.", "status": 504}
     except httpx.HTTPStatusError as exc:
-        return jsonify(ok=False, error=f"Twinby вернул HTTP {exc.response.status_code}."), 502
+        return {"ok": False, "error": f"Twinby вернул HTTP {exc.response.status_code}.", "status": 502}
     except (httpx.RequestError, httpx.InvalidURL, ImportError, ValueError):
-        return jsonify(ok=False, error="Не удалось подключиться к Twinby. Проверь сеть и прокси аккаунта."), 502
+        return {"ok": False, "error": "Не удалось подключиться к Twinby. Проверь сеть и прокси аккаунта.", "status": 502}
 
     try:
         profile = response.json()
     except ValueError:
         profile = None
     if not isinstance(profile, dict):
-        return jsonify(ok=False, error="В ответе Twinby нет статуса онбординга."), 502
+        return {"ok": False, "error": "В ответе Twinby нет статуса онбординга.", "status": 502}
 
     saved_id, returned_id = before.get("user_id"), profile.get("id")
     if saved_id and returned_id and str(saved_id) != str(returned_id):
-        return jsonify(ok=False, error="Twinby вернул профиль другого аккаунта."), 409
+        return {"ok": False, "error": "Twinby вернул профиль другого аккаунта.", "status": 409}
 
     with ACCOUNTS_LOCK:
         if ACCOUNTS.get(label) is not account or any(
             account.get(key) != before.get(key)
             for key in ("jwt", "proxy", "user_id", "onboarded", "onboard_error")
         ):
-            return jsonify(ok=False, error="Данные аккаунта изменились. Проверь статус снова."), 409
+            return {"ok": False, "error": "Данные аккаунта изменились. Проверь статус снова.", "status": 409}
         _record_account_profile(label, account, token, profile, before.get("profile_name"))
         if _account_is_blocked(account):
-            return jsonify(ok=False, blocked=True, error=ACCOUNT_BLOCKED_MESSAGE), 409
+            return {"ok": False, "blocked": True, "error": ACCOUNT_BLOCKED_MESSAGE, "status": 409}
         onboarded = profile.get("onboardingCompleted")
         if not isinstance(onboarded, bool):
-            return jsonify(ok=False, error="В ответе Twinby нет статуса онбординга."), 502
+            return {"ok": False, "error": "В ответе Twinby нет статуса онбординга.", "status": 502}
         if account.get("onboarded") is not onboarded or account.get("onboard_error"):
             update = {"onboarded": onboarded, "onboard_error": ""}
             try:
                 _save_accounts({**ACCOUNTS, label: {**account, **update}})
             except OSError:
-                return jsonify(ok=False, error="Не удалось сохранить статус аккаунта."), 500
+                return {"ok": False, "error": "Не удалось сохранить статус аккаунта.", "status": 500}
             account.update(update)
-    return jsonify(ok=True, onboarded=onboarded, name=_account_display_name(account))
+    return {"ok": True, "onboarded": onboarded, "name": _account_display_name(account), "status": 200}
+
+
+@app.route("/api/accounts/onboarding-status", methods=["POST"])
+def api_accounts_check_onboarding():
+    data = request.get_json(silent=True)
+    label = data.get("label") if isinstance(data, dict) else None
+    if not isinstance(label, str) or not label:
+        return jsonify(ok=False, error="Укажи аккаунт."), 400
+    with ACCOUNTS_LOCK:
+        account = ACCOUNTS.get(label)
+    if account is None:
+        return jsonify(ok=False, error="Аккаунт не найден."), 404
+    result = _check_account_onboarding_status(label, account)
+    status = result.pop("status")
+    return jsonify(result), status
+
+
+@app.post("/api/presets/check-status")
+def api_preset_check_status():
+    """Кнопка «Проверить статус у всех»: та же сверка с Twinby, что и одиночная
+    кнопка «Проверить статус», сразу для всех ещё активных анкет пресета — ловит
+    анкеты, которых Twinby заблокировал уже после регистрации."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    data = request.get_json(silent=True)
+    preset = data.get("preset") if isinstance(data, dict) else None
+    if not isinstance(preset, str) or not preset:
+        return jsonify(ok=False, error="Укажи пресет."), 400
+    if preset not in _load_presets() and not _preset_worker_name(preset):
+        return jsonify(ok=False, error="Пресет не найден."), 404
+
+    accounts, _, _ = _preset_job_accounts(preset)
+    with ACCOUNTS_LOCK:
+        targets = [(label, ACCOUNTS[label]) for label, _ in accounts]
+    if not targets:
+        return jsonify(ok=True, checked=0, onboarded=0, newly_blocked=[], errors=0)
+
+    def worker(item):
+        label, account = item
+        return label, _check_account_onboarding_status(label, account)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(worker, targets))
+
+    onboarded_count = 0
+    newly_blocked = []
+    errors = 0
+    for label, res in results:
+        if res.get("blocked"):
+            newly_blocked.append(label)
+            continue
+        if not res.get("ok"):
+            errors += 1
+            continue
+        if res.get("onboarded"):
+            onboarded_count += 1
+
+    return jsonify(ok=True, checked=len(targets), onboarded=onboarded_count,
+                   newly_blocked=newly_blocked, errors=errors)
 
 
 REDO_JOBS_LOCK = threading.Lock()
