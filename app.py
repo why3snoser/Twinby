@@ -9899,13 +9899,14 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                                 and age_days > max_reg_age_days):
                             # Фильтр "не старше N дней с регистрации" (грубая оценка по id, см.
                             # _twinby_estimated_days_since_registration) — анкета зарегана давно.
-                            # С премиумом дизлайкаем её явно (не просто скип), чтобы не висела в ленте повторно.
-                            if acc.get("premium"):
-                                try:
-                                    c.call("POST", DATING_ACTION_PATH, json={"user": candidate_id, "type": 1})
-                                except Exception as exc:
-                                    tee(f"Не удалось дизлайкнуть старую анкету {candidate_id}: "
-                                        f"{type(exc).__name__}: {str(exc)[:120]}")
+                            # Дизлайкаем явно (не просто скип): без этого Twinby продолжает
+                            # предлагать её в ленте снова и снова (сервер не знает, что её отклонили),
+                            # и лента быстро упирается в один и тот же повторяющийся набор кандидатов.
+                            try:
+                                c.call("POST", DATING_ACTION_PATH, json={"user": candidate_id, "type": 1})
+                            except Exception as exc:
+                                tee(f"Не удалось дизлайкнуть старую анкету {candidate_id}: "
+                                    f"{type(exc).__name__}: {str(exc)[:120]}")
                             handled_candidates.add(candidate_id)
                             skipped_candidate_ids.add(candidate_id)
                             skipped += 1
@@ -9914,6 +9915,12 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                                 and _recipient_was_messaged(candidate_id)):
                             # Лайкаем всех подряд, кроме тех, кому софт уже писал (любой анкетой) —
                             # если не включён временный чекбокс "лайкать даже тех, кому уже писали".
+                            # Дизлайкаем по той же причине, что и выше — чтобы не зависала в ленте.
+                            try:
+                                c.call("POST", DATING_ACTION_PATH, json={"user": candidate_id, "type": 1})
+                            except Exception as exc:
+                                tee(f"Не удалось дизлайкнуть анкету {candidate_id}: "
+                                    f"{type(exc).__name__}: {str(exc)[:120]}")
                             handled_candidates.add(candidate_id)
                             skipped_candidate_ids.add(candidate_id)
                             skipped += 1
