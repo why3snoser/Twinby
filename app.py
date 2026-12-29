@@ -23,9 +23,12 @@ import time
 import traceback
 import uuid
 import base64
+import imaplib
+import email as email_lib
 import sys
 import threading
 from datetime import datetime, timedelta, timezone
+from email.header import decode_header
 from email.utils import parsedate_to_datetime
 from functools import wraps
 from hmac import compare_digest
@@ -230,7 +233,7 @@ from jinja2.utils import htmlsafe_json_dumps
 from curl_cffi import requests as cffi_requests
 from curl_cffi import CurlHttpVersion
 import httpx
-from multitempmail import TempMailClient, extract_otp
+from multitempmail import extract_otp
 
 # This copy lives one directory below the shared project helpers.
 APP_DIR = Path(__file__).resolve().parent
@@ -1033,6 +1036,101 @@ LANGUAGES = [["753298335899156481", "Азербайджанский"], ["7532983
 AUTH_VK_PATH = "/api/auth/v2/oauth/by-token"   # прямой VK access token → JWT
 AUTH_EMAIL_INIT_PATH = "/api/auth/v3/auth/init"
 AUTH_EMAIL_CONFIRM_PATH = "/api/auth/v2/auth/confirm"
+
+# Свой домен для Email-регистрации + бесплатный Cloudflare Email Routing (catch-all →
+# один реальный Gmail-ящик). ПОДТВЕРЖДЕНО (2026-12-29): готовые бесплатные temp-mail
+# (catchmail.io, GuerrillaMail, mail.tm) все есть в открытом чёрном списке
+# disposable-email-доменов (github.com/disposable-email-domains) — Twinby банит
+# такие анкеты сразу после регистрации. Свой домен в этот список не попадает.
+EMAIL_REG_DOMAIN = os.environ.get("EMAIL_REG_DOMAIN", "twbreg.xyz")
+EMAIL_REG_IMAP_HOST = os.environ.get("EMAIL_REG_IMAP_HOST", "imap.gmail.com")
+EMAIL_REG_IMAP_USER = os.environ.get("EMAIL_REG_IMAP_USER", "")
+EMAIL_REG_IMAP_PASSWORD = os.environ.get("EMAIL_REG_IMAP_PASSWORD", "")
+
+
+def _imap_connect() -> imaplib.IMAP4_SSL:
+    if not (EMAIL_REG_IMAP_USER and EMAIL_REG_IMAP_PASSWORD):
+        raise RuntimeError("Не настроены EMAIL_REG_IMAP_USER/EMAIL_REG_IMAP_PASSWORD")
+    conn = imaplib.IMAP4_SSL(EMAIL_REG_IMAP_HOST)
+    conn.login(EMAIL_REG_IMAP_USER, EMAIL_REG_IMAP_PASSWORD)
+    return conn
+
+
+def _decode_mime_header(value: str) -> str:
+    try:
+        parts = decode_header(value or "")
+    except Exception:
+        return value or ""
+    out = []
+    for part, enc in parts:
+        if isinstance(part, bytes):
+            try:
+                out.append(part.decode(enc or "utf-8", errors="replace"))
+            except Exception:
+                out.append(part.decode("utf-8", errors="replace"))
+        else:
+            out.append(part)
+    return "".join(out)
+
+
+def _email_message_body(msg) -> str:
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_type() in ("text/plain", "text/html") and not part.get_filename():
+                try:
+                    payload = part.get_payload(decode=True)
+                    charset = part.get_content_charset() or "utf-8"
+                    return payload.decode(charset, errors="replace") if payload else ""
+                except Exception:
+                    continue
+        return ""
+    try:
+        payload = msg.get_payload(decode=True)
+        charset = msg.get_content_charset() or "utf-8"
+        return payload.decode(charset, errors="replace") if payload else ""
+    except Exception:
+        return ""
+
+
+def _imap_find_code_for(address: str) -> dict | None:
+    """Ищет самое свежее письмо, адресованное на address (все письма с домена
+    EMAIL_REG_DOMAIN падают через catch-all в один Gmail-ящик, различаем их по
+    заголовку To — Cloudflare Email Routing пересылает оригинальные заголовки),
+    и вытаскивает код через extract_otp (тот же парсер, что раньше для catchmail)."""
+    conn = _imap_connect()
+    try:
+        conn.select('"[Gmail]/All Mail"', readonly=True)
+        typ, data = conn.search(None, "TO", f'"{address}"')
+        if typ != "OK" or not data or not data[0]:
+            return None
+        ids = data[0].split()
+        for msg_id in reversed(ids[-15:]):
+            typ, msg_data = conn.fetch(msg_id, "(RFC822)")
+            if typ != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+                continue
+            msg = email_lib.message_from_bytes(msg_data[0][1])
+            body = _email_message_body(msg)
+            code = extract_otp(body)
+            if code:
+                return {"code": code, "subject": _decode_mime_header(msg.get("Subject", "")),
+                        "received_at": msg.get("Date", "")}
+        return None
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+def _imap_wait_for_code(address: str, timeout: float = 180.0, interval: float = 5.0) -> dict | None:
+    deadline = time.time() + timeout
+    while True:
+        found = _imap_find_code_for(address)
+        if found:
+            return found
+        if time.time() >= deadline:
+            return None
+        time.sleep(interval)
 DATING_SEARCH_PATH = "/api/users/search/?size=100"  # GET → список анкет для свайпа; 100 — подтверждённый максимум
 # сервера (size=150 отвечает 400 "The size must not exceed 100"); на size=50 часть
 # кандидатов (в т.ч. самых свежих по регистрации) сервер просто не отдаёт за пачку.
@@ -1793,18 +1891,17 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
            -> 200 {"accessToken","refreshToken"} — тот же формат JWT, что и у VK-пути,
            дальше весь онбординг идёт один в один (GET /api/users/me/ тоже отдаёт
            такую же НЕобёрнутую форму, без "data", как и для VK-аккаунтов).
-    Почту берём через multitempmail/catchmail — тот же бесплатный провайдер, что уже
-    год рабочий для похожей задачи в Mamba (mamba/mail_tm.py); temp-mail.io и
-    10minutemail не трогаем — по словам пользователя, они то в чёрных списках, то
-    не отвечают."""
+    Почта — свой домен (EMAIL_REG_DOMAIN) с бесплатным Cloudflare Email Routing
+    (catch-all на один Gmail-ящик), а не готовый temp-mail сервис: catchmail.io,
+    GuerrillaMail и mail.tm — ВСЕ оказались в открытом чёрном списке disposable-
+    email-доменов, и Twinby банит такие анкеты сразу после регистрации (подтверждено
+    живым тестом 2026-12-29). Код читается по IMAP (_imap_wait_for_code)."""
     client_kw: dict = {"timeout": 30}
     if proxy:
         client_kw["proxy"] = proxy
     email, jwt_token, data = "", "", {}
     try:
-        mail_client = TempMailClient("catchmail")
-        mailbox = mail_client.create()
-        email = mailbox.address
+        email = f"{uuid.uuid4().hex[:12]}@{EMAIL_REG_DOMAIN}"
         with httpx.Client(**client_kw) as client:
             resp = client.post(
                 f"{tw.BASE}{AUTH_EMAIL_INIT_PATH}",
@@ -1815,10 +1912,10 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
             if resp.status_code >= 400:
                 return {"ok": False, "error": f"init статус {resp.status_code}: {resp.text[:300]}"}
 
-            try:
-                code = mail_client.wait_for_otp(mailbox, timeout=otp_timeout)
-            except Exception as e:
-                return {"ok": False, "error": f"не дождался кода на {email}: {e}"}
+            found = _imap_wait_for_code(email, timeout=otp_timeout)
+            if not found:
+                return {"ok": False, "error": f"не дождался кода на {email}"}
+            code = found["code"]
 
             resp = client.post(
                 f"{tw.BASE}{AUTH_EMAIL_CONFIRM_PATH}",
@@ -9155,10 +9252,9 @@ def api_account_email_code(label):
     """Для анкет, зарегистрированных через Email+код: смотрит, не прислал ли Twinby
     НОВЫЙ код на эту же почту (например, когда заходишь на анкету заново с симулятора,
     чтобы пройти верификацию) — без этого код просто некуда посмотреть, он улетает
-    в ящик, к которому нет доступа кроме как через наш же catchmail-клиент.
-    catchmail.io не требует авторизации для чтения (см. _register_email_code) —
-    почта не "протухает" сама по себе, код читается по сохранённому адресу в любой
-    момент, сколько бы времени ни прошло с регистрации."""
+    в Gmail-ящик по catch-all с нашего домена (см. _register_email_code), к которому
+    нет доступа кроме как по IMAP. Почта не "протухает" сама по себе — код читается
+    по сохранённому адресу в любой момент, сколько бы времени ни прошло с регистрации."""
     with ACCOUNTS_LOCK:
         account = ACCOUNTS.get(label)
     if account is None:
@@ -9168,23 +9264,14 @@ def api_account_email_code(label):
         return jsonify(ok=False, error="У этой анкеты нет почты (регистрировалась не через Email+код)."), 400
 
     try:
-        mailbox = TempMailClient("catchmail").mailbox(email)
-        epoch = datetime.min.replace(tzinfo=timezone.utc)
-        messages = sorted(mailbox.messages(), key=lambda m: m.created_at or epoch, reverse=True)
+        found = _imap_find_code_for(email)
     except Exception as e:
         return jsonify(ok=False, error=f"Не удалось получить письма: {e}"), 502
 
-    for summary in messages[:10]:
-        try:
-            full = mailbox.message(summary.id)
-        except Exception:
-            continue
-        code = extract_otp(full.body_text) or extract_otp(full.body_html)
-        if code:
-            return jsonify(ok=True, email=email, code=code, subject=full.subject or "",
-                           received_at=str(full.created_at or ""))
-    return jsonify(ok=True, email=email, code=None,
-                   note=("Новых писем с кодом пока нет." if messages else "Писем на этот адрес ещё не было."))
+    if found:
+        return jsonify(ok=True, email=email, code=found["code"], subject=found.get("subject") or "",
+                       received_at=found.get("received_at") or "")
+    return jsonify(ok=True, email=email, code=None, note="Новых писем с кодом пока нет.")
 
 
 # ---- Автопокупка VK-аккаунтов на govno.to ----
