@@ -3398,12 +3398,18 @@ function checkAccountEmailCode(button) {
   fetch('/api/accounts/' + encodeURIComponent(label) + '/email-code')
     .then(r => r.json()).then(d => {
       if (!status) return;
-      if (!d.ok) { status.textContent = d.error || 'Ошибка'; status.hidden = false; return; }
-      status.textContent = d.code ? ('Код: ' + d.code + (d.subject ? ' (' + d.subject + ')' : '')) : (d.note || 'Кода пока нет.');
+      if (!d.ok) { status.textContent = d.error || 'Ошибка'; status.dataset.code = ''; status.hidden = false; return; }
+      status.dataset.code = d.code || '';
+      status.textContent = d.code ? ('Код: ' + d.code) : (d.note || 'Кода пока нет.');
       status.hidden = false;
     })
-    .catch(e => { if (status) { status.textContent = 'Ошибка запроса: ' + e; status.hidden = false; } })
+    .catch(e => { if (status) { status.textContent = 'Ошибка запроса: ' + e; status.dataset.code = ''; status.hidden = false; } })
     .finally(() => { button.disabled = false; button.textContent = original; });
+}
+
+function copyEmailCode(span) {
+  if (!span.dataset.code) return;
+  copyText(span, span.dataset.code);
 }
 
 async function copyText(button, value = button.dataset.copy || '') {
@@ -6769,7 +6775,7 @@ function renderPresetAccountCard(label,a){
     +'<span data-like-status></span><span class="preset-limit-countdown" data-like-countdown hidden></span></div>'
     +'<div class="hint" data-broadcast-progress hidden></div>'
     +(a.vk_id?'<span class="jwt">Номер: '+esc(a.vk_id)+'</span>':'')
-    +(a.email?'<span class="jwt">Email: '+esc(a.email)+'</span><span class="jwt" data-email-code-status hidden></span>':'')+'</div>'
+    +(a.email?'<span class="jwt">Email: '+esc(a.email)+'</span><span class="jwt" data-email-code-status hidden style="cursor:pointer" title="Нажми, чтобы скопировать код" onclick="event.stopPropagation();copyEmailCode(this)"></span>':'')+'</div>'
     +'<div class="account-actions" onclick="event.stopPropagation()">'
     +'<button class="copy-btn" type="button" data-copy="'+esc(jwt)+'" onclick="copyText(this)"'
     +(jwt?'':' disabled')+'>Copy JWT</button>'
