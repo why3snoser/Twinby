@@ -55,3 +55,32 @@ def get_next_proxy() -> str:
 def pool_stats() -> dict:
     with _lock:
         return {"total": len(_load_pool())}
+
+
+def to_telethon_proxy(normalized: str):
+    """Нормализованный прокси ("http://user:pass@ip:port" или "socks5://...")
+    -> кортеж для TelegramClient(proxy=...) из PySocks. Нужен, чтобы Telethon
+    ходил в Telegram через тот же выходной IP, что и curl_cffi-сессия Mamba —
+    иначе куча разных аккаунтов стучится в Telegram с одного IP сервера, что
+    выглядит как фрод-паттерн для антифрода Телеграма.
+    HTTP(S)-прокси тут трактуется как CONNECT-туннель (socks.HTTP из PySocks
+    умеет проксировать произвольный TCP, не только HTTP) — так работает
+    большинство residential-прокси вроде тех, что в proxy_pool.json."""
+    if not normalized:
+        return None
+    from urllib.parse import urlsplit
+
+    u = urlsplit(normalized)
+    if not u.hostname or not u.port:
+        return None
+    # Telethon (через python-socks) принимает тип прокси строкой "http"/"socks5"/"socks4" —
+    # никакой доп. либы типа PySocks для этого не нужно.
+    if u.scheme in ("http", "https"):
+        ptype = "http"
+    elif u.scheme.startswith("socks5"):
+        ptype = "socks5"
+    elif u.scheme.startswith("socks4"):
+        ptype = "socks4"
+    else:
+        return None
+    return (ptype, u.hostname, u.port, True, u.username, u.password)

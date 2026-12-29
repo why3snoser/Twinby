@@ -206,9 +206,37 @@ def register_only(use_proxy=True, location: str = "", min_age: int = 20, max_age
         session.close()
 
 
-async def send_deeplink_to_bot(deeplink: str, tg_session: str | None = None):
+async def _connect_tg_client(session_name: str, api_id: int, api_hash: str, proxy: str | None):
+    """Подключение к Telegram с попыткой через прокси (тот же, что у Mamba-аккаунта) и
+    откатом на прямое подключение, если прокси не может достучаться до Telegram.
+    Это важно: далеко не все прокси-провайдеры (особенно дешёвые residential) пускают
+    трафик до DC-адресов Telegram — часть фильтрует его как VOIP/мессенджеры. Слепой
+    форс прокси без отката сделал бы только хуже (таймауты вместо рабочего прямого
+    подключения) на тех пулах, что Telegram не пропускают."""
     from telethon import TelegramClient
 
+    tg_proxy = proxy_pool.to_telethon_proxy(proxy) if proxy else None
+    if tg_proxy:
+        label = proxy.split("@")[-1] if "@" in proxy else proxy
+        client = TelegramClient(session_name, api_id=api_id, api_hash=api_hash,
+                                 proxy=tg_proxy, connection_retries=0, timeout=10)
+        try:
+            await client.connect()
+            print(f"[debug] tg: подключились через прокси {label}")
+            return client
+        except Exception as e:
+            print(f"[debug] tg: прокси {label} не пускает к Telegram "
+                  f"({type(e).__name__}: {e}) — иду напрямую")
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+    client = TelegramClient(session_name, api_id=api_id, api_hash=api_hash)
+    await client.connect()
+    return client
+
+
+async def send_deeplink_to_bot(deeplink: str, tg_session: str | None = None, proxy: str | None = None):
     m = re.search(r"start=([^&]+)", deeplink or "")
     if not m:
         raise RuntimeError(f"не найден start в deeplink: {deeplink}")
@@ -217,8 +245,7 @@ async def send_deeplink_to_bot(deeplink: str, tg_session: str | None = None):
 
     session_name = tg_session or TG_SESSION
     api_id, api_hash = _tg_api_creds(session_name)
-    client = TelegramClient(session_name, api_id=api_id, api_hash=api_hash)
-    await client.connect()
+    client = await _connect_tg_client(session_name, api_id, api_hash, proxy)
     try:
         if not await client.is_user_authorized():
             print("[!] TG-сессия не авторизована")
@@ -272,7 +299,7 @@ if __name__ == "__main__":
     if deeplink:
         print(f"\n[+] Deeplink: {deeplink}")
         try:
-            ok = asyncio.run(send_deeplink_to_bot(deeplink))
+            ok = asyncio.run(send_deeplink_to_bot(deeplink, proxy=record.get("proxy")))
             record["telegram_verified"] = bool(ok)
             _save_record(record)
             print(f"\n[+] Telegram verified: {ok}")

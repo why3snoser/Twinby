@@ -4,3 +4,17 @@ mamba/*.session-journal
 mamba/tg_sessions/
 mamba/tg_sessions_pool.json
 mamba/*.zip
+mamba/accounts.json
+mamba/photo_pool/
+mamba/extra_photo_pool/
+mamba/photo_*.jpg
+
+__pycache__/
+*.pyc
+
+/*.zip
+/ffmpeg.exe
+/ffplay.exe
+/ffprobe.exe
+/ffmpeg-*-essentials_build/
+/ffmpeg-*-essentials_build.7z

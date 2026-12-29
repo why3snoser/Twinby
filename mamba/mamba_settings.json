@@ -1,8 +1,6 @@
 {
   "message_texts": [
-    "Привет) Как настроение? 😉",
-    "Привет, {name}! Что интересного?",
-    "Йоу, увидел твою анкету — пиши, если понравилось"
+    "приветики))"
   ],
   "like_delay_min": 8,
   "like_delay_max": 25,
@@ -11,16 +9,33 @@
   "enable_likes": true,
   "enable_messages": true,
   "register_location": "",
-  "cities": [],
-  "register_min_age": 20,
-  "register_max_age": 30,
+  "cities": [
+    "Москва",
+    "Санкт-Петербург",
+    "Новосибирск",
+    "Екатеринбург",
+    "Казань",
+    "Красноярск",
+    "Нижний Новгород",
+    "Челябинск",
+    "Уфа",
+    "Краснодар",
+    "Самара",
+    "Ростов-на-Дону",
+    "Омск",
+    "Воронеж",
+    "Пермь",
+    "Волгоград"
+  ],
+  "register_min_age": 21,
+  "register_max_age": 22,
   "about_me": "Люблю музыку, прогулки и хорошие разговоры. Ищу интересного человека 😊",
   "look_for": "M",
   "dating_goals": "serious",
   "search_age_from": 22,
   "search_age_to": 40,
-  "height_min": 170,
+  "height_min": 168,
   "height_max": 170,
-  "random_profile": false,
-  "extra_photo_count": 0
+  "random_profile": true,
+  "extra_photo_count": 1
 }
