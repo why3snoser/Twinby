@@ -9081,34 +9081,6 @@ def _downloader_gate():
     return None
 
 
-@app.route("/api/debug/feed-sample", methods=["GET"])
-def api_debug_feed_sample():
-    """Временный диагностический эндпоинт (второй заход): та же read-only проверка —
-    отдаёт ли сервер один и тот же набор id при повторном запросе на одной анкете,
-    или список хоть немного меняется. Снять после диагностики."""
-    label = request.args.get("label", "").strip()
-    size = request.args.get("size", "100").strip()
-    acc = ACCOUNTS.get(label)
-    if not acc or not acc.get("jwt"):
-        return jsonify(ok=False, error=f"анкета {label!r} не найдена или без jwt"), 404
-    try:
-        size_n = max(1, min(100, int(size)))
-    except ValueError:
-        return jsonify(ok=False, error="size должен быть числом"), 400
-
-    def noop_tee(_msg):
-        pass
-
-    try:
-        c = _make_web_client(acc["jwt"], True, noop_tee, proxy=acc.get("proxy", ""), log_requests=False)
-        result = c.call("GET", f"/api/users/search/?size={size_n}")
-    except Exception as exc:
-        return jsonify(ok=False, error=f"{type(exc).__name__}: {str(exc)[:300]}"), 502
-
-    batch = _parse_feed(result)
-    return jsonify(ok=True, label=label, returned=len(batch), ids=[c["id"] for c in batch])
-
-
 @app.route("/api/debug/registration-log", methods=["GET"])
 def api_debug_registration_log():
     """Отдаёт содержимое registration_id_log.jsonl (нужно читать с удалённого деплоя,
