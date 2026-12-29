@@ -6134,6 +6134,59 @@ def api_preset_refresh_proxies():
     return jsonify(ok=True, updated=len(updates), total=len(accounts))
 
 
+@app.post("/api/presets/check-verification")
+def api_preset_check_verification():
+    """Кнопка «Проверить верификацию»: по одному запросу ленты на каждую анкету
+    пресета без отметки «Верификация» — если Twinby не отвечает verification_required,
+    анкету реально можно лайкать, и чек-бокс можно смело проставить (см.
+    _check_account_verification / _mark_account_verified)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    data = request.get_json(silent=True)
+    preset = data.get("preset") if isinstance(data, dict) else None
+    if not isinstance(preset, str) or not preset:
+        return jsonify(ok=False, error="Укажи пресет."), 400
+    if preset not in _load_presets() and not _preset_worker_name(preset):
+        return jsonify(ok=False, error="Пресет не найден."), 404
+
+    accounts, _, _ = _preset_job_accounts(preset)
+    with ACCOUNTS_LOCK:
+        targets = [(label, ACCOUNTS[label].copy()) for label, _ in accounts if not ACCOUNTS[label].get("verified")]
+    if not targets:
+        return jsonify(ok=True, checked=0, verified=[], needs_verification=0, errors=0)
+
+    def worker(item):
+        label, account = item
+        return label, _check_account_verification(label, account)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(worker, targets))
+
+    verified_labels = []
+    needs_verification = 0
+    errors = 0
+    for label, res in results:
+        if not res.get("ok"):
+            errors += 1
+            continue
+        if res.get("requires_verification"):
+            needs_verification += 1
+            continue
+        with ACCOUNTS_LOCK:
+            current = ACCOUNTS.get(label)
+            if current is not None and not current.get("verified"):
+                current["verified"] = True
+                verified_labels.append(label)
+    if verified_labels:
+        try:
+            _save_accounts(ACCOUNTS)
+        except OSError:
+            return jsonify(ok=False, error="Не удалось сохранить отметки верификации."), 500
+
+    return jsonify(ok=True, checked=len(targets), verified=verified_labels,
+                   needs_verification=needs_verification, errors=errors)
+
+
 @app.route("/preset-register", methods=["POST"])
 def preset_register():
     """Зарегать анкету через VK токен, вернуть JWT + user info."""
@@ -6420,6 +6473,35 @@ async function removeBlockedPresetAccounts(button){
       document.getElementById('removeBlockedStatus').textContent=data.removed.length
         ?'Удалено из пресета '+data.removed.length+'.':'Заблокированных анкет нет.';
     }
+  } catch(error) {
+    status.textContent=error.message;
+  } finally {
+    button.disabled=false;
+  }
+}
+
+async function checkPresetVerification(button){
+  const preset=OPEN_PRESET;
+  if(!preset) return;
+  const status=document.getElementById('checkVerificationStatus');
+  button.disabled=true;
+  status.textContent='Проверяю ленту у анкет без отметки...';
+  try {
+    const response=await fetch('/api/presets/check-verification',{
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({preset})
+    });
+    const data=await response.json();
+    if(!response.ok || !data.ok) throw new Error(data.error || 'Не удалось проверить верификацию.');
+    for(const label of data.verified){
+      for(const accounts of [ACCOUNTS_CACHE, window._ACCOUNTS]){
+        if(accounts?.[label]) accounts[label].verified=true;
+      }
+    }
+    if(data.checked===0) status.textContent='Все анкеты уже отмечены.';
+    else status.textContent='Проверено '+data.checked+': отмечено '+data.verified.length
+      +', требуют верификации '+data.needs_verification
+      +(data.errors?', ошибок '+data.errors:'')+'.';
+    if(OPEN_PRESET===preset && data.verified.length) renderPresetDetail();
   } catch(error) {
     status.textContent=error.message;
   } finally {
@@ -6877,7 +6959,10 @@ function renderPresetDetail(){
     +'<span>Отправлено сообщений <strong data-preset-total="messages_sent">0</strong></span></div>'
     +'<button type="button" class="copy-btn danger" onclick="removeBlockedPresetAccounts(this)"'
     +(accs.length?'':' disabled')+'>Удалить заблокированные</button>'
-    +'<span id="removeBlockedStatus" class="hint" role="status"></span></div>';
+    +'<span id="removeBlockedStatus" class="hint" role="status"></span>'
+    +'<button type="button" class="copy-btn" onclick="checkPresetVerification(this)"'
+    +(accs.length?'':' disabled')+'>Проверить верификацию</button>'
+    +'<span id="checkVerificationStatus" class="hint" role="status"></span></div>';
   html+='<div class="account-summary" aria-label="Статистика за запуск">'
     +'<span>За запуск</span>'
     +'<span>Лайки <strong data-preset-run-job="like" data-preset-run-total="liked">0</strong></span>'
@@ -10112,6 +10197,48 @@ def _preset_access_stop_reason(error: _WebClientResponseError) -> str:
     return ""
 
 
+def _check_account_verification(label: str, account: dict) -> dict:
+    """Один запрос ленты (тот же эндпоинт, что и первый шаг лайк-цикла) — чтобы
+    понять, требует ли Twinby верификацию аккаунта прямо сейчас. Используется и
+    кнопкой «Проверить верификацию» в пресете, и фоновым лайк-циклом (одноразовая
+    авто-отметка при первом успешном проходе ленты — см. _mark_account_verified)."""
+    token = account.get("jwt")
+    if not isinstance(token, str) or not token:
+        return {"ok": False, "error": "нет JWT"}
+    try:
+        client = _make_web_client(token, False, lambda _: None, proxy=account.get("proxy") or "",
+                                   log_requests=False)
+    except _AccountBlockedError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        client.call("GET", DATING_SEARCH_PATH)
+    except _WebClientResponseError as exc:
+        if exc.status_code == 403 and (_web_error_payload(exc).get("code") or "").casefold() == "verification_required":
+            return {"ok": True, "requires_verification": True}
+        return {"ok": False, "error": f"HTTP {exc.status_code}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        client.http.close()
+    return {"ok": True, "requires_verification": False}
+
+
+def _mark_account_verified(label: str, account: dict, tee) -> None:
+    """Лента загрузилась без ошибки verification_required — значит Twinby не
+    требует верификацию прямо сейчас, чек-бокс можно смело проставить
+    автоматически (чтобы не забывать делать это руками после симулятора)."""
+    with ACCOUNTS_LOCK:
+        current = ACCOUNTS.get(label)
+        if current is not account or current.get("verified"):
+            return
+        current["verified"] = True
+        try:
+            _save_accounts(ACCOUNTS)
+        except OSError:
+            return
+    tee("Верификация Twinby не требуется — анкета автоматически отмечена верифицированной.")
+
+
 def _like_limit_delay(error: _WebClientResponseError) -> int | None:
     if error.status_code not in (403, 429):
         return None
@@ -10302,6 +10429,8 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                 result = c.call("GET", DATING_SEARCH_PATH)
                 rounds += 1
                 last_poll_at = datetime.now(timezone.utc).isoformat()
+                if not acc.get("verified"):
+                    _mark_account_verified(label, acc, tee)
                 batch = _parse_feed(result)
                 if not batch:
                     retry_delay = LIKE_NETWORK_RETRY_SEC
