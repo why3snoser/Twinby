@@ -6360,11 +6360,8 @@ async function loadAccountsCache(cb){
 }
 
 function accountsForPreset(name){
-  const population=account=>PRESET_CITY_POPULATIONS[String(account.city||'').toLocaleLowerCase('ru')]||0;
   return Object.entries(ACCOUNTS_CACHE).filter(([,account])=>account.preset && presetGroup(account.preset)===presetGroup(name))
-    .sort(([,left],[,right])=>Number(Boolean(right.premium))-Number(Boolean(left.premium))
-      || population(right)-population(left)
-      || (left.preset_number||Infinity)-(right.preset_number||Infinity));
+    .sort(([,left],[,right])=>(right.preset_number||0)-(left.preset_number||0));
 }
 
 function reorderPresetAccounts(){
@@ -6436,7 +6433,7 @@ async function deletePresetAccount(button){
   const account=ACCOUNTS_CACHE[label];
   const preset=account?.preset;
   if(!preset || presetGroup(preset)!==OPEN_PRESET) return;
-  const number='№ '+account.preset_number;
+  const number=(card.querySelector('.account-number')?.textContent || '').trim() || ('№ '+account.preset_number);
   if(!confirm('Удалить сохранённую анкету '+number+' из «'+preset+'»?')) return;
   const status=card.querySelector('[data-remove-account-status]');
   button.disabled=true;
@@ -6747,7 +6744,7 @@ function renderPresets(){
   else document.getElementById('presetDetail').style.display='none';
 }
 
-function renderPresetAccountCard(label,a){
+function renderPresetAccountCard(label,a,displayNumber){
   const onboarded=a.onboarded===true;
   const jwt=a.jwt||'';
   return '<div class="acct-card" data-account-label="'+esc(label)+'" data-account-blocked="'+(a.moderation_status===3)+'"'
@@ -6755,7 +6752,7 @@ function renderPresetAccountCard(label,a){
     +(a.dead && a.moderation_status!==3?' style="opacity:.55"':'')
     +' onclick="openAccountModal(this.dataset.accountLabel)">'
     +'<div class="info"><button class="account-title" type="button" aria-haspopup="dialog">'
-    +'<span class="account-number">№ '+esc(a.preset_number)+' · </span>'
+    +'<span class="account-number">№ '+esc(displayNumber??a.preset_number)+' · </span>'
     +'<span data-account-name>'+esc(a.display_name||a.name||a.preset||'Аккаунт')+'</span></button>'
     +'<div class="hint" data-account-location'+(a.city?'':' hidden')+' onclick="if(event.target.closest(\'a\'))event.stopPropagation()">'+accountLocation(a)+'</div>'
     +'<div class="account-summary">'
@@ -6890,7 +6887,7 @@ function renderPresetDetail(){
     html+='<p class="hint">Пока ни одной анкеты. Нажми «Зарегать ещё» выше.</p>';
   }
   html+='<div id="presetAccountList">';
-  for(const [label,account] of accs) html+=renderPresetAccountCard(label,account);
+  accs.forEach(([label,account],index)=>{html+=renderPresetAccountCard(label,account,accs.length-index);});
 
   html+='</div></fieldset>';
   d.innerHTML=html;
