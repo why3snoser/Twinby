@@ -4354,7 +4354,7 @@ DEFAULTS = dict(token="", profile_only=False, name="", birthday="", gender="m",
                 about="", height="", city_id="", city_name="", latitude="", longitude="", religion_id="",
                 education="", children="", alcohol="", smoking="",
                 language=[], interest=[], cities=[], zodiac=True, zodiac_touch=False, dry_run=False,
-                action_user_id="", fetch_count=10, filter_gender="", banwords=[], extra_photo_count=0, photo_uniq=False,
+                action_user_id="", fetch_count=10, filter_gender="", banwords=[], extra_photo_count=0, photo_uniq=True,
                 age_min="", age_max="", height_min="", height_max="", random_profile=False)
 
 
@@ -4523,16 +4523,32 @@ def _uniquify_photo(data: bytes, fname: str, mime: str, tee=None) -> tuple[bytes
         return data, fname, mime
 
 
-def _try_random_photo(c, tee, uniq: bool = False) -> str:
+def _try_random_photo(c, tee, uniq: bool = False, avoid: set[str] | None = None) -> str:
     """Случайно берёт фото из пула (Настройки); если сервер отклоняет ("Bad
     photo", 403 -> RuntimeError из WebClient.call) — пробует следующее
-    случайное, пока не найдёт подходящее или не исчерпает пул."""
+    случайное, пока не найдёт подходящее или не исчерпает пул.
+    avoid — имена файлов, уже отданные другим анкетам в этой же пачке регистрации
+    (см. _bulk_register_worker); пока в пуле есть ещё нетронутые фото, берём их
+    в первую очередь, чтобы 5 анкет пачки не получали одно и то же лицо. Если же
+    пул меньше пачки и повтор неизбежен — файл из avoid ВСЕГДА уникализируется
+    (зеркало/яркость/шум), даже если галочка "Уникализировать" выключена."""
     import random
     files = _list_photo_pool()
     if not files:
         tee("  пул фото пуст — нечего загружать")
         return False
-    random.shuffle(files)
+    if avoid:
+        fresh = [f for f in files if f not in avoid]
+        stale = [f for f in files if f in avoid]
+        random.shuffle(fresh)
+        random.shuffle(stale)
+        if fresh:
+            tee(f"  фото: {len(fresh)} из {len(files)} ещё не использованы в этой пачке — беру из них")
+        else:
+            tee("  фото: пул пачки исчерпан, беру повтор, но уникализирую")
+        files = fresh + stale
+    else:
+        random.shuffle(files)
     for fname in files:
         path = PHOTO_POOL_DIR / fname
         try:
@@ -4544,7 +4560,7 @@ def _try_random_photo(c, tee, uniq: bool = False) -> str:
         if not mime or not data:
             continue
         send_name = fname
-        if uniq:
+        if uniq or (avoid is not None and fname in avoid):
             data, send_name, mime = _uniquify_photo(data, fname, mime, tee)
         try:
             c.call("POST", tw.API["photo"], data={"order": PHOTO_ORDER},
@@ -4586,10 +4602,13 @@ def _photo_sha1(path: Path) -> str:
         return ""
 
 
-def _upload_extra_photos(c, settings: dict, tee, main_photo: str = "", uniq: bool = False) -> int:
+def _upload_extra_photos(c, settings: dict, tee, main_photo: str = "", uniq: bool = False,
+                          avoid: set[str] | None = None) -> int:
     """После главного фото ставит в анкету extra_photo_count РАЗНЫХ случайных фото из пула доп. фото.
     Отклонённое сервером («Bad photo») пропускается и берётся следующее случайное. Если подходящих
-    не хватило — анкета остаётся с тем, что приняли (регистрация из-за этого не падает)."""
+    не хватило — анкета остаётся с тем, что приняли (регистрация из-за этого не падает).
+    avoid — как в _try_random_photo: доп. фото, уже использованные другими анкетами этой же
+    пачки регистрации, пробуем в последнюю очередь и принудительно уникализируем."""
     import random
     wanted = _extra_photo_count(settings)
     if not wanted:
@@ -4609,8 +4628,16 @@ def _upload_extra_photos(c, settings: dict, tee, main_photo: str = "", uniq: boo
         if not files:
             tee("  в доп. пуле остались только копии главного фото — доп. фото не добавлены")
             return 0
-    random.shuffle(files)
+    if avoid:
+        fresh = [f for f in files if f not in avoid]
+        stale = [f for f in files if f in avoid]
+        random.shuffle(fresh)
+        random.shuffle(stale)
+        files = fresh + stale
+    else:
+        random.shuffle(files)
     accepted = 0
+    used_this_account: list[str] = []
     for fname in files:
         if accepted >= wanted:
             break
@@ -4625,7 +4652,7 @@ def _upload_extra_photos(c, settings: dict, tee, main_photo: str = "", uniq: boo
             continue
         order = EXTRA_PHOTO_FIRST_ORDER + accepted
         send_name = fname
-        if uniq:
+        if uniq or (avoid is not None and fname in avoid):
             data, send_name, mime = _uniquify_photo(data, fname, mime, tee)
         try:
             result = c.call("POST", tw.API["photo"], data={"order": str(order), "type": "photo"},
@@ -4636,8 +4663,11 @@ def _upload_extra_photos(c, settings: dict, tee, main_photo: str = "", uniq: boo
             tee(f"  доп. фото отклонено ({fname}): {e}")
             continue
         accepted += 1
+        used_this_account.append(fname)
         answer = result if isinstance(result, dict) else {}
         tee(f"  доп. фото {accepted}/{wanted} принято: {fname} (order={order}; сервер вернул order={answer.get('order')}, id={answer.get('id')})")
+    if avoid is not None:
+        avoid.update(used_this_account)
     if accepted < wanted:
         tee(f"  доп. фото: добавлено {accepted} из {wanted} — в пуле не хватило подходящих")
     return accepted
@@ -4863,13 +4893,17 @@ def _is_transient_text(text: str) -> bool:
 ONBOARDING_ATTEMPTS = 3
 
 
-def _run_full_onboarding(c, settings: dict, tee, *, preset: str, label: str, feed_filter: dict) -> dict:
+def _run_full_onboarding(c, settings: dict, tee, *, preset: str, label: str, feed_filter: dict,
+                          photo_usage: dict | None = None) -> dict:
     """Полный онбординг с повтором при таймаутах/сетевых сбоях прокси (до ONBOARDING_ATTEMPTS раз).
-    Если все попытки упали, спрашивает у Twinby реальный статус: onboardingCompleted=true → считаем пройденным."""
+    Если все попытки упали, спрашивает у Twinby реальный статус: onboardingCompleted=true → считаем пройденным.
+    photo_usage — общий на всю пачку регистрации {"main": set(), "extra": set()} (см. _bulk_register_worker),
+    чтобы разные анкеты одной пачки не получали одинаковые фото."""
     last_error = ""
     for attempt in range(1, ONBOARDING_ATTEMPTS + 1):
         try:
-            res = _run_full_onboarding_once(c, settings, tee, preset=preset, label=label, feed_filter=feed_filter)
+            res = _run_full_onboarding_once(c, settings, tee, preset=preset, label=label, feed_filter=feed_filter,
+                                             photo_usage=photo_usage)
         except _AccountBlockedError:
             raise
         except Exception as exc:
@@ -4895,7 +4929,8 @@ def _run_full_onboarding(c, settings: dict, tee, *, preset: str, label: str, fee
     return {"ok": False, "error": last_error or "Онбординг не завершился."}
 
 
-def _run_full_onboarding_once(c, settings: dict, tee, *, preset: str, label: str, feed_filter: dict) -> dict:
+def _run_full_onboarding_once(c, settings: dict, tee, *, preset: str, label: str, feed_filter: dict,
+                               photo_usage: dict | None = None) -> dict:
     """Полная регистрация анкеты (как раньше делала вкладка «Онбординг»),
     но данные берутся из Settings (одинаковые для всех анкет пресета), фото —
     случайное из пула с ретраями, видео-верификация — тоже из пула, до 3
@@ -4941,11 +4976,15 @@ def _run_full_onboarding_once(c, settings: dict, tee, *, preset: str, label: str
     city = _set_onboarding_city(c, settings, preset, label, tee)
 
     uniq = bool(settings.get("photo_uniq"))
-    main_photo = _try_random_photo(c, tee, uniq)
+    main_avoid = photo_usage.get("main") if photo_usage is not None else None
+    extra_avoid = photo_usage.get("extra") if photo_usage is not None else None
+    main_photo = _try_random_photo(c, tee, uniq, avoid=main_avoid)
     if not main_photo:
         return {"ok": False, "error": "Ни одно фото из пула не было принято сервером (или пул пуст)."}
+    if main_avoid is not None:
+        main_avoid.add(main_photo)
     try:
-        _upload_extra_photos(c, settings, tee, main_photo, uniq)
+        _upload_extra_photos(c, settings, tee, main_photo, uniq, avoid=extra_avoid)
     except (PresetRequestStopped, _AccountBlockedError):
         raise
     except Exception as e:
@@ -8360,6 +8399,10 @@ def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: di
     import random as _random
     log = job["log"]
     stop_event: threading.Event = job.get("stop_event") or threading.Event()
+    # Общий на всю пачку трекер уже отданных фото — чтобы 5 анкет одного запуска
+    # не получали одно и то же главное фото (регистрация тут всегда последовательная,
+    # поток один, гонок за это множество нет).
+    photo_usage = {"main": set(), "extra": set()}
 
     def say(msg: str) -> None:
         log.append(msg)
@@ -8428,7 +8471,7 @@ def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: di
                         raise _AccountBlockedError(ACCOUNT_BLOCKED_MESSAGE)
                     c = _make_web_client(r["jwt"], False, tee, proxy=proxy)
                     res = _run_full_onboarding(c, settings, tee, preset=label_prefix,
-                                               label=label, feed_filter=feed_filter)
+                                               label=label, feed_filter=feed_filter, photo_usage=photo_usage)
                     onboard_ok = bool(res.get("ok"))
                     onboard_error = res.get("error", "") if not onboard_ok else ""
                     video_ok = bool(res.get("video_verified"))
@@ -8576,7 +8619,7 @@ def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: di
                         raise _AccountBlockedError(ACCOUNT_BLOCKED_MESSAGE)
                     c = _make_web_client(r["jwt"], False, tee, proxy=proxy)
                     res = _run_full_onboarding(c, settings, tee, preset=label_prefix,
-                                               label=label, feed_filter=feed_filter)
+                                               label=label, feed_filter=feed_filter, photo_usage=photo_usage)
                     onboard_ok = bool(res.get("ok"))
                     onboard_error = res.get("error", "") if not onboard_ok else ""
                     video_ok = bool(res.get("video_verified"))
