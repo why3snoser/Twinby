@@ -6769,19 +6769,19 @@ function renderPresetAccountCard(label,a){
     +'<span data-like-status></span><span class="preset-limit-countdown" data-like-countdown hidden></span></div>'
     +'<div class="hint" data-broadcast-progress hidden></div>'
     +(a.vk_id?'<span class="jwt">Номер: '+esc(a.vk_id)+'</span>':'')
-    +(a.email?'<span class="jwt">Email: '+esc(a.email)+'</span>':'')+'</div>'
+    +(a.email?'<span class="jwt">Email: '+esc(a.email)+'</span><span class="jwt" data-email-code-status hidden></span>':'')+'</div>'
     +'<div class="account-actions" onclick="event.stopPropagation()">'
     +'<button class="copy-btn" type="button" data-copy="'+esc(jwt)+'" onclick="copyText(this)"'
     +(jwt?'':' disabled')+'>Copy JWT</button>'
-    +'<button class="copy-btn" type="button" data-vk-field="vk_id" onclick="copyVkField(this)"'
-    +(a.vk_id?'':' disabled')+'>Копировать номер</button>'
-    +'<button class="copy-btn" type="button" data-vk-field="vk_pass" onclick="copyVkField(this)"'
-    +(a.vk_pass?'':' disabled')+'>Копировать пароль</button>'
+    +(a.email?'':'<button class="copy-btn" type="button" data-vk-field="vk_id" onclick="copyVkField(this)"'
+    +(a.vk_id?'':' disabled')+'>Копировать номер</button>')
+    +(a.email?'':'<button class="copy-btn" type="button" data-vk-field="vk_pass" onclick="copyVkField(this)"'
+    +(a.vk_pass?'':' disabled')+'>Копировать пароль</button>')
     +(a.email?'<button class="copy-btn" type="button" data-copy="'+esc(a.email)+'" onclick="copyText(this)">Копировать email</button>':'')
     +(a.email?'<button class="copy-btn" type="button" onclick="checkAccountEmailCode(this)">Код с почты</button>':'')
     +'<button class="copy-btn danger" type="button" onclick="deletePresetAccount(this)">Удалить анкету</button>'
     +'<span class="err" data-remove-account-status role="status" hidden></span>'
-    +(a.email?'<span class="err" data-email-code-status role="status" hidden></span>':'')+'</div></div>';
+    +'</div></div>';
 }
 
 function renderPresetDetail(){
