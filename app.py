@@ -6080,6 +6080,7 @@ PAGE_PRESETS = r"""
 <div id="presetCleanupLog" class="hint" role="status" style="margin-bottom:10px"></div>
 <div id="presetsList"></div>
 <div id="presetDetail" style="display:none"></div>
+<button type="button" class="go" onclick="clearPresetLog()" style="margin-bottom:6px">Очистить лог</button>
 <div id="presetLog" class="preset-log" aria-label="Журнал пресета"></div>
 <details id="presetDiagnostics" class="preset-log-diagnostics" hidden>
   <summary>Замеры скорости</summary>
@@ -6801,6 +6802,13 @@ function quickAddAccounts(){
 
 function logMsg(msg, kind){
   appendPresetLog([msg], kind);
+}
+
+function clearPresetLog(){
+  const el = document.getElementById('presetLog');
+  const timings = document.getElementById('presetTimingLog');
+  if (el) el.innerHTML = '';
+  if (timings) timings.innerHTML = '';
 }
 
 function presetLogLevel(message){
@@ -9902,11 +9910,14 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                             # Дизлайкаем явно (не просто скип): без этого Twinby продолжает
                             # предлагать её в ленте снова и снова (сервер не знает, что её отклонили),
                             # и лента быстро упирается в один и тот же повторяющийся набор кандидатов.
+                            # "Conflict" (400) значит "решение по этой анкете уже есть" — это не
+                            # ошибка и не повод спамить лог на каждого кандидата, молча пропускаем.
                             try:
                                 c.call("POST", DATING_ACTION_PATH, json={"user": candidate_id, "type": 1})
                             except Exception as exc:
-                                tee(f"Не удалось дизлайкнуть старую анкету {candidate_id}: "
-                                    f"{type(exc).__name__}: {str(exc)[:120]}")
+                                if "Conflict" not in str(exc):
+                                    tee(f"Не удалось дизлайкнуть старую анкету {candidate_id}: "
+                                        f"{type(exc).__name__}: {str(exc)[:120]}")
                             handled_candidates.add(candidate_id)
                             skipped_candidate_ids.add(candidate_id)
                             skipped += 1
@@ -9919,8 +9930,9 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                             try:
                                 c.call("POST", DATING_ACTION_PATH, json={"user": candidate_id, "type": 1})
                             except Exception as exc:
-                                tee(f"Не удалось дизлайкнуть анкету {candidate_id}: "
-                                    f"{type(exc).__name__}: {str(exc)[:120]}")
+                                if "Conflict" not in str(exc):
+                                    tee(f"Не удалось дизлайкнуть анкету {candidate_id}: "
+                                        f"{type(exc).__name__}: {str(exc)[:120]}")
                             handled_candidates.add(candidate_id)
                             skipped_candidate_ids.add(candidate_id)
                             skipped += 1
