@@ -432,6 +432,7 @@ button:disabled { opacity: .5; cursor: default; }
 .account-status[data-state="ok"] { color: var(--success); }
 .account-status[data-state="no"] { color: var(--muted); }
 .account-status[data-state="run"] { color: var(--warn); }
+.account-status[data-state="banned"] { color: var(--danger); }
 select.preset-select { min-width: 160px; }
 pre { max-height: 300px; padding: 14px; overflow: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--field); color: var(--ink); font: 13px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 10px; }
 .drop { border: 1px dashed var(--line); border-radius: var(--site-radius); padding: 16px; text-align: center; color: var(--muted); cursor: pointer; font-size: 13px; transition: border-color .2s, color .2s; }

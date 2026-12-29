@@ -10,7 +10,7 @@ from pathlib import Path
 from mamba_actions import (
     MambaAccount, ENABLE_LIKES, ENABLE_MESSAGES,
     LIKE_DELAY_MIN, LIKE_DELAY_MAX, MSG_DELAY_MIN, MSG_DELAY_MAX, MESSAGE_TEXT,
-    AGE_DAYS_MAX, get_id_min,
+    AGE_DAYS_MAX, get_id_min, AccountBannedError,
 )
 
 ACCOUNTS_FILE = Path(__file__).parent / "accounts.json"
@@ -48,6 +48,14 @@ def human_sleep(mn, mx, stop_event=None):
     _interruptible_sleep(random.uniform(mn, mx), stop_event)
 
 
+def _mark_banned(profile_id):
+    accounts = _load_json(ACCOUNTS_FILE, {})
+    pid = str(profile_id)
+    if pid in accounts:
+        accounts[pid]["banned"] = True
+        _save_json(ACCOUNTS_FILE, accounts)
+
+
 def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int = 45,
                 gender: str = "M", location: str | None = None, stop_event=None,
                 reg_age_days: int = AGE_DAYS_MAX,
@@ -65,7 +73,15 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
     try:
         if not location:
             loc = m.get_location_current()
-            location = loc.get("location") or "3159_4312_4400_0"
+            # ПОДТВЕРЖДЕНО живым тестом (2026-12-29): get_location_current() гео по IP
+            # прокси часто резолвит только страну без города ("3159_0_0_0") — раньше
+            # проверялась только truthy-строка, а она такой "пустой город" не отлавливала,
+            # и лента кандидатов молча оставалась пустой. Теперь откатываемся на дефолт,
+            # если город (city) реально не определился, а не только если location вовсе пуст.
+            if loc.get("location") and loc.get("city"):
+                location = loc["location"]
+            else:
+                location = "3159_4312_4400_0"
             print(f"[geo] текущая локация: {location} ({loc.get('cityName')})")
 
         id_min = get_id_min(reg_age_days) if reg_age_days > 0 else None
@@ -122,7 +138,13 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
                 if id_min is not None and uid < id_min:
                     continue  # анкета зарегистрирована раньше разрешённого
 
-                result = m.like(photo_id)
+                try:
+                    result = m.like(photo_id)
+                except AccountBannedError as e:
+                    print(f"[!] Анкета заблокирована Mamba: {e} — дальше не пытаюсь")
+                    _mark_banned(acc["profile_id"])
+                    _save_json(LIKES_LOG, likes_log)
+                    return
                 ok = result is not None
                 if ok:
                     likes_done += 1
@@ -149,6 +171,65 @@ def run_account(acc: dict, max_likes: int = 50, age_from: int = 18, age_to: int 
         print(f"[done] лайков: {likes_done}, сообщений: {msgs_sent}")
     finally:
         m.close()
+
+
+BROADCAST_LOG = Path(__file__).parent / "broadcast_log.json"
+
+
+def run_broadcast_for_preset(accounts: dict, preset_name: str, texts: list[str],
+                              stop_event=None, poll_delay_sec: tuple[float, float] = (60, 120),
+                              msg_delay_sec: tuple[float, float] = (5, 15)) -> None:
+    """Рассылка 1 в 1 как в Twinby: по всем верифицированным анкетам пресета ищем
+    мэтчи, кому мы ЕЩЁ не писали (отдельный от сообщений-при-лайке лог, чтобы не
+    задублировать), и шлём им одно случайное сообщение из списка. Крутится, пока
+    не остановят — новые мэтчи могут появляться в любой момент, это не разовая
+    задача, как сам лайкинг."""
+    texts = [t for t in (texts or []) if t.strip()]
+    if not texts:
+        print("[!] список сообщений рассылки пуст — нечего отправлять")
+        return
+    members = [(pid, acc) for pid, acc in accounts.items()
+               if acc.get("preset") == preset_name and acc.get("telegram_verified")]
+    if not members:
+        print("[!] в пресете нет подтверждённых анкет")
+        return
+    while not (stop_event and stop_event.is_set()):
+        sent_this_round = 0
+        log = _load_json(BROADCAST_LOG, {})
+        for pid, acc in members:
+            if stop_event and stop_event.is_set():
+                break
+            m = MambaAccount(acc)
+            try:
+                matches = m.get_matches()
+            except Exception as e:
+                print(f"[{pid}] не смог получить мэтчи: {e}")
+                continue
+            finally:
+                m.close()
+            already = set(log.get(pid, []))
+            for uid in matches:
+                if stop_event and stop_event.is_set():
+                    break
+                if uid in already:
+                    continue
+                text = random.choice(texts)
+                m2 = MambaAccount(acc)
+                try:
+                    ok = m2.send_message(uid, text)
+                finally:
+                    m2.close()
+                already.add(uid)
+                log[pid] = sorted(already)
+                _save_json(BROADCAST_LOG, log)
+                if ok:
+                    sent_this_round += 1
+                    print(f"[{pid}] -> {uid}: отправлено")
+                else:
+                    print(f"[{pid}] -> {uid}: ошибка отправки")
+                _interruptible_sleep(random.uniform(*msg_delay_sec), stop_event)
+        print(f"[раунд] отправлено {sent_this_round}, жду новых мэтчей...")
+        _interruptible_sleep(random.uniform(*poll_delay_sec), stop_event)
 
 
 def main():

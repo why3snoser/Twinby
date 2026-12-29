@@ -334,7 +334,8 @@ async function refreshAccounts() {
       .concat(presetNames.map(p => `<option value="${esc(p)}" ${p === a.preset ? "selected" : ""}>${esc(p)}</option>`));
     const status = a.running
       ? '<span class="account-status" data-state="run">лайкает</span>'
-      : (a.telegram_verified ? '<span class="account-status" data-state="ok">Подтверждена</span>' : '<span class="account-status" data-state="no">Без подтверждения</span>');
+      : (a.banned ? '<span class="account-status" data-state="banned">Заблокирована</span>'
+        : (a.telegram_verified ? '<span class="account-status" data-state="ok">Подтверждена</span>' : '<span class="account-status" data-state="no">Без подтверждения</span>'));
     return `
     <div class="acct-card">
       <div class="info">
@@ -347,6 +348,7 @@ async function refreshAccounts() {
           ? `<button class="go danger small" onclick="stopLike('${a.profile_id}')">Стоп</button>`
           : `<button class="go alt small" onclick="startLike('${a.profile_id}')" ${a.telegram_verified ? '' : 'disabled'}>Лайкать</button>`}
         <button class="go alt small" onclick="showLog('${a.profile_id}')">Логи</button>
+        <button class="go small danger" onclick="deleteAccount('${a.profile_id}')">Удалить</button>
       </div>
     </div>`;
   }).join("");
@@ -355,6 +357,14 @@ async function refreshAccounts() {
 
 async function setPreset(pid, preset) {
   await j(`/api/accounts/${pid}/preset`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({preset})});
+}
+
+async function deleteAccount(pid) {
+  if (!confirm(`Удалить анкету #${pid} насовсем? Это нельзя отменить.`)) return;
+  const r = await j(`/api/accounts/${pid}/delete`, {method: "POST"});
+  if (!r.ok) { alert(r.error); return; }
+  refreshAccounts();
+  refreshPresets();
 }
 
 async function startLike(pid) {
@@ -418,6 +428,10 @@ function pollRegister() {
 // ---------------- пресеты ----------------
 const presetPollTimers = Object.create(null);
 const presetLogs = new Map();
+const presetBroadcastPollTimers = Object.create(null);
+const presetBroadcastLogs = new Map();
+const presetLikePollTimers = Object.create(null);
+const presetLikeLogs = new Map();
 const membersByPreset = new Map();
 let memberDataReady = false;
 const presetList = document.getElementById("presetList");
@@ -493,17 +507,20 @@ function renderPresetMembers() {
           <button class="go small alt" data-member-action="restore">Вернуть</button>
         </li>` : "";
       }
+      const statusLabel = a.banned ? "Заблокирована" : (a.telegram_verified ? "Подтверждена" : "Без подтверждения");
+      const statusState = a.banned ? "banned" : (a.telegram_verified ? "ok" : "no");
       return `<li class="preset-person" data-member-id="${esc(id)}">
         <span class="identity"><strong>${esc(a.name || "Без имени")}</strong><small>№ ${esc(a.profile_id)}</small></span>
         <span class="account-summary">
           <span>Лайки <b>${esc(a.likes)}</b></span>
-          <span class="account-status" data-state="${a.telegram_verified ? "ok" : "no"}">${a.telegram_verified ? "Подтверждена" : "Без подтверждения"}</span>
+          <span class="account-status" data-state="${statusState}">${statusLabel}</span>
           ${a.running ? '<span class="account-status" data-state="run">Активна</span>' : ""}
         </span>
         <div class="member-actions">
           <button class="go small alt" data-member-action="details">Подробнее</button>
           <button class="go small alt" data-member-action="copy">Копировать ID</button>
           <button class="go small alt" data-member-action="hide">Скрыть</button>
+          <button class="go small danger" data-member-action="delete">Удалить</button>
         </div>
       </li>`;
     }).join("") || (members.length ? '<li class="hint">Все анкеты скрыты на этом устройстве.</li>' : '<li class="hint">В этом пресете пока нет анкет.</li>');
@@ -538,6 +555,14 @@ presetList.addEventListener("click", async event => {
     } catch { await openProfile(account, true); }
     return;
   }
+  if (action === "delete") {
+    if (!confirm(`Удалить анкету «${account.name || id}» (#${id}) насовсем? Это нельзя отменить.`)) return;
+    const r = await j(`/api/accounts/${id}/delete`, {method: "POST"});
+    if (!r.ok) { alert(r.error); return; }
+    refreshAccounts();
+    refreshPresets();
+    return;
+  }
   if (action === "hide") hiddenProfiles.add(id);
   else if (action === "restore") hiddenProfiles.delete(id);
   else return;
@@ -560,6 +585,8 @@ presetList.addEventListener("click", event => {
     case "register": return registerPreset(name, id);
     case "start": return startPresetLike(name);
     case "stop": return stopPresetLike(name);
+    case "broadcast-start": return startPresetBroadcast(name);
+    case "broadcast-stop": return stopPresetBroadcast(name);
     case "save": return savePreset(name, id);
     case "delete": return deletePreset(name);
   }
@@ -587,6 +614,7 @@ async function refreshPresets(preferredName) {
     const running = d.running_counts[name] || 0;
     const likes = d.likes_counts[name] || 0;
     const registering = (d.registering || []).includes(name);
+    const broadcasting = (d.broadcasting || []).includes(name);
     const id = presetId(name);
     return `
     <details class="preset-card" name="preset-cards" data-preset="${esc(name)}" ${name === openName ? "open" : ""}>
@@ -597,9 +625,21 @@ async function refreshPresets(preferredName) {
       <div class="preset-body">
       <div class="row end">
         <div><label class="l" for="${id}_regCount">Добавить анкет</label><input class="reg-count" type="number" id="${id}_regCount" min="1" max="20" placeholder="1"></div>
+        <div><label class="l" for="${id}_regDelay">Пауза между анкетами</label>
+          <select id="${id}_regDelay">
+            <option value="0">сразу</option>
+            <option value="5">5 мин</option>
+            <option value="10">10 мин</option>
+            <option value="15">15 мин</option>
+            <option value="20">20 мин</option>
+            <option value="60">1 час</option>
+          </select>
+        </div>
         <button class="go alt small" id="${id}_regBtn" ${registering ? "disabled" : ""} data-action="register">Зарегистрировать</button>
         <button class="go small" id="${id}_start" data-action="start" ${running ? "hidden" : ""} ${verified ? "" : "disabled"}>Лайкать всеми анкетами</button>
         <button class="go danger small" id="${id}_stop" data-action="stop" ${running ? "" : "hidden"}>Стоп</button>
+        <button class="go small" id="${id}_bcStart" data-action="broadcast-start" ${broadcasting ? "hidden" : ""} ${verified ? "" : "disabled"}>Рассылка</button>
+        <button class="go danger small" id="${id}_bcStop" data-action="broadcast-stop" ${broadcasting ? "" : "hidden"}>Стоп рассылки</button>
       </div>
       <div class="preset-filters">
         <label>Кого искать<select id="${id}_gender"><option value="M" ${c.gender==="M"?"selected":""}>Мужчин</option><option value="F" ${c.gender==="F"?"selected":""}>Женщин</option></select></label>
@@ -609,6 +649,11 @@ async function refreshPresets(preferredName) {
         <label>Лимит лайков<input type="number" id="${id}_max" value="${esc(c.max_likes)}"></label>
         <button class="go alt small" data-action="save">Сохранить фильтр</button>
         <button class="go danger small" data-action="delete">Удалить пресет</button>
+      </div>
+      <div class="preset-filters" style="grid-template-columns:1fr">
+        <label>Тексты рассылки мэтчам без ответа — по одному на строку, уйдёт случайный (вставляй пасты сюда)
+          <textarea id="${id}_broadcastTexts" rows="3" placeholder="Привет! Как дела?&#10;Привет, рада знакомству!">${esc((c.broadcast_texts || []).join("\n"))}</textarea>
+        </label>
       </div>
       <section class="preset-roster">
         <h3>Анкеты этого пресета (<span class="member-count">${count}</span>)</h3>
@@ -622,12 +667,16 @@ async function refreshPresets(preferredName) {
         <p class="hint member-hint" role="status"></p>
       </section>
       <pre class="preset-log" id="${id}_regLog" ${registering || presetLogs.has(name) ? "" : "hidden"}>${esc(presetLogs.get(name) || "")}</pre>
+      <pre class="preset-log" id="${id}_likeLog" ${running || presetLikeLogs.has(name) ? "" : "hidden"}>${esc(presetLikeLogs.get(name) || "")}</pre>
+      <pre class="preset-log" id="${id}_bcLog" ${broadcasting || presetBroadcastLogs.has(name) ? "" : "hidden"}>${esc(presetBroadcastLogs.get(name) || "")}</pre>
       </div>
     </details>`;
   }).join("");
   renderPresetMembers();
   names.forEach(name => {
     if ((d.registering || []).includes(name)) pollPresetRegister(name);
+    if ((d.broadcasting || []).includes(name)) pollPresetBroadcast(name);
+    if (d.running_counts[name] > 0) pollPresetLike(name);
   });
 }
 
@@ -650,6 +699,11 @@ async function refreshPresetStatsOnly() {
     const stop = document.getElementById(id + "_stop");
     if (start) { start.hidden = !!running; start.disabled = !verified; }
     if (stop) stop.hidden = !running;
+    const broadcasting = (d.broadcasting || []).includes(name);
+    const bcStart = document.getElementById(id + "_bcStart");
+    const bcStop = document.getElementById(id + "_bcStop");
+    if (bcStart) { bcStart.hidden = broadcasting; bcStart.disabled = !verified; }
+    if (bcStop) bcStop.hidden = !broadcasting;
     const regBtn = document.getElementById(id + "_regBtn");
     if (regBtn) regBtn.disabled = (d.registering || []).includes(name);
   });
@@ -676,8 +730,9 @@ function pollPresetRegister(name) {
 
 async function registerPreset(name, id) {
   const count = numOrUndef(id + "_regCount") || 1;
+  const delay_minutes = Number(document.getElementById(id + "_regDelay").value) || 0;
   const r = await j(`/api/presets/${encodeURIComponent(name)}/register`,
-    {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({count})});
+    {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({count, delay_minutes})});
   if (!r.ok) { alert(r.error); return; }
   refreshPresets();
 }
@@ -685,12 +740,61 @@ async function registerPreset(name, id) {
 async function startPresetLike(name) {
   const r = await j(`/api/presets/${encodeURIComponent(name)}/like/start`, {method: "POST"});
   if (!r.ok) { alert(r.error); return; }
+  pollPresetLike(name);
   refreshPresets();
+}
+
+function pollPresetLike(name) {
+  const id = presetId(name);
+  clearInterval(presetLikePollTimers[name]);
+  presetLikePollTimers[name] = setInterval(async () => {
+    const d = await j(`/api/presets/${encodeURIComponent(name)}/like/log`);
+    const box = document.getElementById(id + "_likeLog");
+    if (!box) { clearInterval(presetLikePollTimers[name]); return; }
+    box.hidden = false;
+    box.textContent = d.text;
+    presetLikeLogs.set(name, box.textContent);
+    box.scrollTop = box.scrollHeight;
+    if (!d.running) clearInterval(presetLikePollTimers[name]);
+  }, 1500);
 }
 
 async function stopPresetLike(name) {
   await j(`/api/presets/${encodeURIComponent(name)}/like/stop`, {method: "POST"});
   refreshPresets();
+}
+
+async function startPresetBroadcast(name) {
+  const id = presetId(name);
+  const config = readPresetForm(id);
+  await j("/api/presets/save", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name, config})});
+  const r = await j(`/api/presets/${encodeURIComponent(name)}/broadcast/start`, {method: "POST"});
+  if (!r.ok) { alert(r.error); return; }
+  pollPresetBroadcast(name);
+  refreshPresets();
+}
+
+async function stopPresetBroadcast(name) {
+  await j(`/api/presets/${encodeURIComponent(name)}/broadcast/stop`, {method: "POST"});
+  refreshPresets();
+}
+
+function pollPresetBroadcast(name) {
+  const id = presetId(name);
+  clearInterval(presetBroadcastPollTimers[name]);
+  presetBroadcastPollTimers[name] = setInterval(async () => {
+    const d = await j(`/api/presets/${encodeURIComponent(name)}/broadcast/status`);
+    const box = document.getElementById(id + "_bcLog");
+    if (!box) { clearInterval(presetBroadcastPollTimers[name]); return; }
+    box.hidden = false;
+    box.textContent = d.log.join("\n");
+    presetBroadcastLogs.set(name, box.textContent);
+    box.scrollTop = box.scrollHeight;
+    if (!d.running) {
+      clearInterval(presetBroadcastPollTimers[name]);
+      refreshPresets();
+    }
+  }, 1500);
 }
 
 function readPresetForm(id) {
@@ -700,6 +804,7 @@ function readPresetForm(id) {
     age_to: numOrUndef(id + "_ageTo"),
     reg_age_days: numOrUndef(id + "_regDays"),
     max_likes: numOrUndef(id + "_max"),
+    broadcast_texts: document.getElementById(id + "_broadcastTexts").value.split("\n").map(s => s.trim()).filter(Boolean),
   };
 }
 

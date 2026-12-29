@@ -230,6 +230,7 @@ from jinja2.utils import htmlsafe_json_dumps
 from curl_cffi import requests as cffi_requests
 from curl_cffi import CurlHttpVersion
 import httpx
+from multitempmail import TempMailClient
 
 # This copy lives one directory below the shared project helpers.
 APP_DIR = Path(__file__).resolve().parent
@@ -1030,6 +1031,8 @@ LANGUAGES = [["753298335899156481", "Азербайджанский"], ["7532983
 # -----------------------------------------------------------------------------------------------
 
 AUTH_VK_PATH = "/api/auth/v2/oauth/by-token"   # прямой VK access token → JWT
+AUTH_EMAIL_INIT_PATH = "/api/auth/v3/auth/init"
+AUTH_EMAIL_CONFIRM_PATH = "/api/auth/v2/auth/confirm"
 DATING_SEARCH_PATH = "/api/users/search/?size=100"  # GET → список анкет для свайпа; 100 — подтверждённый максимум
 # сервера (size=150 отвечает 400 "The size must not exceed 100"); на size=50 часть
 # кандидатов (в т.ч. самых свежих по регистрации) сервер просто не отдаёт за пачку.
@@ -1776,6 +1779,88 @@ def _register_vk_token(vk_token: str, proxy: str = "", *, raise_connection_error
 
     return {"ok": True, "jwt": jwt_token, "user_id": user_id, "name": user_name,
             "refresh_token": data.get("refreshToken", ""), "moderation_status": moderation_status}
+
+
+def _register_email_code(proxy: str = "", *, raise_connection_error: bool = False,
+                          otp_timeout: float = 180.0) -> dict:
+    """Регистрация/вход через email+код — альтернатива VK-токену (когда пул токенов
+    пуст, или просто по выбору). ПОДТВЕРЖДЕНО живым HAR (twinby.ru/app, веб-клиент,
+    2026-12-29) и дважды живым тестом полного цикла:
+      GET  /api/auth/v3/auth/providers/all -> provider "email" (isOAuth=false) есть.
+      POST /api/auth/v3/auth/init {"login","provider":"email","codeSender":"email"} -> 202,
+           код приходит на почту.
+      POST /api/auth/v2/auth/confirm?refreshTokenInCookie=true {"login","provider":"email","code"}
+           -> 200 {"accessToken","refreshToken"} — тот же формат JWT, что и у VK-пути,
+           дальше весь онбординг идёт один в один (GET /api/users/me/ тоже отдаёт
+           такую же НЕобёрнутую форму, без "data", как и для VK-аккаунтов).
+    Почту берём через multitempmail/catchmail — тот же бесплатный провайдер, что уже
+    год рабочий для похожей задачи в Mamba (mamba/mail_tm.py); temp-mail.io и
+    10minutemail не трогаем — по словам пользователя, они то в чёрных списках, то
+    не отвечают."""
+    client_kw: dict = {"timeout": 30}
+    if proxy:
+        client_kw["proxy"] = proxy
+    email, jwt_token, data = "", "", {}
+    try:
+        mail_client = TempMailClient("catchmail")
+        mailbox = mail_client.create()
+        email = mailbox.address
+        with httpx.Client(**client_kw) as client:
+            resp = client.post(
+                f"{tw.BASE}{AUTH_EMAIL_INIT_PATH}",
+                json={"login": email, "provider": "email", "codeSender": "email"},
+                headers={"User-Agent": tw.UA, "Accept": "application/json",
+                         "Content-Type": "application/json"},
+            )
+            if resp.status_code >= 400:
+                return {"ok": False, "error": f"init статус {resp.status_code}: {resp.text[:300]}"}
+
+            try:
+                code = mail_client.wait_for_otp(mailbox, timeout=otp_timeout)
+            except Exception as e:
+                return {"ok": False, "error": f"не дождался кода на {email}: {e}"}
+
+            resp = client.post(
+                f"{tw.BASE}{AUTH_EMAIL_CONFIRM_PATH}",
+                params={"refreshTokenInCookie": "true"},
+                json={"login": email, "provider": "email", "code": code},
+                headers={"User-Agent": tw.UA, "Accept": "application/json",
+                         "Content-Type": "application/json"},
+            )
+            if resp.status_code >= 400:
+                return {"ok": False, "error": f"confirm статус {resp.status_code}: {resp.text[:300]}"}
+            try:
+                data = resp.json()
+            except Exception:
+                return {"ok": False, "error": f"не json в ответе: {resp.text[:300]}"}
+            jwt_token = data.get("accessToken", "")
+            if not jwt_token:
+                return {"ok": False, "error": f"нет accessToken: {json.dumps(data, ensure_ascii=False)[:300]}"}
+
+            user_name, user_id, moderation_status = "", "", None
+            try:
+                me_resp = client.get(
+                    f"{tw.BASE}{tw.API['me']}",
+                    headers={"User-Agent": tw.UA, "Accept": "application/json",
+                             "Authorization": f"JWT {jwt_token}"},
+                )
+                if me_resp.status_code < 400:
+                    me = me_resp.json()
+                    user_name = me.get("name", "")
+                    user_id = str(me.get("id", ""))
+                    moderation_status = _profile_moderation_status(me)
+                    _log_registration_id(user_id, user_name, source="bulk_register_email")
+            except Exception:
+                pass
+    except Exception as e:
+        if raise_connection_error and isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+            raise
+        return {"ok": False, "error": f"сетевая ошибка: {e}"}
+
+    return {"ok": True, "jwt": jwt_token, "user_id": user_id, "name": user_name,
+            "refresh_token": data.get("refreshToken", ""), "moderation_status": moderation_status,
+            "email": email}
+
 
 def _page(tab: str, content: str, log: str = None, error: str = None) -> str:
     """Wrap a server-rendered page in the shared navigation and appearance."""
@@ -6067,6 +6152,8 @@ PAGE_PRESETS = r"""
     <input type="text" id="newPresetName" placeholder="Название пресета"></div>
   <div><label class="l" for="newPresetCount">Кол-во анкет</label>
     <input type="number" id="newPresetCount" value="1" min="1"></div>
+  <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--quiet);margin-bottom:9px">
+    <input type="checkbox" id="newPresetUseEmail"> через Email+код вместо VK</label>
   <button class="go" onclick="createAndRegister()">Зарегать</button>
 </div>
 <p class="hint" id="poolStatsLine">Пул VK-токенов: загрузка...</p>
@@ -6276,7 +6363,8 @@ function createAndRegister(){
   if(count<=0){alert('Укажи количество анкет для регистрации');return;}
   if(!PRESETS[name]){PRESETS[name]={};savePresets(renderPresets);}
   document.getElementById('newPresetName').value='';
-  runBulkRegister(name,count);
+  const useEmail=!!(document.getElementById('newPresetUseEmail')||{}).checked;
+  runBulkRegister(name,count,useEmail);
 }
 
 let ACTIVE_BULK_JOB=null;  // {job_id,preset} — не null, пока фоновая регистрация идёт (переживает reload)
@@ -6320,12 +6408,14 @@ function checkActiveBulkJob(){
   }).catch(()=>{});
 }
 
-function runBulkRegister(name,count){
+function runBulkRegister(name,count,useEmail){
   if(accountImportPending){logMsg('Добавление аккаунтов уже выполняется.');return;}
   accountImportPending=true;
-  logMsg('--- '+name+': регистрирую '+count+' анкет(у) из пула VK-токенов (VK→JWT, онбординг, фото, видео) ---');
+  logMsg('--- '+name+': регистрирую '+count+(useEmail
+    ?' анкет(у) через Email+код (без VK)'
+    :' анкет(у) из пула VK-токенов (VK→JWT)')+', онбординг, фото, видео ---');
   fetch('/api/bulk-register',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({count:count,label_prefix:name})})
+    body:JSON.stringify({count:count,label_prefix:name,use_email:!!useEmail})})
   .then(r=>r.json()).then(d=>{
     if(!d.ok){logMsg('Ошибка: '+(d.error||'unknown'));accountImportPending=false;return;}
     if(d.running){logMsg('Предыдущий запуск ещё выполняется.');accountImportPending=false;return;}
@@ -6564,7 +6654,8 @@ function renderPresetAccountCard(label,a){
     +'</div><div class="hint preset-account-progress" data-like-progress hidden>'
     +'<span data-like-status></span><span class="preset-limit-countdown" data-like-countdown hidden></span></div>'
     +'<div class="hint" data-broadcast-progress hidden></div>'
-    +(a.vk_id?'<span class="jwt">Номер: '+esc(a.vk_id)+'</span>':'')+'</div>'
+    +(a.vk_id?'<span class="jwt">Номер: '+esc(a.vk_id)+'</span>':'')
+    +(a.email?'<span class="jwt">Email: '+esc(a.email)+'</span>':'')+'</div>'
     +'<div class="account-actions" onclick="event.stopPropagation()">'
     +'<button class="copy-btn" type="button" data-copy="'+esc(jwt)+'" onclick="copyText(this)"'
     +(jwt?'':' disabled')+'>Copy JWT</button>'
@@ -6585,8 +6676,10 @@ function renderPresetDetail(){
 
   let html='<fieldset><legend>'+esc(OPEN_PRESET)+'</legend>';
   html+='<div style="display:flex;gap:8px;align-items:end;flex-wrap:wrap">'
-    +'<div><label class="l">Докинуть ещё анкет</label><input type="number" id="bulkRegCount" value="1" min="1" max="'+Math.max(1,VK_POOL_STATS.available)+'" style="max-width:120px"></div>'
+    +'<div><label class="l">Докинуть ещё анкет</label><input type="number" id="bulkRegCount" value="1" min="1" max="'+(Math.max(1,VK_POOL_STATS.available)||50)+'" style="max-width:120px"></div>'
     +'<button type="button" class="go" style="margin-top:0;height:38px" onclick="bulkRegisterMore()">Зарегать ещё</button>'
+    +'<label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--quiet);margin-bottom:9px">'
+    +'<input type="checkbox" id="bulkRegUseEmail" onchange="toggleBulkRegEmailMode()"> через Email+код вместо VK</label>'
     +'</div>';
 
   html+='<div style="margin-top:6px"><a href="#" onclick="toggleQuickAdd(event)" style="font-size:11px;color:var(--quiet);text-decoration:none">+ добавить готовый аккаунт по VK-токену (без регистрации)</a>'
@@ -6803,12 +6896,20 @@ async function applyGenderFilter(button){
   }
 }
 
+function toggleBulkRegEmailMode(){
+  const box=document.getElementById('bulkRegUseEmail');
+  const input=document.getElementById('bulkRegCount');
+  if(!box||!input) return;
+  input.max=box.checked?500:(Math.max(1,VK_POOL_STATS.available)||50);
+}
+
 function bulkRegisterMore(){
   if(!OPEN_PRESET){alert('Сначала открой пресет');return;}
   const input=document.getElementById('bulkRegCount');
   const count=parseInt(input.value)||0;
   if(count<=0){alert('Укажи количество анкет для регистрации');return;}
-  runBulkRegister(OPEN_PRESET,count);
+  const useEmail=!!(document.getElementById('bulkRegUseEmail')||{}).checked;
+  runBulkRegister(OPEN_PRESET,count,useEmail);
 }
 
 function toggleQuickAdd(ev){
@@ -7925,7 +8026,9 @@ def api_bulk_register():
     Запускается в фоновом потоке (может идти несколько минут — покупка
     в govno.to и онбординг с фото/видео не влезают в один HTTP-запрос),
     прогресс читается через GET /api/bulk-register/status?job_id=...
-    JSON: {count: int, label_prefix?: str}
+    JSON: {count: int, label_prefix?: str, use_email?: bool}
+    use_email=true — регистрация через Email+код (multitempmail/catchmail) вместо
+    VK-токена, независимо от того, пуст пул VK-токенов или нет (переключатель в UI).
     """
     data = request.get_json(force=True)
     try:
@@ -7933,13 +8036,16 @@ def api_bulk_register():
     except (TypeError, ValueError):
         count = 0
     label_prefix = (data.get("label_prefix") or "acc").strip() or "acc"
+    use_email = bool(data.get("use_email"))
     if count <= 0:
         return jsonify({"ok": False, "error": "count должен быть больше 0"})
 
-    buy_mode = bool(_govno_buyer().config().get("buy_on_register")) and bool(os.environ.get("GOVNO_API_TOKEN", "").strip())
-    free_tokens = [t for t in VK_POOL if not t.get("used")]
-    if not free_tokens and not buy_mode:
-        return jsonify({"ok": False, "error": "В пуле нет свободных VK-токенов. Добавь их в Настройках."})
+    buy_mode = False
+    if not use_email:
+        buy_mode = bool(_govno_buyer().config().get("buy_on_register")) and bool(os.environ.get("GOVNO_API_TOKEN", "").strip())
+        free_tokens = [t for t in VK_POOL if not t.get("used")]
+        if not free_tokens and not buy_mode:
+            return jsonify({"ok": False, "error": "В пуле нет свободных VK-токенов. Добавь их в Настройках."})
 
     settings = dict(DEFAULTS)
     settings.update(_load_onboarding_settings())
@@ -7961,7 +8067,7 @@ def api_bulk_register():
     def _run():
         _mark_activity()
         try:
-            _bulk_register_worker(job, count, label_prefix, settings, feed_filter, buy_mode)
+            _bulk_register_worker(job, count, label_prefix, settings, feed_filter, buy_mode, use_email=use_email)
         finally:
             ACCOUNT_IMPORT_LOCK.release()
 
@@ -8012,7 +8118,8 @@ def api_bulk_register_preset_log():
                    job_id=job["id"], preset=preset)
 
 
-def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: dict, feed_filter, buy_mode: bool) -> None:
+def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: dict, feed_filter, buy_mode: bool,
+                           use_email: bool = False) -> None:
     import random as _random
     log = job["log"]
     stop_event: threading.Event = job.get("stop_event") or threading.Event()
@@ -8032,6 +8139,92 @@ def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: di
     buy_notes: list[str] = []
     bought_total = 0
     try:
+        if use_email:
+            # Регистрация через email+код (confirm HAR twinby.ru/app, 2026-12-29) —
+            # вместо пула VK-токенов. Каждая анкета — отдельный свежий email
+            # (multitempmail/catchmail), пул токенов тут вообще не трогаем.
+            say(f"Регистрация через Email+код: {count} шт.")
+            for i in range(count):
+                if registered >= count:
+                    break
+                if stop_event.is_set():
+                    say("Остановлено по запросу.")
+                    break
+                proxy = _get_next_proxy()
+                r = None
+                for attempt in range(1, 4):
+                    r = _register_email_code(proxy=proxy)
+                    err = str(r.get("error") or "")
+                    busy = _is_transient_text(err)
+                    if r.get("ok") or not busy or attempt == 3:
+                        break
+                    time.sleep(4 * attempt)
+                    proxy = _get_next_proxy() or proxy
+                if not r.get("ok"):
+                    results.append({"ok": False, "error": r.get("error")})
+                    say(f"❌ {r.get('email') or 'email'} — {r.get('error') or 'ошибка'}")
+                    continue
+
+                label = _add_preset_account(f"{label_prefix}_{r.get('user_id') or uuid.uuid4().hex[:8]}", {
+                    "email": r.get("email", ""),
+                    "jwt": r["jwt"],
+                    "moderation_status": r.get("moderation_status"),
+                    "user_id": r.get("user_id", ""),
+                    "name": r.get("name", ""),
+                    "proxy": proxy,
+                    "preset": label_prefix,
+                    "verified": False,
+                    "premium": False,
+                    "likes_done": 0,
+                    "skips_done": 0,
+                    "messages_sent": 0,
+                })
+                registered += 1
+                _bump_daily_stat(label_prefix, "registered")
+                say(f"зарегистрирован {label} (id={r.get('user_id')}, email={r.get('email')}), запускаю онбординг...")
+
+                log_lines: list = []
+                tee = lambda m: log_lines.append(m)
+                onboard_ok, onboard_error, video_ok, city_name = True, "", False, None
+                try:
+                    if _account_is_blocked(ACCOUNTS[label]):
+                        raise _AccountBlockedError(ACCOUNT_BLOCKED_MESSAGE)
+                    c = _make_web_client(r["jwt"], False, tee, proxy=proxy)
+                    res = _run_full_onboarding(c, settings, tee, preset=label_prefix,
+                                               label=label, feed_filter=feed_filter)
+                    onboard_ok = bool(res.get("ok"))
+                    onboard_error = res.get("error", "") if not onboard_ok else ""
+                    video_ok = bool(res.get("video_verified"))
+                    city_name = res.get("city")
+                except Exception as e:
+                    onboard_ok = False
+                    onboard_error = str(e)
+
+                ACCOUNTS[label]["onboarded"] = onboard_ok
+                ACCOUNTS[label]["onboard_error"] = onboard_error
+                ACCOUNTS[label]["video_verified"] = video_ok
+                if onboard_ok:
+                    ACCOUNTS[label]["profile_name"] = _profile_name(settings.get("name"))
+                    ACCOUNTS[label]["profile_birthday"] = profile_birthday(res.get("birthday") or settings.get("birthday"))
+                city_name = city_name or ACCOUNTS[label].get("city")
+                if city_name:
+                    ACCOUNTS[label]["city"] = city_name
+                results.append({
+                    "ok": True, "label": label, "user_id": r.get("user_id"), "name": _account_display_name(ACCOUNTS[label]),
+                    "onboarded": onboard_ok, "onboard_error": onboard_error, "video_verified": video_ok,
+                    "city": city_name, "proxy": (proxy.split("@")[-1] if "@" in proxy else proxy),
+                    "log": log_lines,
+                })
+                say(("✅ " if onboard_ok else "⚠️ ") + f"{label} — {_account_display_name(ACCOUNTS[label])}"
+                    + (f" · онбординг не прошёл: {onboard_error}" if not onboard_ok else " · онбординг пройден"))
+                if not onboard_ok:
+                    for ln in log_lines[-8:]:
+                        say("    " + str(ln).strip())
+
+                _save_accounts(ACCOUNTS)
+                time.sleep(_random.uniform(1.0, 2.5))
+            return
+
         free_tokens = [t for t in VK_POOL if not t.get("used")]
         rounds = 3 if buy_mode else 1
         stop_logged = False

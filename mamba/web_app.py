@@ -146,13 +146,20 @@ def _pick_free_session():
         return picked
 
 
-def _release_session(fname, profile_id=None, ok=None):
+def _release_session(fname, profile_id=None, ok=None, requeue=False):
+    """requeue=True — сессию возвращаем в пул свободных (used=False): для случая, когда
+    Telegram вообще не трогали (регистрация Mamba упала раньше, напр. сбой прокси) —
+    подтверждено живым тестом (2026-12-29): раньше такая сессия навсегда "сгорала"
+    used=True, хотя сама она живая и ни разу не использовалась."""
     with _pool_lock:
         pool = _load_pool()
         info = pool.get(fname)
         if info is not None:
             info["used_for"] = profile_id
             info["verify_ok"] = ok
+            if requeue:
+                info["used"] = False
+                info.pop("used_at", None)
             _save_pool(pool)
 
 
@@ -218,6 +225,7 @@ PRESET_DEFAULTS = {
     "age_to": 45,
     "reg_age_days": AGE_DAYS_MAX,   # анкета зарегистрирована не раньше N дней назад (0 = выкл), как в Twinby
     "max_likes": 50,
+    "broadcast_texts": [],  # рассылка мэтчам без ответа — тексты, по одному на строку, как в Twinby
 }
 
 
@@ -255,10 +263,12 @@ def api_presets_list():
         likes_counts[p] = likes_counts.get(p, 0) + len(likes_log.get(pid, []))
     with PRESET_REG_LOCK:
         registering = {name for name, job in PRESET_REG_JOBS.items() if job.get("running")}
+    with BROADCAST_JOBS_LOCK:
+        broadcasting = {name for name, job in BROADCAST_JOBS.items() if job.get("running")}
     return jsonify(ok=True, presets={name: _preset_with_defaults(cfg) for name, cfg in presets.items()},
                    account_counts=counts, verified_counts=verified_counts,
                    running_counts=running_counts, likes_counts=likes_counts,
-                   registering=list(registering))
+                   registering=list(registering), broadcasting=list(broadcasting))
 
 
 @app.route("/api/presets/save", methods=["POST"])
@@ -299,6 +309,21 @@ def api_account_set_preset(pid):
         if not acc:
             return jsonify(ok=False, error="аккаунт не найден")
         acc["preset"] = preset or None
+        _save_json(ACCOUNTS_FILE, accounts)
+    return jsonify(ok=True)
+
+
+@app.route("/api/accounts/<pid>/delete", methods=["POST"])
+def api_account_delete(pid):
+    with register_and_verify._lock:
+        accounts = _load_json(ACCOUNTS_FILE, {})
+        if pid not in accounts:
+            return jsonify(ok=False, error="аккаунт не найден")
+        with LIKE_JOBS_LOCK:
+            job = LIKE_JOBS.get(pid)
+            if job:
+                job["stop_event"].set()
+        del accounts[pid]
         _save_json(ACCOUNTS_FILE, accounts)
     return jsonify(ok=True)
 
@@ -492,6 +517,7 @@ def _register_one_account(preset_name: str) -> bool | None:
     "рега анкет из пресета должна быть по настройкам в настройках". Возвращает True/False
     (верифицирован или нет), либо None, если свободных TG-сессий не осталось вовсе."""
     session_name = None
+    registered = False
     try:
         settings = _load_settings()
         session_name = _pick_free_session()
@@ -503,6 +529,7 @@ def _register_one_account(preset_name: str) -> bool | None:
         record, deeplink = register_and_verify.register_only(
             use_proxy=True, location=settings["register_location"],
             min_age=settings["register_min_age"], max_age=settings["register_max_age"])
+        registered = True
         print(f"[+] Зарегистрирован {record['profile_id']} ({record.get('name')})")
         if preset_name:
             record["preset"] = preset_name
@@ -533,6 +560,12 @@ def _register_one_account(preset_name: str) -> bool | None:
                 finally:
                     m.close()
                 print(f"[{'+' if coords_ok else '!'}] Город «{city}» ({point_name}): coords {'OK' if coords_ok else 'не удались'}")
+                if coords_ok:
+                    # Запоминаем, в какой город реально поставили GPS-координаты —
+                    # иначе при лайкинге гео берётся заново по IP прокси, который может
+                    # не совпасть с этим городом (прокси и анкета — разные источники гео).
+                    record["city"] = city
+                    register_and_verify._save_record(record)
 
             height_range = (settings["height_min"], settings["height_max"])
             profile_actions.fill_profile(
@@ -546,7 +579,7 @@ def _register_one_account(preset_name: str) -> bool | None:
     except Exception as e:
         print(f"[!] Ошибка регистрации: {e}")
         if session_name:
-            _release_session(session_name, None, False)
+            _release_session(session_name, None, False, requeue=not registered)
         return False
 
 
@@ -586,11 +619,17 @@ PRESET_REG_JOBS = {}   # имя пресета -> {running, log, id}
 PRESET_REG_LOCK = threading.Lock()
 
 
-def _run_preset_registration(name: str, count: int):
+def _run_preset_registration(name: str, count: int, delay_minutes: float = 0):
+    """delay_minutes — пауза МЕЖДУ регистрациями анкет одного пресета (не перед первой).
+    Нужна, чтобы не плодить N анкет подряд за секунды с одного пула прокси/городов —
+    по ощущениям юзера именно так Mamba чаще палит и банит свежие анкеты."""
     job = PRESET_REG_JOBS[name]
     _bind_job_log(job)
     done = 0
     for i in range(count):
+        if i > 0 and delay_minutes > 0:
+            print(f"[~] пауза {delay_minutes} мин. перед следующей анкетой...")
+            time.sleep(delay_minutes * 60)
         print(f"--- анкета {i + 1}/{count} для пресета «{name}» ---")
         result = _register_one_account(name)
         if result is None:
@@ -606,13 +645,14 @@ def _run_preset_registration(name: str, count: int):
 def api_preset_register(name):
     data = request.get_json(silent=True) or {}
     count = max(1, min(int(data.get("count") or 1), 20))
+    delay_minutes = max(0, min(float(data.get("delay_minutes") or 0), 1440))
     with PRESET_REG_LOCK:
         job = PRESET_REG_JOBS.get(name)
         if job and job.get("running"):
             return jsonify(ok=False, error="регистрация для этого пресета уже идёт")
         job = {"running": True, "log": [], "id": uuid.uuid4().hex}
         PRESET_REG_JOBS[name] = job
-    threading.Thread(target=_run_preset_registration, args=(name, count), daemon=True).start()
+    threading.Thread(target=_run_preset_registration, args=(name, count, delay_minutes), daemon=True).start()
     return jsonify(ok=True, job_id=job["id"])
 
 
@@ -724,6 +764,30 @@ def api_preset_like_start(name):
     return jsonify(ok=True, started=started, skipped=skipped)
 
 
+@app.route("/api/presets/<name>/like/log", methods=["GET"])
+def api_preset_like_log(name):
+    """Сводный лог лайкинга по всем анкетам пресета сразу (у каждого аккаунта свой
+    LIKE_JOBS[pid], поштучно их видно только через /api/like/status?profile_id=.. —
+    здесь просто собираем все в одну ленту с подписью, чья анкета)."""
+    accounts = _load_json(ACCOUNTS_FILE, {})
+    members = [(pid, acc) for pid, acc in accounts.items() if acc.get("preset") == name]
+    any_running = False
+    chunks = []
+    with LIKE_JOBS_LOCK:
+        for pid, acc in members:
+            job = LIKE_JOBS.get(pid)
+            if not job:
+                continue
+            label = f"{acc.get('name') or acc.get('first_name') or pid} (#{pid})"
+            if job.get("running"):
+                any_running = True
+                label += " [активна]"
+            lines = list(job["log"][-200:])
+            if lines:
+                chunks.append(f"— {label} —\n" + "\n".join(lines))
+    return jsonify(ok=True, running=any_running, text="\n\n".join(chunks))
+
+
 @app.route("/api/presets/<name>/like/stop", methods=["POST"])
 def api_preset_like_stop(name):
     accounts = _load_json(ACCOUNTS_FILE, {})
@@ -737,6 +801,60 @@ def api_preset_like_stop(name):
                 job["stop_event"].set()
                 stopped += 1
     return jsonify(ok=True, stopped=stopped)
+
+
+# ------------------- рассылка мэтчам без ответа (1 в 1 как в Twinby) -------------------
+BROADCAST_JOBS = {}
+BROADCAST_JOBS_LOCK = threading.Lock()
+
+
+def _run_broadcast_job(job, name, texts):
+    _bind_job_log(job)
+    try:
+        accounts = _load_json(ACCOUNTS_FILE, {})
+        autopilot_actions.run_broadcast_for_preset(accounts, name, texts, stop_event=job["stop_event"])
+    except Exception as e:
+        print(f"[!] Ошибка рассылки: {e}")
+    finally:
+        with BROADCAST_JOBS_LOCK:
+            job["running"] = False
+
+
+@app.route("/api/presets/<name>/broadcast/start", methods=["POST"])
+def api_preset_broadcast_start(name):
+    presets = _load_presets()
+    if name not in presets:
+        return jsonify(ok=False, error="пресет не найден")
+    cfg = _preset_with_defaults(presets.get(name))
+    texts = [t for t in (cfg.get("broadcast_texts") or []) if t.strip()]
+    if not texts:
+        return jsonify(ok=False, error="сначала впиши тексты рассылки в фильтре пресета")
+    with BROADCAST_JOBS_LOCK:
+        existing = BROADCAST_JOBS.get(name)
+        if existing and existing.get("running"):
+            return jsonify(ok=False, error="рассылка для этого пресета уже идёт")
+        job = {"id": uuid.uuid4().hex, "running": True, "log": [], "stop_event": threading.Event()}
+        BROADCAST_JOBS[name] = job
+    threading.Thread(target=_run_broadcast_job, args=(job, name, texts), daemon=True).start()
+    return jsonify(ok=True, job_id=job["id"])
+
+
+@app.route("/api/presets/<name>/broadcast/stop", methods=["POST"])
+def api_preset_broadcast_stop(name):
+    with BROADCAST_JOBS_LOCK:
+        job = BROADCAST_JOBS.get(name)
+        if job:
+            job["stop_event"].set()
+    return jsonify(ok=True)
+
+
+@app.route("/api/presets/<name>/broadcast/status", methods=["GET"])
+def api_preset_broadcast_status(name):
+    with BROADCAST_JOBS_LOCK:
+        job = BROADCAST_JOBS.get(name)
+        if not job:
+            return jsonify(ok=True, running=False, log=[])
+        return jsonify(ok=True, running=job["running"], log=list(job["log"][-400:]), job_id=job["id"])
 
 
 # -------------------------------- аккаунты + статистика --------------------------------
@@ -756,6 +874,7 @@ def api_accounts():
             "login": acc.get("login"),
             "preset": acc.get("preset") or "",
             "telegram_verified": bool(acc.get("telegram_verified")),
+            "banned": bool(acc.get("banned")),
             "registered_at": acc.get("registered_at"),
             "likes": len(likes_log.get(pid, [])),
             "running": pid in running_ids,

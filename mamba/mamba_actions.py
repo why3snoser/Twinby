@@ -22,6 +22,12 @@ MAMBA_FEATURES = (
 )
 S_POST_RE = re.compile(r'"s_post"\s*:\s*"([A-Za-z0-9]+)"')
 
+
+class AccountBannedError(Exception):
+    """Mamba реально заблокировала анкету (code=user_banned на голосовании) —
+    подтверждено живым тестом (2026-12-29): сервер отвечает так на КАЖДЫЙ лайк,
+    дальнейшие попытки бессмысленны, нужно остановиться и пометить аккаунт."""
+
 # ===== НАСТРОЙКИ =====
 ENABLE_LIKES = True
 ENABLE_MESSAGES = True
@@ -257,6 +263,13 @@ class MambaAccount:
                  data=body, params={"_loc[locale]": "ru"})
         if r.status_code != 200:
             print(f"[vote] {action} photo={photo_id}: {r.status_code} {r.text[:200]}")
+            try:
+                body = r.json()
+            except Exception:
+                body = {}
+            notice = body.get("notice") or {}
+            if body.get("code") == "user_banned" or notice.get("noticeId") == "user-banned":
+                raise AccountBannedError((notice.get("payload") or {}).get("textTitle") or "профиль заблокирован")
             return None
         try:
             return r.json()
@@ -272,6 +285,17 @@ class MambaAccount:
     def check_match(self, user_id: int) -> bool:
         """ContactsAndMatches: матчи лежат в my.messenger.matchesList.contacts.nodes[]
         (поле userId); отдельного isMatch в ответе нет — наличие в этом списке и есть матч."""
+        try:
+            return any(uid == user_id for uid in self.get_matches())
+        except Exception as e:
+            print(f"[match] {user_id}: {e}")
+            return False
+
+    def get_matches(self, limit: int = 100) -> list[int]:
+        """Та же ContactsAndMatches, но отдаёт все userId матчей сразу — для рассылки
+        (проверить КАЖДОГО текущего мэтча, кому мы ещё не написали), а не только
+        проверить ОДНОГО конкретного (как check_match, которым пользуется лайкинг
+        сразу после свайпа)."""
         q = """
         query ContactsAndMatches($matchesLimit: Int) {
           my {
@@ -285,14 +309,10 @@ class MambaAccount:
           }
         }
         """
-        try:
-            data = self.gql(q, {"matchesLimit": 100}, operation_name="ContactsAndMatches")
-            nodes = ((((data.get("my") or {}).get("messenger") or {})
-                      .get("matchesList") or {}).get("contacts") or {}).get("nodes") or []
-            return any(n.get("userId") == user_id for n in nodes)
-        except Exception as e:
-            print(f"[match] {user_id}: {e}")
-            return False
+        data = self.gql(q, {"matchesLimit": limit}, operation_name="ContactsAndMatches")
+        nodes = ((((data.get("my") or {}).get("messenger") or {})
+                  .get("matchesList") or {}).get("contacts") or {}).get("nodes") or []
+        return [n.get("userId") for n in nodes if n.get("userId") is not None]
 
     def send_message(self, user_id: int, text: str) -> bool:
         csrf = self._csrf()

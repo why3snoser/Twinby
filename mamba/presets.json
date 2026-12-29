@@ -4,6 +4,17 @@
     "age_from": 21,
     "age_to": 45,
     "reg_age_days": 5,
-    "max_likes": 50
+    "max_likes": 50,
+    "broadcast_texts": [
+      "приветик"
+    ]
+  },
+  "test10batch": {
+    "gender": "M",
+    "age_from": 21,
+    "age_to": 45,
+    "reg_age_days": 5,
+    "max_likes": 30,
+    "broadcast_texts": []
   }
 }

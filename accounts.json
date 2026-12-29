@@ -1,1 +1,48 @@
-{}
+{
+  "email_test_1240094115833118721": {
+    "email": "t4thd7pe@catchmail.io",
+    "jwt": "eyJhbGciOiJFUzI1NiIsImtpZCI6InQwaFVEaGgwbFYxK285SWhiaTJoQlZ1QnEzeUF6aURRR3RnRnJCdlVWbnMiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJhdXRoLXNydiIsInN1YiI6IjEyNDAwOTQxMTU4MzMxMTg3MjEiLCJleHAiOjE3OTg1MzUwOTAsImlhdCI6MTc5ODUxNzAzMCwianRpIjoiNDQyMDE0NGQtNWU5Mi00NzBlLThlZTAtODk0MTdhZDQ2YjQ4IiwidmVyc2lvbiI6MywidHlwZSI6ImFjY2VzcyIsInNlc3Npb25faWQiOiI1OTI1NzUzYy1mZDM1LTQ5MjUtYTRlMy0yMDY3NzNlM2VkODgiLCJjbGllbnRfaWQiOiIiLCJyb2xlIjp7ImlzX3N0YWZmIjpmYWxzZSwiaXNfYWRtaW4iOmZhbHNlfSwidXNlcl9pZCI6MTI0MDA5NDExNTgzMzExODcyMSwidXVpZCI6Ijc0ZWRhODVmLTRhOTctNDE4ZC1hNDA0LWFhN2E4NjFkZGU2ZCIsInRlbmFudF9pZCI6IkNJUyJ9.h3oJj7U02R7fhgQYQYMIstPEeHJ7fIWg1Xo2jffbbTzUU-QC1-ZKosKpJgrcWAYna6oj6cDEXTZ-BvNyx6Oq3Q",
+    "moderation_status": 3,
+    "user_id": "1240094115833118721",
+    "name": "",
+    "proxy": "http://a4ae9fb5a637e03900d8__cr.ru;anon.1:0576c43a0058b05c@74.81.81.81:10000",
+    "preset": "email_test",
+    "verified": false,
+    "premium": false,
+    "likes_done": 0,
+    "skips_done": 0,
+    "messages_sent": 0,
+    "preset_number": 1,
+    "onboarded": false,
+    "onboard_error": "Анкета заблокирована.",
+    "video_verified": false
+  },
+  "email_test_1240094515512213507": {
+    "email": "t0du0mkt@catchmail.io",
+    "jwt": "eyJhbGciOiJFUzI1NiIsImtpZCI6InQwaFVEaGgwbFYxK285SWhiaTJoQlZ1QnEzeUF6aURRR3RnRnJCdlVWbnMiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJhdXRoLXNydiIsInN1YiI6IjEyNDAwOTQ1MTU1MTIyMTM1MDciLCJleHAiOjE3OTg1MzUyMTIsImlhdCI6MTc5ODUxNzE1MiwianRpIjoiM2I2OGRmNjgtNzFkNS00ZTNlLTlmYjItZDJmYzUxMmU4MDI1IiwidmVyc2lvbiI6MywidHlwZSI6ImFjY2VzcyIsInNlc3Npb25faWQiOiI5MGQ3ZDhkOC1kYmExLTQzMmEtYWYwZi1iNWQ1MzA1NTgyY2IiLCJjbGllbnRfaWQiOiIiLCJyb2xlIjp7ImlzX3N0YWZmIjpmYWxzZSwiaXNfYWRtaW4iOmZhbHNlfSwidXNlcl9pZCI6MTI0MDA5NDUxNTUxMjIxMzUwNywidXVpZCI6IjY1YmY5NTcyLWVhYjQtNDQwOS1hNjQyLTRhOTA3YzBlMGIxMiIsInRlbmFudF9pZCI6IkNJUyJ9.jLHAnVC0T7_neJ1qVzO5Ah75xEFIWByRVYrqr3S6SBjL4mZfH3bvSpcB9jDMsBTJD8Dmj0AScHh2Y-m6GEq27g",
+    "moderation_status": null,
+    "user_id": "1240094515512213507",
+    "name": "",
+    "proxy": "http://a4ae9fb5a637e03900d8__cr.ru;anon.1:0576c43a0058b05c@74.81.81.81:10001",
+    "preset": "email_test",
+    "verified": false,
+    "premium": false,
+    "likes_done": 0,
+    "skips_done": 0,
+    "messages_sent": 0,
+    "preset_number": 2,
+    "profile_name": "Мария",
+    "city": "Новосибирск",
+    "city_point": {
+      "name": "Метро «Золотая Нива»",
+      "lat": 55.0367,
+      "lon": 82.97814
+    },
+    "city_history": [
+      "Новосибирск"
+    ],
+    "onboarded": false,
+    "onboard_error": "Ни одно фото из пула не было принято сервером (или пул пуст).",
+    "video_verified": false
+  }
+}
