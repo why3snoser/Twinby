@@ -9079,6 +9079,53 @@ def _downloader_gate():
     return None
 
 
+@app.route("/api/debug/feed-sample", methods=["GET"])
+def api_debug_feed_sample():
+    """Временный диагностический эндпоинт: один read-only GET /api/users/search/
+    с произвольным size для выбранной анкеты — проверить, отдаёт ли Twinby больше
+    кандидатов при size > 50, и сколько из них проходят фильтр "не старше N дней
+    с регистрации". Ничего не лайкает и не дизлайкает (dry=True блокирует любые
+    не-GET вызовы на всякий случай). Снять после диагностики."""
+    label = request.args.get("label", "").strip()
+    size = request.args.get("size", "50").strip()
+    max_reg_age_days = request.args.get("max_reg_age_days", "0").strip()
+    acc = ACCOUNTS.get(label)
+    if not acc or not acc.get("jwt"):
+        return jsonify(ok=False, error=f"анкета {label!r} не найдена или без jwt"), 404
+    try:
+        size_n = max(1, min(500, int(size)))
+    except ValueError:
+        return jsonify(ok=False, error="size должен быть числом"), 400
+    try:
+        max_age = float(max_reg_age_days)
+    except ValueError:
+        max_age = 0.0
+
+    def noop_tee(_msg):
+        pass
+
+    try:
+        c = _make_web_client(acc["jwt"], True, noop_tee, proxy=acc.get("proxy", ""), log_requests=False)
+        result = c.call("GET", f"/api/users/search/?size={size_n}")
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {str(exc)[:300]}"), 502
+
+    batch = _parse_feed(result)
+    ages = []
+    for candidate in batch:
+        age_days = _twinby_estimated_days_since_registration(candidate["id"])
+        ages.append(age_days)
+    fresh = [a for a in ages if a is not None and (not max_age or a <= max_age)]
+    return jsonify(
+        ok=True, label=label, requested_size=size_n, returned=len(batch),
+        unique_ids=len(set(c["id"] for c in batch)),
+        age_days_min=min((a for a in ages if a is not None), default=None),
+        age_days_max=max((a for a in ages if a is not None), default=None),
+        fresh_within_filter=len(fresh) if max_age else None,
+        ids=[c["id"] for c in batch],
+    )
+
+
 @app.route("/api/debug/registration-log", methods=["GET"])
 def api_debug_registration_log():
     """Отдаёт содержимое registration_id_log.jsonl (нужно читать с удалённого деплоя,
