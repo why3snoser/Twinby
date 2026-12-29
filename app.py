@@ -1205,6 +1205,12 @@ ACCOUNT_STAT_FIELDS = ("likes_done", "skips_done", "messages_sent")
 ACCOUNT_IMPORT_LOCK = threading.Lock()
 BULK_REGISTER_JOB_LOCK = threading.Lock()
 BULK_REGISTER_JOB: dict | None = None  # {"id","done","log","result"} — одна активная задача
+# Та же задача (один и тот же dict, мутации видны через обе ссылки) ещё и по имени пресета —
+# чтобы лог последней регистрации пресета не терялся, когда стартует регистрация ДРУГОГО
+# пресета (раньше BULK_REGISTER_JOB был единственным и затирался), и чтобы при открытии
+# пресета (даже после перезагрузки страницы) можно было показать его последний прогон,
+# завершённый он или нет.
+BULK_REGISTER_JOBS_BY_PRESET: dict[str, dict] = {}
 ACCOUNT_BLOCKED_MESSAGE = "Анкета заблокирована."
 ACCOUNT_MODERATION_CHECK_INTERVAL = 600
 ACCOUNT_MODERATION_CHECKS: dict[str, tuple[int, float]] = {}
@@ -2250,7 +2256,11 @@ pre { max-height: 380px; padding: 14px; overflow: auto; border: 1px solid var(--
   --preset-limit-ink: #805006; --preset-limit-bg: #fff2dc;
   --preset-error-ink: #a02742; --preset-error-bg: #fceaf0;
 }
-.preset-log:not(:empty) {
+.preset-log {
+  /* Раньше было .preset-log:not(:empty) — журнал целиком (рамка, фон, скролл)
+     пропадал при очистке и выскакивал заново при первой новой строке, что
+     выглядело как исчезновение чата. Теперь коробка всегда на месте, просто
+     пустая после очистки. */
   display: grid; gap: 3px; margin-top: 12px; padding: 5px 9px;
   max-height: 300px; overflow-y: auto; border: 1px solid var(--line);
   background: var(--field); border-radius: 10px; font-size: 13px; line-height: 1.45;
@@ -6081,6 +6091,10 @@ PAGE_PRESETS = r"""
 <div id="presetsList"></div>
 <div id="presetDetail" style="display:none"></div>
 <button type="button" class="go" onclick="clearPresetLog()" style="margin-bottom:6px">Очистить лог</button>
+<button type="button" onclick="stopBulkRegister()" title="Остановить регистрацию анкет этого пресета (если идёт) — уже пройденные токены остаются занятыми, оставшиеся свободными, следующий запуск продолжит с них"
+  style="margin-bottom:6px;margin-inline-start:6px;background:none;border:1px solid var(--line);color:var(--muted);font-size:12px;padding:4px 9px;border-radius:8px;cursor:pointer">
+  ⏸ Стоп регистрации
+</button>
 <div id="presetLog" class="preset-log" aria-label="Журнал пресета"></div>
 <details id="presetDiagnostics" class="preset-log-diagnostics" hidden>
   <summary>Замеры скорости</summary>
@@ -6321,6 +6335,33 @@ function runBulkRegister(name,count){
   }).catch(e=>{logMsg('Ошибка запроса: '+e);accountImportPending=false;});
 }
 
+function stopBulkRegister(){
+  const preset=(ACTIVE_BULK_JOB&&ACTIVE_BULK_JOB.preset)||OPEN_PRESET||'';
+  fetch('/api/bulk-register/stop',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({preset:preset})})
+  .then(r=>r.json()).then(d=>{
+    logMsg(d.ok?'--- Остановка регистрации запрошена (дойдёт до конца текущей анкеты и встанет) ---'
+                :(d.error||'Нечего останавливать.'));
+  }).catch(e=>logMsg('Ошибка запроса: '+e));
+}
+
+const shownPresetRegLog={};
+function loadPresetRegistrationLog(name){
+  if(!name||shownPresetRegLog[name]) return;
+  fetch('/api/bulk-register/preset-log?preset='+encodeURIComponent(name)).then(r=>r.json()).then(st=>{
+    if(!st.job_id) return;
+    shownPresetRegLog[name]=true;
+    logMsg('--- '+name+': '+(st.done?'лог последней регистрации':'регистрация идёт, продолжаю показывать лог')+' ---');
+    (st.log||[]).forEach(line=>logMsg('  '+line));
+    if(!st.done){
+      accountImportPending=true;
+      ACTIVE_BULK_JOB={job_id:st.job_id,preset:name};
+      renderPresets();
+      pollBulkJob(st.job_id,name,null,(st.log||[]).length);
+    }
+  }).catch(()=>{});
+}
+
 function logSavedAccount(account){
   logMsg('Уже в списке: '+account.label+(account.preset?' · пресет '+account.preset:'')
     +(account.city?' · '+account.city:''));
@@ -6467,6 +6508,7 @@ function deletePreset(name){
 function openPreset(name){
   OPEN_PRESET=name;
   renderPresetDetail();
+  loadPresetRegistrationLog(name);
 }
 
 function renderPresets(){
@@ -7910,9 +7952,11 @@ def api_bulk_register():
         return jsonify(ok=True, running=True)
 
     global BULK_REGISTER_JOB
-    job = {"id": uuid.uuid4().hex, "done": False, "log": [], "result": None, "preset": label_prefix}
+    job = {"id": uuid.uuid4().hex, "done": False, "log": [], "result": None, "preset": label_prefix,
+           "stop_event": threading.Event()}
     with BULK_REGISTER_JOB_LOCK:
         BULK_REGISTER_JOB = job
+        BULK_REGISTER_JOBS_BY_PRESET[label_prefix] = job  # тот же dict — мутации видны через обе ссылки
 
     def _run():
         _mark_activity()
@@ -7923,6 +7967,22 @@ def api_bulk_register():
 
     threading.Thread(target=_run, daemon=True, name="bulk-register").start()
     return jsonify(ok=True, job_id=job["id"])
+
+
+@app.route("/api/bulk-register/stop", methods=["POST"])
+def api_bulk_register_stop():
+    """Останавливает текущую регистрацию (после анкеты, которая сейчас онбордится —
+    не бросает её на середине). Токены, до которых очередь не дошла, остаются
+    неиспользованными в пуле — следующий запуск «Зарегать» продолжит именно с них,
+    так что по факту это равно и «пауза»: прогресс не теряется, просто встаёт."""
+    data = request.get_json(force=True, silent=True) or {}
+    preset = (data.get("preset") or "").strip()
+    with BULK_REGISTER_JOB_LOCK:
+        job = BULK_REGISTER_JOBS_BY_PRESET.get(preset) if preset else BULK_REGISTER_JOB
+    if not job or job.get("done"):
+        return jsonify(ok=False, error="Сейчас ничего не регистрируется.")
+    job["stop_event"].set()
+    return jsonify(ok=True)
 
 
 @app.route("/api/bulk-register/status", methods=["GET"])
@@ -7938,9 +7998,24 @@ def api_bulk_register_status():
                    job_id=job["id"], preset=job.get("preset", ""))
 
 
+@app.route("/api/bulk-register/preset-log", methods=["GET"])
+def api_bulk_register_preset_log():
+    """Лог последней регистрации КОНКРЕТНОГО пресета, завершённой или ещё идущей —
+    не теряется, когда стартует регистрация другого пресета, и переживает
+    перезагрузку страницы (пока жив сам процесс сервера)."""
+    preset = request.args.get("preset", "").strip()
+    with BULK_REGISTER_JOB_LOCK:
+        job = BULK_REGISTER_JOBS_BY_PRESET.get(preset)
+    if not job:
+        return jsonify(ok=True, done=True, log=[], result=None, job_id="", preset=preset)
+    return jsonify(ok=True, done=job["done"], log=list(job["log"]), result=job["result"],
+                   job_id=job["id"], preset=preset)
+
+
 def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: dict, feed_filter, buy_mode: bool) -> None:
     import random as _random
     log = job["log"]
+    stop_event: threading.Event = job.get("stop_event") or threading.Event()
 
     def say(msg: str) -> None:
         log.append(msg)
@@ -7959,7 +8034,13 @@ def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: di
     try:
         free_tokens = [t for t in VK_POOL if not t.get("used")]
         rounds = 3 if buy_mode else 1
+        stop_logged = False
         for round_no in range(rounds):
+            if stop_event.is_set():
+                if not stop_logged:
+                    say("Остановлено по запросу (до конца пула токенов не дошли — они остались свободными).")
+                    stop_logged = True
+                break
             if buy_mode:
                 need = count - registered
                 if need <= 0:
@@ -7994,6 +8075,11 @@ def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: di
                     continue
             for entry in free_tokens:
                 if registered >= count:
+                    break
+                if stop_event.is_set():
+                    if not stop_logged:
+                        say("Остановлено по запросу (до конца пула токенов не дошли — они остались свободными).")
+                        stop_logged = True
                     break
                 token = entry["token"]
                 r = None
