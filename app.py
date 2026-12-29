@@ -230,7 +230,7 @@ from jinja2.utils import htmlsafe_json_dumps
 from curl_cffi import requests as cffi_requests
 from curl_cffi import CurlHttpVersion
 import httpx
-from multitempmail import TempMailClient
+from multitempmail import TempMailClient, extract_otp
 
 # This copy lives one directory below the shared project helpers.
 APP_DIR = Path(__file__).resolve().parent
@@ -3290,6 +3290,23 @@ function copyVkField(button) {
   const accounts = typeof ACCOUNTS_CACHE === 'undefined' ? window._ACCOUNTS : ACCOUNTS_CACHE;
   const value = accounts && Object.hasOwn(accounts, label) ? accounts[label][field] : '';
   if (value) return copyText(button, String(value));
+}
+
+function checkAccountEmailCode(button) {
+  const label = button.closest('[data-account-label]').dataset.accountLabel;
+  const status = button.closest('[data-account-label]').querySelector('[data-email-code-status]');
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = 'Проверяю...';
+  fetch('/api/accounts/' + encodeURIComponent(label) + '/email-code')
+    .then(r => r.json()).then(d => {
+      if (!status) return;
+      if (!d.ok) { status.textContent = d.error || 'Ошибка'; status.hidden = false; return; }
+      status.textContent = d.code ? ('Код: ' + d.code + (d.subject ? ' (' + d.subject + ')' : '')) : (d.note || 'Кода пока нет.');
+      status.hidden = false;
+    })
+    .catch(e => { if (status) { status.textContent = 'Ошибка запроса: ' + e; status.hidden = false; } })
+    .finally(() => { button.disabled = false; button.textContent = original; });
 }
 
 async function copyText(button, value = button.dataset.copy || '') {
@@ -6663,8 +6680,11 @@ function renderPresetAccountCard(label,a){
     +(a.vk_id?'':' disabled')+'>Копировать номер</button>'
     +'<button class="copy-btn" type="button" data-vk-field="vk_pass" onclick="copyVkField(this)"'
     +(a.vk_pass?'':' disabled')+'>Копировать пароль</button>'
+    +(a.email?'<button class="copy-btn" type="button" data-copy="'+esc(a.email)+'" onclick="copyText(this)">Копировать email</button>':'')
+    +(a.email?'<button class="copy-btn" type="button" onclick="checkAccountEmailCode(this)">Код с почты</button>':'')
     +'<button class="copy-btn danger" type="button" onclick="deletePresetAccount(this)">Удалить анкету</button>'
-    +'<span class="err" data-remove-account-status role="status" hidden></span></div></div>';
+    +'<span class="err" data-remove-account-status role="status" hidden></span>'
+    +(a.email?'<span class="err" data-email-code-status role="status" hidden></span>':'')+'</div></div>';
 }
 
 function renderPresetDetail(){
@@ -9128,6 +9148,43 @@ def api_accounts_set_flags(label):
         account.update(updates)
 
     return jsonify(ok=True)
+
+
+@app.route("/api/accounts/<label>/email-code", methods=["GET"])
+def api_account_email_code(label):
+    """Для анкет, зарегистрированных через Email+код: смотрит, не прислал ли Twinby
+    НОВЫЙ код на эту же почту (например, когда заходишь на анкету заново с симулятора,
+    чтобы пройти верификацию) — без этого код просто некуда посмотреть, он улетает
+    в ящик, к которому нет доступа кроме как через наш же catchmail-клиент.
+    catchmail.io не требует авторизации для чтения (см. _register_email_code) —
+    почта не "протухает" сама по себе, код читается по сохранённому адресу в любой
+    момент, сколько бы времени ни прошло с регистрации."""
+    with ACCOUNTS_LOCK:
+        account = ACCOUNTS.get(label)
+    if account is None:
+        return jsonify(ok=False, error="Аккаунт не найден."), 404
+    email = (account or {}).get("email") or ""
+    if not email:
+        return jsonify(ok=False, error="У этой анкеты нет почты (регистрировалась не через Email+код)."), 400
+
+    try:
+        mailbox = TempMailClient("catchmail").mailbox(email)
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
+        messages = sorted(mailbox.messages(), key=lambda m: m.created_at or epoch, reverse=True)
+    except Exception as e:
+        return jsonify(ok=False, error=f"Не удалось получить письма: {e}"), 502
+
+    for summary in messages[:10]:
+        try:
+            full = mailbox.message(summary.id)
+        except Exception:
+            continue
+        code = extract_otp(full.body_text) or extract_otp(full.body_html)
+        if code:
+            return jsonify(ok=True, email=email, code=code, subject=full.subject or "",
+                           received_at=str(full.created_at or ""))
+    return jsonify(ok=True, email=email, code=None,
+                   note=("Новых писем с кодом пока нет." if messages else "Писем на этот адрес ещё не было."))
 
 
 # ---- Автопокупка VK-аккаунтов на govno.to ----
