@@ -10063,9 +10063,17 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                 continue
 
             candidate_ids = frozenset(candidate["id"] for candidate in batch)
+            known_no_progress_ids = set().union(*no_progress_batches) if no_progress_batches else set()
             repeated = candidate_ids in no_progress_batches
             if not repeated and skipped_in_batch == len(batch):
-                repeated = candidate_ids.issubset(set().union(*no_progress_batches))
+                repeated = bool(known_no_progress_ids) and candidate_ids.issubset(known_no_progress_ids)
+            if not repeated and known_no_progress_ids and not (candidate_ids & known_no_progress_ids):
+                # Пачка целиком из кандидатов, которых мы ещё не видели среди "пустых" —
+                # лента не исчерпана, просто этим конкретным анкетам не повезло с фильтрами
+                # (уже писали/старая регистрация и т.п.). Не копим это в счётчик застревания,
+                # иначе LIKE_MAX_NO_PROGRESS_BATCHES подряд свежих, но непродуктивных пачек
+                # ошибочно уводили анкету в waiting_feed, хотя новые кандидаты ещё есть.
+                no_progress_batches.clear()
             no_progress_batches.add(candidate_ids)
             if repeated or len(no_progress_batches) >= LIKE_MAX_NO_PROGRESS_BATCHES:
                 reason = "Лента повторяется, новых кандидатов нет" if repeated else "Несколько пачек без новых кандидатов"
