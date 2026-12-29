@@ -4486,37 +4486,44 @@ def _list_video_pool() -> list[str]:
 def _uniquify_photo(data: bytes, fname: str, mime: str, tee=None) -> tuple[bytes, str, str]:
     """Слегка меняет картинку, чтобы хэш и пиксели не повторялись между анкетами: случайное зеркало,
     лёгкий кроп с возвратом к исходному размеру, яркость/контраст/насыщенность, мелкий шум, пережатие в JPEG
-    (EXIF при этом пропадает). При любой ошибке возвращает файл как был."""
+    (EXIF при этом пропадает). При любой ошибке возвращает файл как был.
+    Намеренно на Pillow, а не на OpenCV: opencv-python-headless на некоторых минимальных
+    образах (например в облаке) всё равно падает на системных библиотеках (libGL и т.п.) —
+    раньше это тихо уходило в except ниже, и фото грузились без изменений, хотя галочка
+    "Уникализировать" была включена. Pillow таких проблем не имеет."""
     try:
+        import io
         import random
-        import cv2
         import numpy as np
-        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-        if img is None or img.ndim != 3 or min(img.shape[:2]) < 32:
+        from PIL import Image, ImageEnhance
+        img = Image.open(io.BytesIO(data))
+        img.load()
+        img = img.convert("RGB")
+        w, h = img.size
+        if min(w, h) < 32:
             return data, fname, mime
-        h, w = img.shape[:2]
         mirrored = random.random() < 0.5
         if mirrored:
-            img = cv2.flip(img, 1)
+            img = img.transpose(Image.FLIP_LEFT_RIGHT)
         x0, x1 = (int(w * random.uniform(0.005, 0.025)) for _ in range(2))
         y0, y1 = (int(h * random.uniform(0.005, 0.025)) for _ in range(2))
         if w - x0 - x1 > 16 and h - y0 - y1 > 16:
-            img = cv2.resize(img[y0:h - y1, x0:w - x1], (w, h), interpolation=cv2.INTER_CUBIC)
-        alpha = random.uniform(0.94, 1.06)
+            img = img.crop((x0, y0, w - x1, h - y1)).resize((w, h), Image.LANCZOS)
         beta = random.uniform(-8, 8)
-        img = cv2.convertScaleAbs(img, alpha=alpha, beta=beta)
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
-        hsv[..., 1] = np.clip(hsv[..., 1] * random.uniform(0.93, 1.07), 0, 255)
-        img = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
-        noise = np.random.normal(0, random.uniform(0.8, 1.8), img.shape)
-        img = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+        img = ImageEnhance.Brightness(img).enhance(1 + beta / 128)
+        alpha = random.uniform(0.94, 1.06)
+        img = ImageEnhance.Contrast(img).enhance(alpha)
+        img = ImageEnhance.Color(img).enhance(random.uniform(0.93, 1.07))
+        arr = np.asarray(img).astype(np.float32)
+        noise = np.random.normal(0, random.uniform(0.8, 1.8), arr.shape)
+        arr = np.clip(arr + noise, 0, 255).astype(np.uint8)
+        img = Image.fromarray(arr)
         quality = random.randint(88, 95)
-        ok, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-        if not ok:
-            return data, fname, mime
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality)
         if tee:
             tee(f"  уникализация: зеркало={'да' if mirrored else 'нет'}, яркость {beta:+.0f}, контраст x{alpha:.2f}, jpeg q{quality}")
-        return enc.tobytes(), Path(fname).stem + ".jpg", "image/jpeg"
+        return buf.getvalue(), Path(fname).stem + ".jpg", "image/jpeg"
     except Exception as e:
         if tee:
             tee(f"  уникализация не удалась ({e}) — шлю фото как есть")

@@ -2,6 +2,7 @@ flask
 httpx
 curl_cffi
 opencv-python-headless
+pillow
 mediapipe
 imageio-ffmpeg
 multitempmail
