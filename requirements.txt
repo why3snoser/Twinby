@@ -4,3 +4,4 @@ curl_cffi
 opencv-python-headless
 mediapipe
 imageio-ffmpeg
+multitempmail
