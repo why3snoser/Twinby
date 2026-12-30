@@ -234,6 +234,12 @@ from curl_cffi import requests as cffi_requests
 from curl_cffi import CurlHttpVersion
 import httpx
 from multitempmail import extract_otp, TempMailClient
+try:
+    # +7 дополнительных temp-mail сервисов с открытым API (регистрируются в multitempmail при импорте)
+    from extra_mail_providers import EXTRA_PROVIDER_LABELS
+except Exception as _emp_err:    # не роняем панель, если модуль не подгрузился
+    EXTRA_PROVIDER_LABELS = {}
+    print(f"[email] extra_mail_providers не загружен: {_emp_err}")
 
 # This copy lives one directory below the shared project helpers.
 APP_DIR = Path(__file__).resolve().parent
@@ -1103,6 +1109,9 @@ EMAIL_PROVIDER_LABELS = {
     "mailtm": "mail.tm",
     "tempmail_lol": "tempmail.lol",
 }
+# Ещё 7 готовых сервисов без ключа (extra_mail_providers.py) — каждый проверен живым тестом:
+# ящик создаётся, Twinby шлёт на него код (init -> 202), код читается и повторно (кнопка "Код с почты").
+EMAIL_PROVIDER_LABELS.update(EXTRA_PROVIDER_LABELS)
 
 
 def _imap_connect() -> imaplib.IMAP4_SSL:
@@ -4042,7 +4051,8 @@ PAGE_SETTINGS = r"""
     Каждый домен должен сам иметь Cloudflare Email Routing (catch-all на тот же Gmail-ящик,
     что уже настроен через EMAIL_REG_IMAP_*), иначе код письма не придёт.
     Кроме своих доменов, регистрация вразнобой пробует и готовые temp-mail сервисы
-    (catchmail.io, mail.cx, mail.td, mail.tm, tempmail.lol) — сравнить, кто банится, можно
+    (catchmail.io, mail.cx, mail.td, mail.tm, tempmail.lol, GuerrillaMail, tempmail.plus, maildrop.cc,
+    temp-mail.io, 10minutemail.net, dropmail.me, mailnesia.com) — сравнить, кто банится, можно
     по подписи "(сервис)" рядом с email в карточке анкеты.</p>
   {% if ed_msg %}<p class="ok">{{ ed_msg }}</p>{% endif %}
   <form method="post" action="/settings/email-domains">
