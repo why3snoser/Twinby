@@ -4568,7 +4568,7 @@ DEFAULTS = dict(token="", profile_only=False, name="", birthday="", gender="m",
                 education="", children="", alcohol="", smoking="",
                 language=[], interest=[], cities=[], zodiac=True, zodiac_touch=False, dry_run=False,
                 action_user_id="", fetch_count=10, filter_gender="", banwords=[], extra_photo_count=0, photo_uniq=True,
-                age_min="", age_max="", height_min="", height_max="", random_profile=False)
+                age_min="", age_max="", height_min="", height_max="", random_profile=False, email_domains=[])
 
 
 def _default_feed_filter(settings: dict) -> dict:
