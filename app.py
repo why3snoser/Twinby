@@ -1115,6 +1115,27 @@ EMAIL_PROVIDER_LABELS.update(EXTRA_PROVIDER_LABELS)
 # Алиас на реальном Gmail (EMAIL_REG_IMAP_USER): домен gmail.com не в чёрных списках disposable-почт.
 # Письма читаются тем же IMAP, что и для "custom". Тест "дело в домене или в самом email-методе".
 EMAIL_PROVIDER_LABELS["gmail"] = "Gmail (алиас)"
+# Тест "банит ли Twinby все email или только некоторые": новые анкеты идут ПО КРУГУ по ещё
+# не проверенным вариантам (поровну на каждый), а не случайно по всем 14 — иначе на каждый
+# вариант выпадает по 1-2 анкеты и выводов не сделать. Уже проверенные и забаненные (свой домен,
+# mail.td, temp-mail.io) и неработающие (catchmail, mail.tm, mail.cx, tempmail.lol) сюда не входят.
+# Пустой список -> как раньше, случайно по всем EMAIL_PROVIDER_LABELS.
+EMAIL_TEST_ROTATION = ["gmail", "guerrilla", "tempmailplus", "maildrop", "tenminutemail", "dropmail", "mailnesia"]
+_EMAIL_ROTATION_LOCK = threading.Lock()
+_email_rotation_pos = 0
+
+
+def _next_email_provider() -> str:
+    global _email_rotation_pos
+    rotation = [p for p in EMAIL_TEST_ROTATION if p in EMAIL_PROVIDER_LABELS]
+    if not rotation:
+        return random.choice(list(EMAIL_PROVIDER_LABELS))
+    with _EMAIL_ROTATION_LOCK:
+        choice = rotation[_email_rotation_pos % len(rotation)]
+        _email_rotation_pos += 1
+    return choice
+
+
 IMAP_PROVIDERS = ("custom", "gmail")   # провайдеры, чьи письма лежат в нашем Gmail и читаются по IMAP
 
 
@@ -2072,7 +2093,7 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
     это НЕ повод перебирать остальные готовые сервисы подряд (они сейчас падают почти
     всегда, см. выше, и так мы просто почти никогда не доходили бы до custom) — падаем
     сразу на custom, единственный вариант, который не умеет не создаться."""
-    chosen = provider or random.choice(list(EMAIL_PROVIDER_LABELS))
+    chosen = provider or _next_email_provider()
     client_kw: dict = {"timeout": 30}
     if proxy:
         client_kw["proxy"] = proxy
