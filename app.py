@@ -1115,6 +1115,7 @@ EMAIL_PROVIDER_LABELS.update(EXTRA_PROVIDER_LABELS)
 # Алиас на реальном Gmail (EMAIL_REG_IMAP_USER): домен gmail.com не в чёрных списках disposable-почт.
 # Письма читаются тем же IMAP, что и для "custom". Тест "дело в домене или в самом email-методе".
 EMAIL_PROVIDER_LABELS["gmail"] = "Gmail (алиас)"
+EMAIL_PROVIDER_LABELS["pool"] = "Свой ящик (IMAP)"
 # Тест "банит ли Twinby все email или только некоторые": новые анкеты идут ПО КРУГУ по ещё
 # не проверенным вариантам (поровну на каждый), а не случайно по всем 14 — иначе на каждый
 # вариант выпадает по 1-2 анкеты и выводов не сделать. Уже проверенные и забаненные (свой домен,
@@ -1128,6 +1129,8 @@ _email_rotation_pos = 0
 
 def _next_email_provider() -> str:
     global _email_rotation_pos
+    if _mailbox_pool_free() > 0:         # есть свободные настоящие ящики — это самый правдоподобный вариант
+        return "pool"
     rotation = [p for p in EMAIL_TEST_ROTATION if p in EMAIL_PROVIDER_LABELS]
     if not rotation:
         return random.choice(list(EMAIL_PROVIDER_LABELS))
@@ -1247,6 +1250,189 @@ def _imap_wait_for_code(address: str, timeout: float = 180.0, interval: float = 
         time.sleep(interval)
 
 
+# ───── Пул реальных ящиков (Gmail/Outlook/Яндекс/Mail.ru…) ─────
+# ПОДТВЕРЖДЕНО тестом (2026-12-30): Twinby банит анкеты на одноразовых сервисах и на своём домене
+# (9 из 9), а анкета на настоящем Gmail прошла. Поэтому — обычные ящики: каждый ящик = одна
+# анкета, код читается по IMAP самого ящика (логин/пароль или пароль приложения).
+_MAILBOX_POOL_LOCK = threading.Lock()
+_IMAP_HOSTS = {
+    "gmail.com": "imap.gmail.com", "googlemail.com": "imap.gmail.com",
+    "outlook.com": "outlook.office365.com", "hotmail.com": "outlook.office365.com",
+    "live.com": "outlook.office365.com", "msn.com": "outlook.office365.com",
+    "yandex.ru": "imap.yandex.ru", "yandex.com": "imap.yandex.ru", "ya.ru": "imap.yandex.ru",
+    "yandex.ua": "imap.yandex.ru", "yandex.kz": "imap.yandex.ru", "yandex.by": "imap.yandex.ru",
+    "mail.ru": "imap.mail.ru", "inbox.ru": "imap.mail.ru", "list.ru": "imap.mail.ru", "bk.ru": "imap.mail.ru",
+    "rambler.ru": "imap.rambler.ru", "yahoo.com": "imap.mail.yahoo.com",
+    "icloud.com": "imap.mail.me.com", "me.com": "imap.mail.me.com",
+    "gmx.com": "imap.gmx.com", "gmx.net": "imap.gmx.net", "web.de": "imap.web.de",
+    "aol.com": "imap.aol.com", "zoho.com": "imap.zoho.com",
+}
+
+
+def _imap_host_for(address: str) -> str:
+    domain = (address or "").rsplit("@", 1)[-1].strip().lower()
+    return _IMAP_HOSTS.get(domain) or (f"imap.{domain}" if domain else "")
+
+
+def _mailbox_pool_file() -> Path:
+    return SETTINGS_FILE.parent / "mailbox_pool.json"
+
+
+def _mailbox_pool_load() -> list[dict]:
+    try:
+        data = json.loads(_mailbox_pool_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [r for r in data if isinstance(r, dict) and r.get("email")] if isinstance(data, list) else []
+
+
+def _mailbox_pool_save(rows: list[dict]) -> None:
+    _write_json(_mailbox_pool_file(), rows)
+
+
+def _mailbox_pool_stats() -> dict:
+    rows = _mailbox_pool_load()
+    used = sum(1 for r in rows if r.get("used"))
+    bad = sum(1 for r in rows if r.get("bad"))
+    return {"total": len(rows), "free": sum(1 for r in rows if not r.get("used") and not r.get("bad")),
+            "used": used, "bad": bad}
+
+
+def _mailbox_pool_free() -> int:
+    return _mailbox_pool_stats()["free"]
+
+
+def _mailbox_pool_add(text: str) -> tuple[int, int]:
+    """Строки "email:пароль" или "email:пароль|imap.хост" (хост по домену определяется сам).
+    Повторы email пропускаются. → (добавлено, всего)."""
+    with _MAILBOX_POOL_LOCK:
+        rows = _mailbox_pool_load()
+        seen = {r["email"].lower() for r in rows}
+        added = 0
+        for line in (text or "").splitlines():
+            line = line.strip()
+            if not line or "@" not in line:
+                continue
+            host = ""
+            if "|" in line:
+                line, host = line.rsplit("|", 1)
+                host = host.strip()
+            m = re.match(r"^\s*([^\s:;,|]+@[^\s:;,|]+)\s*[:;,|\s]\s*(.+?)\s*$", line)
+            if not m:
+                continue
+            addr, password = m.group(1).strip().lower(), m.group(2)
+            if addr in seen:
+                continue
+            seen.add(addr)
+            rows.append({"email": addr, "password": password, "host": host or _imap_host_for(addr),
+                         "used": False, "bad": False, "note": ""})
+            added += 1
+        if added:
+            _mailbox_pool_save(rows)
+        return added, len(rows)
+
+
+def _mailbox_pool_take() -> dict | None:
+    """Берёт следующий свободный ящик и сразу помечает использованным (один ящик = одна анкета)."""
+    with _MAILBOX_POOL_LOCK:
+        rows = _mailbox_pool_load()
+        for r in rows:
+            if not r.get("used") and not r.get("bad"):
+                r["used"] = True
+                r["taken_at"] = datetime.now().isoformat(timespec="seconds")
+                _mailbox_pool_save(rows)
+                return dict(r)
+    return None
+
+
+def _mailbox_pool_mark(address: str, note: str, bad: bool = False) -> None:
+    with _MAILBOX_POOL_LOCK:
+        rows = _mailbox_pool_load()
+        for r in rows:
+            if r["email"].lower() == (address or "").lower():
+                r["note"] = note[:200]
+                if bad:
+                    r["bad"] = True
+        _mailbox_pool_save(rows)
+
+
+_IMAP_FOLDERS = ("INBOX", "[Gmail]/Spam", "Spam", "Junk", "Junk E-mail", "Bulk Mail", "Спам", "Нежелательная почта")
+
+
+def _mailbox_imap_find_code(host: str, user: str, password: str) -> dict | None:
+    """Самый свежий код Twinby в ящике (входящие, затем папки спама). Исключения (неверный
+    логин и т.п.) не глотаются — вызывающий решает, повторять или сдаваться."""
+    conn = imaplib.IMAP4_SSL(host, 993, timeout=25)
+    try:
+        conn.login(user, password)
+        for folder in _IMAP_FOLDERS:
+            try:
+                typ, _ = conn.select(f'"{folder}"', readonly=True)
+            except Exception:
+                continue
+            if typ != "OK":
+                continue
+            typ, data = conn.search(None, "ALL")
+            if typ != "OK" or not data or not data[0]:
+                continue
+            for msg_id in reversed(data[0].split()[-12:]):
+                typ, msg_data = conn.fetch(msg_id, "(RFC822)")
+                if typ != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+                    continue
+                msg = email_lib.message_from_bytes(msg_data[0][1])
+                sender = _decode_mime_header(msg.get("From", "")).lower()
+                subject = _decode_mime_header(msg.get("Subject", ""))
+                if "twinby" not in sender and "twinby" not in subject.lower():
+                    continue
+                code = extract_otp(_email_message_body(msg)) or extract_otp(subject)
+                if code:
+                    return {"code": code, "subject": subject, "received_at": msg.get("Date", ""),
+                            "folder": folder}
+        return None
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+def _pool_wait_for_code(box: dict, timeout: float, interval: float = 5.0) -> tuple[dict | None, str]:
+    """→ (письмо с кодом | None, причина неудачи). timeout<=0 — одна проверка. Ошибка входа
+    (неверный пароль / IMAP выключен) — сразу, без ожидания таймаута."""
+    host = box.get("host") or _imap_host_for(box.get("email", ""))
+    deadline = time.time() + max(timeout, 0)
+    last_err = ""
+    while True:
+        try:
+            found = _mailbox_imap_find_code(host, box["email"], box.get("password", ""))
+            if found:
+                return found, ""
+            last_err = "письма с кодом нет"
+        except imaplib.IMAP4.error as exc:
+            msg = str(exc)[:160]
+            if any(k in msg.upper() for k in ("AUTH", "LOGIN", "CREDENTIAL", "PASSWORD", "DISABLED", "NOT ENABLED")):
+                return None, f"IMAP вход не удался ({host}): {msg}"
+            last_err = f"IMAP: {msg}"
+        except Exception as exc:
+            last_err = f"IMAP {host}: {type(exc).__name__}: {str(exc)[:100]}"
+        if time.time() >= deadline:
+            return None, last_err
+        time.sleep(interval)
+
+
+def _pool_message(args) -> str | None:
+    try:
+        if "mp_added" in args:
+            return f"Добавлено ящиков: {int(args['mp_added'])}. Всего в пуле: {int(args.get('mp_total', 0))}."
+    except ValueError:
+        return None
+    if args.get("mp_cleared") == "1":
+        return "Пул ящиков очищен."
+    if args.get("mp_cleared") == "used":
+        return "Использованные ящики удалены."
+    return None
+
+
 def _find_account_by_email(email: str) -> dict | None:
     """Анкета по email (без разбора регистра) — нужна, чтобы по одному адресу
     узнать, через какой провайдер его создавали (_register_email_code) и какие
@@ -1307,6 +1493,10 @@ def _find_code_for_email(email: str, timeout: float = 0.0, interval: float = 5.0
         return _imap_wait_for_code(email, timeout=timeout, interval=interval)
     token = (account or {}).get("email_token") or ""
     password = (account or {}).get("email_password") or ""
+    if provider == "pool":        # свой ящик: host лежит в email_token, пароль — в email_password
+        box = {"email": email, "host": token, "password": password}
+        found, _err = _pool_wait_for_code(box, max(timeout, 0.0), interval)
+        return found
     if timeout <= 0:
         return _provider_find_code_for(email, provider, token, password)
     deadline = time.time() + timeout
@@ -2100,14 +2290,20 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
         client_kw["proxy"] = proxy
     email, jwt_token, data = "", "", {}
     mailbox = None
+    pool_box = None
     try:
         provider = chosen
         gmail_addr = None
+        if provider == "pool":
+            pool_box = _mailbox_pool_take()
+            if pool_box is None:
+                return {"ok": False, "error": "пул ящиков пуст — добавь ящики в Настройках",
+                        "email": "", "email_provider": "pool"}
         if provider == "gmail":
             gmail_addr = _gmail_alias_address()
             if gmail_addr is None:
                 provider = "custom"      # IMAP не на gmail.com — алиас сделать не из чего
-        if provider not in IMAP_PROVIDERS:
+        if provider not in IMAP_PROVIDERS and provider != "pool":
             mtm_kw: dict = {"timeout": 30}
             if proxy:
                 mtm_kw["proxy"] = proxy
@@ -2121,6 +2317,8 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
             email = f"{uuid.uuid4().hex[:12]}@{random.choice(_email_domain_pool())}"
         elif provider == "gmail":
             email = gmail_addr
+        elif provider == "pool":
+            email = pool_box["email"]
         else:
             email = mailbox.address
 
@@ -2136,7 +2334,14 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
                         "email": email, "email_provider": provider}
 
             otp_diag = ""
-            if provider in IMAP_PROVIDERS:
+            if provider == "pool":
+                found, otp_diag = _pool_wait_for_code(pool_box, otp_timeout)
+                code = found["code"] if found else None
+                if not code:
+                    _mailbox_pool_mark(email, otp_diag or "код не пришёл",
+                                       bad=otp_diag.startswith("IMAP вход не удался"))
+                    print(f"[email-otp] {email} (pool) нет кода: {otp_diag}", flush=True)
+            elif provider in IMAP_PROVIDERS:
                 found = _imap_wait_for_code(email, timeout=otp_timeout)
                 code = found["code"] if found else None
             else:
@@ -2203,8 +2408,8 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
     return {"ok": True, "jwt": jwt_token, "user_id": user_id, "name": user_name,
             "refresh_token": data.get("refreshToken", ""), "moderation_status": moderation_status,
             "email": email, "email_provider": provider,
-            "email_token": getattr(mailbox, "token", None) or "",
-            "email_password": getattr(mailbox, "password", None) or ""}
+            "email_token": (pool_box or {}).get("host") or getattr(mailbox, "token", None) or "",
+            "email_password": (pool_box or {}).get("password") or getattr(mailbox, "password", None) or ""}
 
 
 def _page(tab: str, content: str, log: str = None, error: str = None) -> str:
@@ -4143,6 +4348,26 @@ PAGE_SETTINGS = r"""
   <form method="post" action="/settings/email-domains/clear" style="margin-top:10px" onsubmit="return confirm('Очистить весь пул доменов?');">
     <button class="go danger" type="submit">Очистить пул доменов</button>
   </form>
+</fieldset>
+
+<fieldset id="mailbox-pool">
+  <legend>Пул настоящих ящиков для Email-регистрации</legend>
+  <p class="hint">Twinby банит анкеты на одноразовых почтах и на своём домене, а настоящий Gmail принял.
+    Сюда — обычные ящики (Gmail / Outlook / Яндекс / Mail.ru…): один ящик = одна анкета, код читается
+    по IMAP. Формат строки: <code>email:пароль</code> или <code>email:пароль|imap.хост</code> (хост по домену
+    определяется сам). Gmail, Яндекс и Mail.ru требуют <b>пароль приложения</b> и включённый IMAP; у Outlook
+    обычный пароль по IMAP больше не работает. Пока в пуле есть свободные ящики, регистрация берёт
+    их, а не одноразовые сервисы. Пароли хранятся в файле на сервере открытым текстом.</p>
+  {% if pool_msg %}<p class="ok">{{ pool_msg }}</p>{% endif %}
+  <form method="post" action="/settings/mailbox-pool">
+    <textarea name="mailbox_pool_bulk" placeholder="по ящику на строку: name@gmail.com:пароль_приложения"></textarea>
+    <button class="go" type="submit">Добавить ящики</button>
+  </form>
+  <p class="hint" style="margin-top:14px">В пуле: {{ pool.total }} · свободно: <b>{{ pool.free }}</b> · использовано: {{ pool.used }} · нерабочих: {{ pool.bad }}</p>
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <form method="post" action="/settings/mailbox-pool/clear-used" style="margin:0"><button class="copy-btn" type="submit">Удалить использованные</button></form>
+    <form method="post" action="/settings/mailbox-pool/clear" style="margin:0" onsubmit="return confirm('Очистить весь пул ящиков?');"><button class="go danger" type="submit">Очистить пул</button></form>
+  </div>
 </fieldset>
 
 <fieldset>
@@ -9127,7 +9352,8 @@ def settings_page():
     page = _render(PAGE_SETTINGS, "settings", None, error=error, f=f, saved=saved,
                    vk_added=None, vk_stats=_vk_pool_stats(), proxy_added=None,
                    proxy_stats=_proxy_pool_stats(), proxy_cleared=request.args.get("proxy_cleared") == "1",
-                   bw_msg=_banwords_message(request.args), ed_msg=_email_domains_message(request.args))
+                   bw_msg=_banwords_message(request.args), ed_msg=_email_domains_message(request.args),
+                   pool=_mailbox_pool_stats(), pool_msg=_pool_message(request.args))
     return page, 400 if error else 200
 
 
@@ -9218,6 +9444,26 @@ def settings_banwords_clear():
         s["banwords"] = []
         _save_onboarding_settings(s)
     return redirect("/settings?bw_cleared=1#banwords", code=303)
+
+
+@app.route("/settings/mailbox-pool", methods=["POST"])
+def settings_mailbox_pool_add():
+    added, total = _mailbox_pool_add(request.form.get("mailbox_pool_bulk", ""))
+    return redirect(f"/settings?mp_added={added}&mp_total={total}#mailbox-pool", code=303)
+
+
+@app.route("/settings/mailbox-pool/clear-used", methods=["POST"])
+def settings_mailbox_pool_clear_used():
+    with _MAILBOX_POOL_LOCK:
+        _mailbox_pool_save([r for r in _mailbox_pool_load() if not r.get("used") and not r.get("bad")])
+    return redirect("/settings?mp_cleared=used#mailbox-pool", code=303)
+
+
+@app.route("/settings/mailbox-pool/clear", methods=["POST"])
+def settings_mailbox_pool_clear():
+    with _MAILBOX_POOL_LOCK:
+        _mailbox_pool_save([])
+    return redirect("/settings?mp_cleared=1#mailbox-pool", code=303)
 
 
 @app.route("/settings/email-domains", methods=["POST"])
