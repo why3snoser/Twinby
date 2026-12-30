@@ -10844,53 +10844,6 @@ def api_accounts_check_onboarding():
     return jsonify(result), status
 
 
-@app.get("/api/debug/raw-profile")
-def api_debug_raw_profile():
-    """Диагностика: сырой GET /api/users/me/ одного аккаунта (id/city/nameCity/location),
-    чтобы проверить, проставился ли "city" после фикса геопозиции. Ничего не меняет на Twinby."""
-    label = request.args.get("label", "").strip()
-    if not label:
-        return jsonify(ok=False, error="Укажи ?label=."), 400
-    with ACCOUNTS_LOCK:
-        account = ACCOUNTS.get(label)
-    if account is None:
-        return jsonify(ok=False, error="Аккаунт не найден."), 404
-    token = account.get("jwt") or ""
-    if not token:
-        return jsonify(ok=False, error="У аккаунта нет JWT."), 409
-    try:
-        client = _make_web_client(token, False, lambda _msg: None, proxy=account.get("proxy") or "")
-    except _AccountBlockedError as exc:
-        return jsonify(ok=False, error=str(exc)), 409
-    try:
-        profile = client.call("GET", tw.API["me"])
-    except (_WebClientResponseError, httpx.RequestError) as exc:
-        return jsonify(ok=False, error=str(exc)), 502
-    finally:
-        client.http.close()
-    if not isinstance(profile, dict):
-        return jsonify(ok=False, error="Неожиданный ответ Twinby."), 502
-    keys = ("id", "city", "nameCity", "location")
-    return jsonify(ok=True, local_city_id=account.get("city_id"),
-                   profile={k: profile.get(k) for k in keys})
-
-
-@app.get("/api/debug/fix-location-one")
-def api_debug_fix_location_one():
-    """Диагностика: прогоняет _fix_account_location для ОДНОГО аккаунта и отдаёт
-    полный log (все GET/PATCH, включая get_closer_city и второй PATCH city), а не
-    только sample_errors, как массовая кнопка. Делает реальный PATCH, как и кнопка."""
-    label = request.args.get("label", "").strip()
-    if not label:
-        return jsonify(ok=False, error="Укажи ?label=."), 400
-    with ACCOUNTS_LOCK:
-        account = ACCOUNTS.get(label)
-    if account is None:
-        return jsonify(ok=False, error="Аккаунт не найден."), 404
-    result = _fix_account_location(label, account)
-    return jsonify(result)
-
-
 @app.post("/api/presets/check-status")
 def api_preset_check_status():
     """Кнопка «Проверить статус у всех»: та же сверка с Twinby, что и одиночная
