@@ -5064,7 +5064,7 @@ def _pick_city_point(settings: dict, preset: str | None, account: dict) -> tuple
 
 def _write_account_location(client, label: str, account: dict, city: str, point: dict) -> None:
     client.call("PATCH", tw.API["me"], json={
-        "location": f"POINT({point['lat']} {point['lon']})", "nameCity": city,
+        "location": f"POINT({point['lon']} {point['lat']})", "nameCity": city,
     })
     with ACCOUNTS_LOCK:
         if ACCOUNTS.get(label) is not account:
@@ -6979,7 +6979,7 @@ def preset_register():
                     f"{tw.BASE}/api/users/me/",
                     headers={"User-Agent": tw.UA, "Authorization": f"JWT {jwt_token}",
                              "Content-Type": "application/json"},
-                    json={"location": f"POINT({lat_s} {lon_s})"},
+                    json={"location": f"POINT({lon_s} {lat_s})"},
                     timeout=15,
                 )
             except Exception:
@@ -7011,7 +7011,7 @@ def apply_preset():
     lat_s = str(p.get("latitude", "")).strip()
     lon_s = str(p.get("longitude", "")).strip()
     if lat_s and lon_s:
-        me_body["location"] = f"POINT({lat_s} {lon_s})"
+        me_body["location"] = f"POINT({lon_s} {lat_s})"
     city_name = p.get("city_name", "")
     if city_name:
         me_body["nameCity"] = city_name
@@ -7262,6 +7262,29 @@ async function checkPresetStatus(button){
       +(data.newly_blocked.length?', заблокировано '+data.newly_blocked.length:'')
       +(data.errors?', ошибок '+data.errors:'')+'.';
     if(OPEN_PRESET===preset) renderPresetDetail();
+  } catch(error) {
+    status.textContent=error.message;
+  } finally {
+    button.disabled=false;
+  }
+}
+
+async function fixPresetLocations(button){
+  const preset=OPEN_PRESET;
+  if(!preset) return;
+  const status=document.getElementById('fixLocationsStatusLine');
+  button.disabled=true;
+  status.textContent='Переотправляю геопозицию всем анкетам...';
+  try {
+    const response=await fetch('/api/presets/fix-locations',{
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({preset})
+    });
+    const data=await response.json();
+    if(!response.ok || !data.ok) throw new Error(data.error || 'Не удалось исправить геопозицию.');
+    if(data.checked===0) status.textContent='Нет анкет с сохранённой точкой.';
+    else status.textContent='Проверено '+data.checked+': исправлено '+data.fixed
+      +(data.skipped?', пропущено '+data.skipped:'')
+      +(data.errors?', ошибок '+data.errors:'')+'.';
   } catch(error) {
     status.textContent=error.message;
   } finally {
@@ -7725,7 +7748,10 @@ function renderPresetDetail(){
     +'<span id="checkVerificationStatus" class="hint" role="status"></span>'
     +'<button type="button" class="copy-btn" onclick="checkPresetStatus(this)"'
     +(accs.length?'':' disabled')+'>Проверить статус у всех</button>'
-    +'<span id="checkPresetStatusLine" class="hint" role="status"></span></div>';
+    +'<span id="checkPresetStatusLine" class="hint" role="status"></span>'
+    +'<button type="button" class="copy-btn" onclick="fixPresetLocations(this)"'
+    +(accs.length?'':' disabled')+'>Исправить геопозицию у всех</button>'
+    +'<span id="fixLocationsStatusLine" class="hint" role="status"></span></div>';
   html+='<div class="account-summary" aria-label="Статистика за запуск">'
     +'<span>За запуск</span>'
     +'<span>Лайки <strong data-preset-run-job="like" data-preset-run-total="liked">0</strong></span>'
@@ -10808,6 +10834,81 @@ def api_preset_check_status():
 
     return jsonify(ok=True, checked=len(targets), onboarded=onboarded_count,
                    newly_blocked=newly_blocked, errors=errors)
+
+
+def _fix_account_location(label: str, account: dict) -> dict:
+    """Пере-отправляет location уже назначенной city_point этого аккаунта —
+    с исправленным порядком координат (POINT(lon lat)). Нужно для анкет,
+    зарегистрированных до фикса порядка lat/lon (см. _write_account_location)."""
+    point = account.get("city_point")
+    city = account.get("city")
+    token = account.get("jwt") or ""
+    if not isinstance(point, dict) or point.get("lat") is None or point.get("lon") is None:
+        return {"ok": False, "skipped": True, "error": "нет сохранённой точки"}
+    if not city or not token:
+        return {"ok": False, "skipped": True, "error": "нет города/JWT"}
+    if _account_is_blocked(account):
+        return {"ok": False, "skipped": True, "error": ACCOUNT_BLOCKED_MESSAGE}
+
+    def tee(_message):
+        pass
+
+    def send(jwt_token: str) -> None:
+        client = _make_web_client(jwt_token, False, tee)
+        _write_account_location(client, label, account, city, point)
+
+    try:
+        send(token)
+    except Exception as exc:
+        message = str(exc)
+        if not _is_token_expired_error(message):
+            return {"ok": False, "error": message}
+        if not _refresh_account_jwt(label, tee):
+            return {"ok": False, "error": message}
+        with ACCOUNTS_LOCK:
+            refreshed = ACCOUNTS.get(label)
+            new_token = refreshed.get("jwt") if refreshed else ""
+        if not new_token:
+            return {"ok": False, "error": "нет JWT после обновления"}
+        try:
+            send(new_token)
+        except Exception as exc2:
+            return {"ok": False, "error": str(exc2)}
+    return {"ok": True}
+
+
+@app.post("/api/presets/fix-locations")
+def api_preset_fix_locations():
+    """Кнопка «Исправить геопозицию у всех»: пере-PATCHит location уже
+    зарегистрированных анкет пресета в их же город/точку, но с исправленным
+    порядком координат — чтобы фикс порядка lat/lon применился и к анкетам,
+    зарегистрированным ДО фикса, а не только к новым."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    data = request.get_json(silent=True)
+    preset = data.get("preset") if isinstance(data, dict) else None
+    if not isinstance(preset, str) or not preset:
+        return jsonify(ok=False, error="Укажи пресет."), 400
+    if preset not in _load_presets() and not _preset_worker_name(preset):
+        return jsonify(ok=False, error="Пресет не найден."), 404
+
+    accounts, _, _ = _preset_job_accounts(preset)
+    with ACCOUNTS_LOCK:
+        targets = [(label, ACCOUNTS[label]) for label, _ in accounts]
+    if not targets:
+        return jsonify(ok=True, fixed=0, skipped=0, errors=0, checked=0)
+
+    def worker(item):
+        label, account = item
+        return _fix_account_location(label, account)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(worker, targets))
+
+    fixed = sum(1 for r in results if r.get("ok"))
+    skipped = sum(1 for r in results if r.get("skipped"))
+    errors = sum(1 for r in results if not r.get("ok") and not r.get("skipped"))
+    return jsonify(ok=True, fixed=fixed, skipped=skipped, errors=errors, checked=len(targets))
 
 
 REDO_JOBS_LOCK = threading.Lock()
