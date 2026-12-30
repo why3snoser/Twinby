@@ -3239,14 +3239,17 @@ function openAccountModal(label){
         +'<button type="button" class="copy-btn" data-change-city disabled>Сменить город</button>'
         +'</div><div id="accountLocationStatus" class="hint" role="status"></div></div>':'')
       +'<div class="mrow"><b>Онбординг:</b> <span data-onboarding-status>'+esc_(onboardingStatusText(a.onboarded,a.onboard_error))+'</span>'
-      +' &nbsp; <b>Видео:</b> '+(a.video_verified?'Подтверждено':'—')+'</div>'
+      +' &nbsp; <b>Видео:</b> <span data-video-status>'+(a.video_verified?'Подтверждено':'—')+'</span></div>'
       +(a.jwt && a.moderation_status!==3?'<div class="mrow" data-account-profile-actions>'
         +'<div class="actions-row">'
         +'<button type="button" class="copy-btn" data-check-onboarding>Проверить статус</button>'
         +'<button type="button" class="go" data-redo-onboarding style="margin-top:0">Перепройти онбординг</button>'
+        +'<button type="button" class="copy-btn" data-redo-video style="margin-top:0">Перепройти вериф</button>'
         +'</div>'
         +'<div class="hint" role="status" data-onboarding-result hidden></div>'
         +'<pre class="mono" data-onboarding-log hidden style="max-height:180px;overflow:auto;margin:8px 0 0"></pre>'
+        +'<div class="hint" role="status" data-video-result hidden></div>'
+        +'<pre class="mono" data-video-log hidden style="max-height:180px;overflow:auto;margin:8px 0 0"></pre>'
         +'</div>':'')
       +'<div class="mrow"><label class="l" style="margin-top:12px">VK данные (id:pass:token)</label>'
       +'<textarea class="mono" readonly>'+esc_(a.vk_id||'')+':'+esc_(a.vk_pass||'')+':'+esc_(a.vk_token||'')+'</textarea></div>'
@@ -3277,6 +3280,18 @@ function openAccountModal(label){
           if(!data||!data.running||box.dataset.accountLabel!==label) return;
           const current=box.querySelector('[data-redo-onboarding]');
           if(current) watchRedoOnboarding(label, current);
+        })
+        .catch(()=>{});
+    }
+    const redoVideoButton=box.querySelector('[data-redo-video]');
+    redoVideoButton?.addEventListener('click', ()=>redoAccountVideo(label, redoVideoButton));
+    if(redoVideoButton){
+      fetch('/api/accounts/redo-video?label='+encodeURIComponent(label))
+        .then(r=>r.json())
+        .then(data=>{
+          if(!data||!data.running||box.dataset.accountLabel!==label) return;
+          const current=box.querySelector('[data-redo-video]');
+          if(current) watchRedoVideo(label, current);
         })
         .catch(()=>{});
     }
@@ -3423,10 +3438,18 @@ function stopRedoPoll(box){
   }
 }
 
+function stopVideoRedoPoll(box){
+  if(box&&box._videoRedoTimer){
+    clearInterval(box._videoRedoTimer);
+    box._videoRedoTimer=null;
+  }
+}
+
 function closeAccountModal(){
   accountModalRequest++;
   const box=document.getElementById('acctModalBox');
   stopRedoPoll(box);
+  stopVideoRedoPoll(box);
   box._chatRequests?.abort();
   box.querySelector('#accountChatsPanel')?.replaceChildren();
   document.getElementById('acctModal').style.display='none';
@@ -3792,6 +3815,96 @@ async function redoAccountOnboarding(label, button){
     watchRedoOnboarding(label, button);
   }catch{
     result.textContent='Не удалось запустить онбординг. Попробуй ещё раз.';
+    button.disabled=false;
+  }
+}
+
+function applyVideoRedoStatus(label, data){
+  const box=document.getElementById('acctModalBox');
+  if(!box || box.dataset.accountLabel!==label) return;
+  const status=box.querySelector('[data-video-status]');
+  const result=box.querySelector('[data-video-result]');
+  const logBox=box.querySelector('[data-video-log]');
+  const button=box.querySelector('[data-redo-video]');
+  if(logBox && Array.isArray(data.log) && data.log.length){
+    logBox.hidden=false;
+    logBox.textContent=data.log.join('\\n');
+    logBox.scrollTop=logBox.scrollHeight;
+  }
+  if(data.running){
+    if(result){
+      result.hidden=false;
+      result.textContent='Пробую видео из пула…';
+    }
+    if(button) button.disabled=true;
+    return;
+  }
+  stopVideoRedoPoll(box);
+  if(button) button.disabled=false;
+  if(status) status.textContent=data.video_verified?'Подтверждено':'—';
+  if(result){
+    result.hidden=false;
+    result.textContent=data.video_verified?'Видео подтверждено'
+      :(data.error?('Не прошло: '+data.error):'Видео не прошло верификацию (весь пул перебран).');
+  }
+  const accounts=typeof ACCOUNTS_CACHE==='undefined'?window._ACCOUNTS:ACCOUNTS_CACHE;
+  if(accounts && Object.hasOwn(accounts, label)) accounts[label].video_verified=!!data.video_verified;
+}
+
+function watchRedoVideo(label, button){
+  const box=button.closest('.modal-box');
+  stopVideoRedoPoll(box);
+  button.disabled=true;
+  const result=box.querySelector('[data-video-result]');
+  result.hidden=false;
+  result.textContent='Пробую видео из пула…';
+  box._videoRedoTimer=setInterval(async()=>{
+    if(box.dataset.accountLabel!==label){
+      stopVideoRedoPoll(box);
+      return;
+    }
+    try{
+      const response=await fetch('/api/accounts/redo-video?label='+encodeURIComponent(label));
+      const data=await response.json();
+      if(!response.ok || data.ok===false){
+        stopVideoRedoPoll(box);
+        button.disabled=false;
+        result.textContent=data.error||'Не удалось пройти верификацию.';
+        return;
+      }
+      applyVideoRedoStatus(label, data);
+    }catch{
+      stopVideoRedoPoll(box);
+      button.disabled=false;
+      result.textContent='Не удалось получить статус. Открой аккаунт ещё раз.';
+    }
+  }, 1000);
+}
+
+async function redoAccountVideo(label, button){
+  const box=button.closest('.modal-box');
+  const result=box.querySelector('[data-video-result]');
+  const logBox=box.querySelector('[data-video-log]');
+  button.disabled=true;
+  result.hidden=false;
+  result.textContent='Пробую видео из пула…';
+  if(logBox){
+    logBox.hidden=true;
+    logBox.textContent='';
+  }
+  try{
+    const response=await fetch('/api/accounts/redo-video',{
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({label})
+    });
+    const data=await response.json();
+    if(!response.ok || data.ok===false){
+      result.textContent=data.error||'Не удалось запустить верификацию.';
+      button.disabled=false;
+      return;
+    }
+    watchRedoVideo(label, button);
+  }catch{
+    result.textContent='Не удалось запустить верификацию. Попробуй ещё раз.';
     button.disabled=false;
   }
 }
@@ -10879,6 +10992,124 @@ def api_accounts_redo_onboarding():
         REDO_JOBS[label] = job
 
     threading.Thread(target=_redo_onboarding_worker, args=(label, job), daemon=True).start()
+    return jsonify(ok=True, running=True)
+
+
+REDO_VIDEO_JOBS_LOCK = threading.Lock()
+REDO_VIDEO_JOBS: dict[str, dict] = {}
+
+
+def _redo_video_worker(label: str, job: dict) -> None:
+    """Только видео-верификация уже онбордченного аккаунта: тот же прокси, тот
+    же JWT, без полного онбординга заново — перебирает video_pool/ так же,
+    как это делает _run_full_onboarding_once (_try_random_video, до 3 попыток)."""
+    def tee(message):
+        with REDO_VIDEO_JOBS_LOCK:
+            job["log"].append(str(message))
+
+    try:
+        with ACCOUNTS_LOCK:
+            account = ACCOUNTS.get(label)
+            if account is None:
+                job["error"] = "Аккаунт не найден."
+                return
+            token = account.get("jwt") or ""
+            proxy = account.get("proxy") or ""
+        if not isinstance(token, str) or not token:
+            job["error"] = "У аккаунта нет JWT."
+            return
+        if _check_account_blocked(label, account):
+            job["error"] = ACCOUNT_BLOCKED_MESSAGE
+            return
+
+        def run(jwt_token: str) -> bool:
+            client = _make_web_client(jwt_token, False, tee, proxy=proxy)
+            return _try_random_video(client, tee, max_attempts=3)
+
+        try:
+            video_ok = run(token)
+        except Exception as exc:
+            message = str(exc)
+            if not _is_token_expired_error(message):
+                job["error"] = message
+                return
+            tee("JWT истёк, обновляю через сохранённый VK-токен")
+            if not _refresh_account_jwt(label, tee):
+                job["error"] = message
+                return
+            with ACCOUNTS_LOCK:
+                account = ACCOUNTS.get(label)
+                if account is None:
+                    job["error"] = "Аккаунт не найден."
+                    return
+                token = account.get("jwt") or ""
+            try:
+                video_ok = run(token)
+            except Exception as exc:
+                job["error"] = str(exc)
+                return
+
+        with ACCOUNTS_LOCK:
+            account = ACCOUNTS.get(label)
+            if account is not None:
+                account["video_verified"] = video_ok
+                _save_accounts(ACCOUNTS)
+        job["video_verified"] = video_ok
+    except Exception as exc:
+        job["error"] = str(exc)
+    finally:
+        with REDO_VIDEO_JOBS_LOCK:
+            job["running"] = False
+
+
+def _redo_video_job_payload(job: dict | None) -> dict:
+    """Снимок задачи. Вызывать только под REDO_VIDEO_JOBS_LOCK, если job не None."""
+    if not job:
+        return {"ok": True, "running": False, "log": [], "error": "", "video_verified": False}
+    return {
+        "ok": True,
+        "running": bool(job["running"]),
+        "log": list(job["log"]),
+        "error": job.get("error") or "",
+        "video_verified": bool(job.get("video_verified")),
+    }
+
+
+@app.route("/api/accounts/redo-video", methods=["GET", "POST"])
+def api_accounts_redo_video():
+    """Перепроходит только видео-верификацию (video_pool/, без смены прокси и
+    без полного онбординга заново) для уже сохранённого аккаунта.
+    POST запускает задачу, GET отдаёт её статус и лог."""
+    if request.method == "GET":
+        label = (request.args.get("label") or "").strip()
+        if not label:
+            return jsonify(ok=False, error="Укажи аккаунт."), 400
+        with REDO_VIDEO_JOBS_LOCK:
+            return jsonify(_redo_video_job_payload(REDO_VIDEO_JOBS.get(label)))
+
+    data = request.get_json(silent=True) or {}
+    label = data.get("label") if isinstance(data, dict) else None
+    if not isinstance(label, str) or not label.strip():
+        return jsonify(ok=False, error="Укажи аккаунт."), 400
+    label = label.strip()
+
+    with ACCOUNTS_LOCK:
+        account = ACCOUNTS.get(label)
+        if account is None:
+            return jsonify(ok=False, error="Аккаунт не найден."), 404
+        if _account_is_blocked(account):
+            return jsonify(ok=False, blocked=True, error=ACCOUNT_BLOCKED_MESSAGE), 409
+        if not account.get("jwt"):
+            return jsonify(ok=False, error="У аккаунта нет JWT."), 409
+
+    with REDO_VIDEO_JOBS_LOCK:
+        current = REDO_VIDEO_JOBS.get(label)
+        if current and current.get("running"):
+            return jsonify(ok=True, running=True)
+        job = {"running": True, "log": [], "error": "", "video_verified": False}
+        REDO_VIDEO_JOBS[label] = job
+
+    threading.Thread(target=_redo_video_worker, args=(label, job), daemon=True).start()
     return jsonify(ok=True, running=True)
 
 
