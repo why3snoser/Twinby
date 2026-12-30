@@ -5661,14 +5661,12 @@ def process_liveness_video(video_bytes: bytes, tee) -> bytes:
 
 
 def send_liveness(c, video_file, tee) -> None:
-    """Отправка liveness-видео через curl_cffi.
+    """Отправка готового (запатченного) liveness-видео.
 
-    Сервер Twinby за ~6ms проверяет метаданные MP4-контейнера и отклоняет
-    видео, не похожее на запись Android MediaRecorder (FFmpeg encoder tags,
-    неправильный ftyp, отсутствие creation_time, наличие аудиодорожки и т.д.).
-
-    Конвертер пересобирает видео: 640x480, Baseline profile, 30fps, без аудио,
-    moov перед mdat, ftyp как у Android, зачищенные метаданные.
+    Файл берётся из базы/формы как есть:
+    - если в конце уже есть wide/twpd — шлём без изменений;
+    - если нет — добавляем wide/twpd с h = sha256(uuid) из JWT.
+    Никакой FFmpeg-конвертации здесь нет.
     """
     if not video_file or not video_file.filename:
         return
@@ -5679,33 +5677,16 @@ def send_liveness(c, video_file, tee) -> None:
     if len(raw_bytes) > LIVENESS_MAX_BYTES:
         raise RuntimeError(f"Видео больше {LIVENESS_MAX_BYTES // 1_000_000} МБ.")
 
-    # Конвертируем в формат Android MediaRecorder (можно пропустить для диагностики —
-    # c._raw_video=True шлёт файл как есть, без FFmpeg/патча атомов)
-    if getattr(c, "_raw_video", False):
-        tee(f"[raw] конвертация ПРОПУЩЕНА — шлём видео как есть ({len(raw_bytes)//1024} КБ)")
-        video_bytes = raw_bytes
-    else:
-        from convert_to_android import convert_for_liveness
-        vflip = getattr(c, "_vflip", False)
-        tee("Конвертация видео в формат Android MediaRecorder" + (" + vflip" if vflip else "") + "...")
-        video_bytes = convert_for_liveness(raw_bytes, debug_print=tee, vflip=vflip)
-        tee(f"Видео после конвертации: {len(video_bytes)//1024} КБ")
-
-    # Дамп на диск для диагностики (всегда последний конвертированный файл)
-    try:
-        debug_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug_last_liveness.mp4")
-        with open(debug_path, "wb") as _f:
-            _f.write(video_bytes)
-        tee(f"[debug] конвертированное видео сохранено: {debug_path}")
-    except Exception as _e:
-        tee(f"[debug] не удалось сохранить debug-файл: {_e}")
-
     # --- авторизация ---
     auth_header = c.http.headers.get("authorization") or c.http.headers.get("Authorization")
     if not auth_header:
         raise RuntimeError("Нет Authorization в сессии — сначала авторизуйся.")
     if not auth_header.startswith("JWT "):
         auth_header = "JWT " + auth_header.replace("Bearer ", "")
+    jwt_token = auth_header.split(" ", 1)[1].strip()
+
+    # --- подставляем wide/twpd, если его ещё нет ---
+    video_bytes = _ensure_wide_twpd(raw_bytes, jwt_token, tee)
 
     # --- имя файла и idempotency ---
     fname = f"REC{time.time_ns()}.mp4"
@@ -5716,12 +5697,12 @@ def send_liveness(c, video_file, tee) -> None:
     span_id = uuid.uuid4().hex[:16]
     sentry_trace = f"{trace_id}-{span_id}-0"
 
-    # --- boundary в стиле Dart (base64 с / → .) ---
+    # --- boundary в стиле Dart ---
     raw_b = uuid.uuid4().bytes + uuid.uuid4().bytes + uuid.uuid4().bytes[:5]
     bstr = base64.b64encode(raw_b).rstrip(b"=").decode("ascii").replace("/", ".")
     boundary = f"dart-http-boundary-{bstr}"
 
-    # --- multipart body: content-type ПЕРЕД content-disposition, lowercase ---
+    # --- multipart body ---
     header_part = (
         f"--{boundary}\r\n"
         f"content-type: video/mp4\r\n"
@@ -5733,15 +5714,12 @@ def send_liveness(c, video_file, tee) -> None:
 
     url = f"{tw.BASE}{LIVENESS_PATH}"
 
-    tee(f"POST {LIVENESS_PATH} (curl_cffi, {len(video_bytes)//1024} КБ, idem {idem})")
+    tee(f"POST {LIVENESS_PATH} ({len(video_bytes)//1024} КБ, idem {idem})")
 
     if getattr(c, "dry", False):
         tee("[dry-run] верификация не отправлена по-настоящему")
         return
 
-    # Заголовки в порядке реального Dart-клиента (ПОДТВЕРЖДЕНО 2026-11-23,
-    # mitmproxy, реальный успешный запрос Verification Passed). "Connection"
-    # в реальном запросе отсутствует вообще.
     from collections import OrderedDict
     headers = OrderedDict([
         ("user-agent", "Dart/3.11 (dart:io)"),
@@ -5756,20 +5734,15 @@ def send_liveness(c, video_file, tee) -> None:
         ("sentry-trace", sentry_trace),
     ])
 
-    # Прокси через mitmproxy для диагностики (убрать после отладки)
-    _proxy = os.environ.get("LIVENESS_PROXY")  # например: http://127.0.0.1:8080
+    _proxy = os.environ.get("LIVENESS_PROXY")
     _proxies = {"https": _proxy, "http": _proxy} if _proxy else None
 
     max_attempts = 1 if _proxy else 3
     for attempt in range(1, max_attempts + 1):
         try:
             resp = cffi_requests.post(
-                url,
-                headers=headers,
-                data=body,
-                timeout=60,
-                proxies=_proxies,
-                verify=not bool(_proxy),
+                url, headers=headers, data=body, timeout=60,
+                proxies=_proxies, verify=not bool(_proxy),
             )
             status = resp.status_code
             resp_body = resp.text
