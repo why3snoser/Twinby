@@ -5388,21 +5388,27 @@ def _send_liveness_bytes(c, raw_bytes: bytes, tee) -> bool:
     return False
 
 
-def _try_random_video(c, tee, max_attempts: int = 3) -> bool:
+def _try_random_video(c, tee, max_attempts: int | None = None) -> bool:
+    """Пробует видео из пула, пока не найдёт принятое.
+    max_attempts=None → перебирает ВЕСЬ пул."""
     import random
     files = _list_video_pool()
     if not files:
         tee("  пул видео пуст — верификация пропущена")
         return False
+
     random.shuffle(files)
-    for fname in files[:max_attempts]:
+    if max_attempts is not None:
+        files = files[:max_attempts]
+
+    for i, fname in enumerate(files, 1):
         path = VIDEO_POOL_DIR / fname
         try:
             raw = path.read_bytes()
         except Exception as e:
             tee(f"  не смог прочитать {fname}: {e}")
             continue
-        tee(f"  пробую видео: {fname}")
+        tee(f"  [{i}/{len(files)}] пробую видео: {fname}")
         if _send_liveness_bytes(c, raw, tee):
             return True
     return False
