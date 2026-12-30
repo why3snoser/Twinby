@@ -10871,7 +10871,8 @@ def api_debug_incoming_likes():
         return jsonify(ok=False, error=str(exc)), 502
     finally:
         client.http.close()
-    me_keys = ("city", "nameCity", "location", "moderationStatus", "onboardingCompleted", "isPremium", "verified")
+    me_keys = ("city", "nameCity", "location", "moderationStatus", "onboardingCompleted", "isPremium", "verified",
+               "dateJoined", "birthday", "gender", "targetId", "height", "about")
     return jsonify(ok=True,
                    me={k: me.get(k) for k in me_keys} if isinstance(me, dict) else me,
                    incoming_count=incoming.get("count") if isinstance(incoming, dict) else incoming,
