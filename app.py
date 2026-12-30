@@ -1188,6 +1188,78 @@ def _imap_wait_for_code(address: str, timeout: float = 180.0, interval: float = 
         if time.time() >= deadline:
             return None
         time.sleep(interval)
+
+
+def _find_account_by_email(email: str) -> dict | None:
+    """Анкета по email (без разбора регистра) — нужна, чтобы по одному адресу
+    узнать, через какой провайдер его создавали (_register_email_code) и какие
+    у него token/password для повторного подключения к ящику."""
+    email = (email or "").strip().lower()
+    if not email:
+        return None
+    with ACCOUNTS_LOCK:
+        for account in ACCOUNTS.values():
+            if (account.get("email") or "").strip().lower() == email:
+                return account
+    return None
+
+
+def _provider_find_code_for(email: str, provider: str, token: str = "", password: str = "") -> dict | None:
+    """Аналог _imap_find_code_for, но для ящика на готовом temp-mail сервисе
+    (не "custom"): письмо лежит не в нашем Gmail, а у самого сервиса — подключаемся
+    обратно к уже созданному ящику по сохранённым token/password и смотрим письма,
+    самое свежее с кодом."""
+    mtm_kw: dict = {"timeout": 20}
+    if provider == "mailtd" and MAILTD_API_KEY:
+        mtm_kw["api_key"] = MAILTD_API_KEY
+    try:
+        mailbox = TempMailClient(provider=provider, **mtm_kw).mailbox(
+            email, token=token or None, password=password or None)
+        messages = list(mailbox.messages())
+    except Exception:
+        return None
+    messages.sort(key=lambda m: getattr(m, "created_at", None) or 0, reverse=True)
+    for summary in messages:
+        try:
+            full = mailbox.message(summary.id)
+        except Exception:
+            full = summary
+        body = full.body_text or full.body_html or ""
+        code = extract_otp(body) if body else None
+        if not code and full.subject:
+            code = extract_otp(full.subject)
+        if code:
+            return {"code": code, "subject": full.subject or "",
+                    "received_at": str(full.created_at or "")}
+    return None
+
+
+def _find_code_for_email(email: str, timeout: float = 0.0, interval: float = 5.0) -> dict | None:
+    """Единая точка проверки кода из письма — что для "Код с почты" в карточке
+    анкеты (timeout=0, разовая проверка), что для /api/downloader/email-code
+    (timeout>0, поллинг): "custom" (свой домен) — через IMAP как раньше, любой
+    другой email_provider — через multitempmail с сохранёнными у анкеты
+    token/password (см. _register_email_code). Анкета не найдена по email (старая
+    запись без email_provider, или это вообще не наш email) — считаем custom/IMAP,
+    как было до provider-пула."""
+    account = _find_account_by_email(email)
+    provider = (account or {}).get("email_provider") or "custom"
+    if provider == "custom":
+        if timeout <= 0:
+            return _imap_find_code_for(email)
+        return _imap_wait_for_code(email, timeout=timeout, interval=interval)
+    token = (account or {}).get("email_token") or ""
+    password = (account or {}).get("email_password") or ""
+    if timeout <= 0:
+        return _provider_find_code_for(email, provider, token, password)
+    deadline = time.time() + timeout
+    while True:
+        found = _provider_find_code_for(email, provider, token, password)
+        if found:
+            return found
+        if time.time() >= deadline:
+            return None
+        time.sleep(interval)
 DATING_SEARCH_PATH = "/api/users/search/?size=100"  # GET → список анкет для свайпа; 100 — подтверждённый максимум
 # сервера (size=150 отвечает 400 "The size must not exceed 100"); на size=50 часть
 # кандидатов (в т.ч. самых свежих по регистрации) сервер просто не отдаёт за пачку.
@@ -2053,7 +2125,9 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
 
     return {"ok": True, "jwt": jwt_token, "user_id": user_id, "name": user_name,
             "refresh_token": data.get("refreshToken", ""), "moderation_status": moderation_status,
-            "email": email, "email_provider": provider}
+            "email": email, "email_provider": provider,
+            "email_token": getattr(mailbox, "token", None) or "",
+            "email_password": getattr(mailbox, "password", None) or ""}
 
 
 def _page(tab: str, content: str, log: str = None, error: str = None) -> str:
@@ -8586,6 +8660,8 @@ def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: di
                 label = _add_preset_account(f"{label_prefix}_{r.get('user_id') or uuid.uuid4().hex[:8]}", {
                     "email": r.get("email", ""),
                     "email_provider": r.get("email_provider", ""),
+                    "email_token": r.get("email_token", ""),
+                    "email_password": r.get("email_password", ""),
                     "jwt": r["jwt"],
                     "moderation_status": r.get("moderation_status"),
                     "user_id": r.get("user_id", ""),
@@ -9602,10 +9678,11 @@ def api_accounts_set_flags(label):
 def api_account_email_code(label):
     """Для анкет, зарегистрированных через Email+код: смотрит, не прислал ли Twinby
     НОВЫЙ код на эту же почту (например, когда заходишь на анкету заново с симулятора,
-    чтобы пройти верификацию) — без этого код просто некуда посмотреть, он улетает
-    в Gmail-ящик по catch-all с нашего домена (см. _register_email_code), к которому
-    нет доступа кроме как по IMAP. Почта не "протухает" сама по себе — код читается
-    по сохранённому адресу в любой момент, сколько бы времени ни прошло с регистрации."""
+    чтобы пройти верификацию). Для "custom" (свой домен) письмо лежит в Gmail-ящике по
+    catch-all, доступном только по IMAP; для остальных email_provider (mail.td,
+    catchmail и т.п.) — у самого temp-mail сервиса, читается через _find_code_for_email
+    по сохранённым token/password анкеты. Почта не "протухает" сама по себе — код
+    читается по сохранённому адресу в любой момент, сколько бы времени ни прошло."""
     with ACCOUNTS_LOCK:
         account = ACCOUNTS.get(label)
     if account is None:
@@ -9615,7 +9692,7 @@ def api_account_email_code(label):
         return jsonify(ok=False, error="У этой анкеты нет почты (регистрировалась не через Email+код)."), 400
 
     try:
-        found = _imap_find_code_for(email)
+        found = _find_code_for_email(email)
     except Exception as e:
         return jsonify(ok=False, error=f"Не удалось получить письма: {e}"), 502
 
@@ -10007,8 +10084,10 @@ def api_downloader_dead():
 @app.route("/api/downloader/email-code", methods=["POST"])
 def api_downloader_email_code():
     """Downloader уже запустил отправку кода входа на email в самом приложении — тут
-    читаем почтовый ящик (тот же IMAP catch-all, что и при регистрации) и отдаём код.
-    JSON: {email: str, timeout?: float (сек, по умолчанию 170)}."""
+    читаем почтовый ящик и отдаём код: "custom" (свой домен) — тот же IMAP catch-all,
+    что и при регистрации, остальные email_provider (mail.td, catchmail и т.п.) — у
+    самого temp-mail сервиса, по сохранённым у анкеты token/password (см.
+    _find_code_for_email). JSON: {email: str, timeout?: float (сек, по умолчанию 170)}."""
     denied = _downloader_gate()
     if denied is not None:
         return denied
@@ -10022,7 +10101,7 @@ def api_downloader_email_code():
         timeout = 170.0
     timeout = max(10.0, min(timeout, 280.0))
     try:
-        found = _imap_wait_for_code(email, timeout=timeout)
+        found = _find_code_for_email(email, timeout=timeout)
     except Exception as exc:
         return jsonify(ok=False, error=str(exc)), 502
     if not found or not found.get("code"):
