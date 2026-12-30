@@ -80,20 +80,15 @@ def _load_twpd(debug_print=None) -> bytes:
 
 
 def _ffmpeg_reencode(input_path: str, output_path: str, vflip: bool = False) -> None:
-    vf = "scale=640:480,vflip" if vflip else "scale=640:480"
+    vf = "scale=480:640,vflip" if vflip else "scale=480:640"
     cmd = [
         _ffmpeg_path(), "-y",
         "-i", input_path,
         "-vf", vf,
-        "-r", "30",
-        "-c:v", "libx264",
-        "-profile:v", "baseline",
-        "-level", "4.1",
-        "-preset", "fast",
-        "-b:v", "3000k",
-        "-g", "30",
-        "-bf", "0",
-        "-refs", "1",
+        "-r", "25",
+        "-t", "3",
+        "-c:v", "libx265",
+        "-tag:v", "hvc1",
         "-pix_fmt", "yuv420p",
         "-an",
         "-movflags", "+faststart",

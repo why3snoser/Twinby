@@ -9711,7 +9711,9 @@ def _phone_digits(value: object) -> str:
 
 @app.route("/api/downloader/pending", methods=["GET"])
 def api_downloader_pending():
-    """Анкеты без верификации с номером и паролем VK — их downloader раздаёт новым эмуляторам."""
+    """Анкеты без верификации — их downloader раздаёт новым эмуляторам.
+    Два вида логина: vk (номер+пароль, login_type="vk") и email (login_type="email",
+    код на вход запрашивается самим приложением и читается через /api/downloader/email-code)."""
     denied = _downloader_gate()
     if denied is not None:
         return denied
@@ -9730,6 +9732,8 @@ def api_downloader_pending():
         items = [(label, account.copy()) for label, account in ACCOUNTS.items()]
     for label, account in items:
         phone, password = _phone_digits(account.get("vk_id")), account.get("vk_pass")
+        email = (account.get("email") or "").strip()
+        is_email_account = bool(email) and not phone
         stats["total"] += 1
         group = canonical(account.get("preset"))
         entry = preset_stats.setdefault(group or "—", {"name": group or "—", "unverified": 0, "ready": 0, "total": 0})
@@ -9738,7 +9742,7 @@ def api_downloader_pending():
             continue
         stats["unverified"] += 1
         entry["unverified"] += 1
-        if len(phone) < 8 or not isinstance(password, str) or not password:
+        if not is_email_account and (len(phone) < 8 or not isinstance(password, str) or not password):
             stats["no_vk_login"] += 1
             continue
         entry["ready"] += 1
@@ -9747,17 +9751,21 @@ def api_downloader_pending():
         if birthday:
             born, today = datetime.fromisoformat(birthday).date(), datetime.now().date()
             age = today.year - born.year - ((today.month, today.day) < (born.month, born.day))
-        rows.append({"label": label, "phone": phone, "password": password,
-                     "preset": group or "—",
-                     "name": account.get("profile_name") or account.get("name") or "",
-                     "age": age if 18 <= age <= 80 else 0})
+        row = {"label": label, "preset": group or "—",
+               "name": account.get("profile_name") or account.get("name") or "",
+               "age": age if 18 <= age <= 80 else 0}
+        if is_email_account:
+            row.update(login_type="email", email=email)
+        else:
+            row.update(login_type="vk", phone=phone, password=password)
+        rows.append(row)
     presets = sorted(preset_stats.values(), key=lambda item: (-item["ready"], item["name"].casefold()))
     return jsonify(ok=True, accounts=rows, stats=stats, presets=presets)
 
 
 @app.route("/api/downloader/verified", methods=["POST"])
 def api_downloader_verified():
-    """Downloader сообщает, что на эмуляторе верификация этого номера пройдена."""
+    """Downloader сообщает, что на эмуляторе верификация этого номера (или email-аккаунта) пройдена."""
     denied = _downloader_gate()
     if denied is not None:
         return denied
@@ -9767,10 +9775,17 @@ def api_downloader_verified():
         phones = [data["phone"]]
     wanted = {_phone_digits(item) for item in phones} if isinstance(phones, list) else set()
     wanted.discard("")
-    if not wanted or len(wanted) > 200:
-        return jsonify(ok=False, error="Укажи номер или список номеров."), 400
+    emails = data.get("emails") if isinstance(data, dict) else None
+    if isinstance(data, dict) and isinstance(data.get("email"), str):
+        emails = [data["email"]]
+    wanted_emails = {str(item).strip().lower() for item in emails} if isinstance(emails, list) else set()
+    wanted_emails.discard("")
+    if (not wanted and not wanted_emails) or len(wanted) + len(wanted_emails) > 200:
+        return jsonify(ok=False, error="Укажи номер/email или список номеров/email."), 400
     with ACCOUNTS_LOCK:
-        matched = [label for label, account in ACCOUNTS.items() if _phone_digits(account.get("vk_id")) in wanted]
+        matched = [label for label, account in ACCOUNTS.items()
+                   if _phone_digits(account.get("vk_id")) in wanted
+                   or (account.get("email") or "").strip().lower() in wanted_emails]
         updated = {label: {**ACCOUNTS[label], "verified": True} for label in matched}
         if updated:
             try:
@@ -9779,8 +9794,36 @@ def api_downloader_verified():
                 return jsonify(ok=False, error="Не удалось сохранить статус анкет."), 500
             for label in updated:
                 ACCOUNTS[label]["verified"] = True
-    found = {_phone_digits(ACCOUNTS[label].get("vk_id")) for label in matched}
-    return jsonify(ok=True, updated=len(matched), unknown=sorted(wanted - found))
+    found_phones = {_phone_digits(ACCOUNTS[label].get("vk_id")) for label in matched}
+    found_emails = {(ACCOUNTS[label].get("email") or "").strip().lower() for label in matched}
+    unknown = sorted((wanted - found_phones) | (wanted_emails - found_emails))
+    return jsonify(ok=True, updated=len(matched), unknown=unknown)
+
+
+@app.route("/api/downloader/email-code", methods=["POST"])
+def api_downloader_email_code():
+    """Downloader уже запустил отправку кода входа на email в самом приложении — тут
+    читаем почтовый ящик (тот же IMAP catch-all, что и при регистрации) и отдаём код.
+    JSON: {email: str, timeout?: float (сек, по умолчанию 170)}."""
+    denied = _downloader_gate()
+    if denied is not None:
+        return denied
+    data = request.get_json(silent=True) or {}
+    email = str(data.get("email") or "").strip()
+    if not email or "@" not in email:
+        return jsonify(ok=False, error="Укажи email."), 400
+    try:
+        timeout = float(data.get("timeout") or 170.0)
+    except (TypeError, ValueError):
+        timeout = 170.0
+    timeout = max(10.0, min(timeout, 280.0))
+    try:
+        found = _imap_wait_for_code(email, timeout=timeout)
+    except Exception as exc:
+        return jsonify(ok=False, error=str(exc)), 502
+    if not found or not found.get("code"):
+        return jsonify(ok=False, error="Код не пришёл за отведённое время."), 504
+    return jsonify(ok=True, code=found["code"], email=email)
 
 
 def _check_account_onboarding_status(label: str, account: dict) -> dict:
