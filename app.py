@@ -5103,6 +5103,7 @@ def _write_account_location(client, label: str, account: dict, city: str, point:
     tee(f"PATCH {patch_path} (location)")
     client.call("PATCH", patch_path, json={
         "location": f"POINT({point['lat']} {point['lon']})",
+        "nameCity": city,
         "language": "EN",
         "systemLocale": "en_US",
     })
