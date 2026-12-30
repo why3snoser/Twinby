@@ -1119,8 +1119,9 @@ EMAIL_PROVIDER_LABELS["gmail"] = "Gmail (алиас)"
 # не проверенным вариантам (поровну на каждый), а не случайно по всем 14 — иначе на каждый
 # вариант выпадает по 1-2 анкеты и выводов не сделать. Уже проверенные и забаненные (свой домен,
 # mail.td, temp-mail.io) и неработающие (catchmail, mail.tm, mail.cx, tempmail.lol) сюда не входят.
+# Gmail-алиас в круг не входит: Twinby пускает только ПЕРВЫЙ алиас одного ящика (остальные - 422 EmailNotAllowed).
 # Пустой список -> как раньше, случайно по всем EMAIL_PROVIDER_LABELS.
-EMAIL_TEST_ROTATION = ["gmail", "guerrilla", "tempmailplus", "maildrop", "tenminutemail", "dropmail", "mailnesia"]
+EMAIL_TEST_ROTATION = ["guerrilla", "tempmailplus", "maildrop", "tenminutemail", "dropmail", "mailnesia"]
 _EMAIL_ROTATION_LOCK = threading.Lock()
 _email_rotation_pos = 0
 
