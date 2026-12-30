@@ -2135,16 +2135,29 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
                 return {"ok": False, "error": f"init статус {resp.status_code}: {resp.text[:300]}",
                         "email": email, "email_provider": provider}
 
+            otp_diag = ""
             if provider in IMAP_PROVIDERS:
                 found = _imap_wait_for_code(email, timeout=otp_timeout)
                 code = found["code"] if found else None
             else:
                 try:
                     code = mailbox.wait_for_otp(timeout=otp_timeout)
-                except Exception:
+                except Exception as otp_exc:
                     code = None
+                    otp_diag = f"{type(otp_exc).__name__}: {str(otp_exc)[:120]}"
+                if not code:
+                    # Диагностика: сервис упал по ошибке или писем просто нет / пришло, но без кода?
+                    try:
+                        seen = mailbox.messages()
+                        otp_diag += f" | писем в ящике: {len(seen)}" + (
+                            " [" + "; ".join(f"{(m.sender or '?')[:30]}: {(m.subject or '')[:30]}" for m in seen[:3]) + "]"
+                            if seen else "")
+                    except Exception as list_exc:
+                        otp_diag += f" | ящик не читается: {type(list_exc).__name__}: {str(list_exc)[:80]}"
+                    print(f"[email-otp] {email} ({provider}) нет кода: {otp_diag}", flush=True)
             if not code:
-                return {"ok": False, "error": f"не дождался кода на {email} ({EMAIL_PROVIDER_LABELS.get(provider, provider)})",
+                why = f" — {otp_diag.strip(' |')}" if provider not in IMAP_PROVIDERS and otp_diag else ""
+                return {"ok": False, "error": f"не дождался кода на {email} ({EMAIL_PROVIDER_LABELS.get(provider, provider)}){why}",
                         "email": email, "email_provider": provider}
 
             resp = client.post(
