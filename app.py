@@ -5102,7 +5102,7 @@ def _write_account_location(client, label: str, account: dict, city: str, point:
     patch_path = tw.API["me"]
     tee(f"PATCH {patch_path} (location)")
     client.call("PATCH", patch_path, json={
-        "location": f"POINT({point['lon']} {point['lat']})",
+        "location": f"POINT({point['lat']} {point['lon']})",
         "language": "EN",
         "systemLocale": "en_US",
     })
