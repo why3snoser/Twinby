@@ -70,5 +70,6 @@
     "верит",
     "обман"
   ],
-  "photo_uniq": true
+  "photo_uniq": true,
+  "email_domains": []
 }
