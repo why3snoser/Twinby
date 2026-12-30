@@ -5187,6 +5187,28 @@ def _upload_extra_photos(c, settings: dict, tee, main_photo: str = "", uniq: boo
     return accepted
 
 
+_SENTRY_PUBLIC_KEY = "f40807786be15e964d5d48740fca1b21"
+_SENTRY_RELEASE = "com.twinby%402.6.0%2B649"
+_SENTRY_ENVIRONMENT = "Release"
+_SENTRY_ORG_ID = "4504299660836864"
+
+
+def _sentry_baggage_header(trace_id: str) -> str:
+    """Собирает "baggage" ровно как у реального Dart-клиента (подтверждено рабочим
+    PoC-скриптом против /api/photo/liveness/v2). replay_id берём свежим на каждый
+    запрос (uuid4, тот же формат, что и в перехваченном трафике) — а не фиксированным
+    значением из PoC, чтобы не слать один и тот же replay_id на каждую анкету."""
+    replay_id = uuid.uuid4().hex
+    return (
+        f"sentry-trace_id={trace_id},"
+        f"sentry-public_key={_SENTRY_PUBLIC_KEY},"
+        f"sentry-release={_SENTRY_RELEASE},"
+        f"sentry-environment={_SENTRY_ENVIRONMENT},"
+        f"sentry-replay_id={replay_id},"
+        f"sentry-org_id={_SENTRY_ORG_ID}"
+    )
+
+
 def _send_liveness_bytes(c, raw_bytes: bytes, tee) -> bool:
     """Шлёт одно видео из пула на верификацию. Возвращает True при успехе
     (статус < 400), False если сервер отклонил — без исключения, чтобы
@@ -5197,27 +5219,26 @@ def _send_liveness_bytes(c, raw_bytes: bytes, tee) -> bool:
         tee(f"  видео больше {LIVENESS_MAX_BYTES // 1_000_000} МБ — пропущено")
         return False
 
-    from convert_to_android import convert_for_liveness
-    try:
-        tee("  конвертация видео в формат Android MediaRecorder...")
-        video_bytes = convert_for_liveness(raw_bytes, debug_print=tee, vflip=False)
-    except Exception as e:
-        tee(f"  конвертация не удалась: {e}")
-        return False
-    tee(f"  видео после конвертации: {len(video_bytes)//1024} КБ")
-
     auth_header = c.http.headers.get("authorization") or c.http.headers.get("Authorization")
     if not auth_header:
         tee("  нет Authorization в сессии — верификация невозможна")
         return False
     if not auth_header.startswith("JWT "):
         auth_header = "JWT " + auth_header.replace("Bearer ", "")
+    jwt_token = auth_header.split(" ", 1)[1].strip()
+
+    try:
+        video_bytes = _ensure_wide_twpd(raw_bytes, jwt_token, tee)
+    except Exception as e:
+        tee(f"  не удалось подготовить wide/twpd: {e}")
+        return False
 
     fname = f"REC{time.time_ns()}.mp4"
     idem = str(uuid.uuid4())
     trace_id = uuid.uuid4().hex
     span_id = uuid.uuid4().hex[:16]
     sentry_trace = f"{trace_id}-{span_id}-0"
+    sentry_baggage = _sentry_baggage_header(trace_id)
     raw_b = uuid.uuid4().bytes + uuid.uuid4().bytes + uuid.uuid4().bytes[:5]
     bstr = base64.b64encode(raw_b).rstrip(b"=").decode("ascii").replace("/", ".")
     boundary = f"dart-http-boundary-{bstr}"
@@ -5240,7 +5261,7 @@ def _send_liveness_bytes(c, raw_bytes: bytes, tee) -> bool:
         ("accept-encoding", "gzip"), ("content-length", str(len(body))),
         ("host", "twinby.ru"), ("authorization", auth_header),
         ("content-type", f"multipart/form-data; boundary={boundary}"),
-        ("sentry-trace", sentry_trace),
+        ("sentry-trace", sentry_trace), ("baggage", sentry_baggage),
     ])
     try:
         resp = cffi_requests.post(url, headers=headers, data=body, timeout=60)
@@ -5760,6 +5781,7 @@ def send_liveness(c, video_file, tee) -> None:
     trace_id = uuid.uuid4().hex
     span_id = uuid.uuid4().hex[:16]
     sentry_trace = f"{trace_id}-{span_id}-0"
+    sentry_baggage = _sentry_baggage_header(trace_id)
 
     # --- boundary в стиле Dart ---
     raw_b = uuid.uuid4().bytes + uuid.uuid4().bytes + uuid.uuid4().bytes[:5]
@@ -5795,7 +5817,7 @@ def send_liveness(c, video_file, tee) -> None:
         ("host", "twinby.ru"),
         ("authorization", auth_header),
         ("content-type", f"multipart/form-data; boundary={boundary}"),
-        ("sentry-trace", sentry_trace),
+        ("sentry-trace", sentry_trace), ("baggage", sentry_baggage),
     ])
 
     _proxy = os.environ.get("LIVENESS_PROXY")
@@ -9582,7 +9604,8 @@ def settings_vk_pool_add():
     f = dict(DEFAULTS)
     f.update(_load_onboarding_settings())
     return _render(PAGE_SETTINGS, "settings", None, f=f, saved=False, vk_added=added, vk_stats=_vk_pool_stats(),
-                   proxy_added=None, proxy_stats=_proxy_pool_stats(), vk_existing=len(already_saved))
+                   proxy_added=None, proxy_stats=_proxy_pool_stats(), vk_existing=len(already_saved),
+                   pool=_mailbox_pool_stats(), pool_msg=None)
 
 
 @app.route("/settings/vk-pool/clear", methods=["POST"])
@@ -9597,7 +9620,7 @@ def settings_vk_pool_clear():
     f.update(_load_onboarding_settings())
     return _render(PAGE_SETTINGS, "settings", None, f=f, saved=False, vk_added=None,
                    vk_stats=_vk_pool_stats(), proxy_added=None, proxy_stats=_proxy_pool_stats(),
-                   vk_cleared=removed)
+                   vk_cleared=removed, pool=_mailbox_pool_stats(), pool_msg=None)
 
 
 @app.route("/settings/proxy-pool", methods=["POST"])
@@ -9620,7 +9643,8 @@ def settings_proxy_pool_add():
     f = dict(DEFAULTS)
     f.update(_load_onboarding_settings())
     return _render(PAGE_SETTINGS, "settings", None, f=f, saved=False, vk_added=None, vk_stats=_vk_pool_stats(),
-                   proxy_added=len(new_proxies), proxy_stats=_proxy_pool_stats())
+                   proxy_added=len(new_proxies), proxy_stats=_proxy_pool_stats(),
+                   pool=_mailbox_pool_stats(), pool_msg=None)
 
 
 @app.route("/settings/proxy-pool/clear", methods=["POST"])
