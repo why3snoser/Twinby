@@ -1112,6 +1112,32 @@ EMAIL_PROVIDER_LABELS = {
 # Ещё 7 готовых сервисов без ключа (extra_mail_providers.py) — каждый проверен живым тестом:
 # ящик создаётся, Twinby шлёт на него код (init -> 202), код читается и повторно (кнопка "Код с почты").
 EMAIL_PROVIDER_LABELS.update(EXTRA_PROVIDER_LABELS)
+# Алиас на реальном Gmail (EMAIL_REG_IMAP_USER): домен gmail.com не в чёрных списках disposable-почт.
+# Письма читаются тем же IMAP, что и для "custom". Тест "дело в домене или в самом email-методе".
+EMAIL_PROVIDER_LABELS["gmail"] = "Gmail (алиас)"
+IMAP_PROVIDERS = ("custom", "gmail")   # провайдеры, чьи письма лежат в нашем Gmail и читаются по IMAP
+
+
+def _gmail_alias_address() -> str | None:
+    """Новый уникальный адрес-алиас нашего Gmail: те же буквы, но с точками в случайных
+    местах (Gmail точки игнорирует, письма всё равно приходят в тот же ящик; для коротких
+    имён — +метка). None — если EMAIL_REG_IMAP_USER не gmail.com."""
+    user = (EMAIL_REG_IMAP_USER or "").strip().lower()
+    local, _, domain = user.partition("@")
+    if domain not in ("gmail.com", "googlemail.com") or not local:
+        return None
+    base = local.replace(".", "").split("+")[0]
+    with ACCOUNTS_LOCK:
+        used = {(a.get("email") or "").strip().lower() for a in ACCOUNTS.values()}
+    for _ in range(60):
+        if len(base) >= 6:
+            out = base[0] + "".join(("." if random.random() < 0.4 else "") + ch for ch in base[1:])
+        else:
+            out = f"{base}+{uuid.uuid4().hex[:8]}"
+        addr = f"{out}@{domain}"
+        if addr not in used and addr != user:
+            return addr
+    return None
 
 
 def _imap_connect() -> imaplib.IMAP4_SSL:
@@ -1253,7 +1279,7 @@ def _find_code_for_email(email: str, timeout: float = 0.0, interval: float = 5.0
     как было до provider-пула."""
     account = _find_account_by_email(email)
     provider = (account or {}).get("email_provider") or "custom"
-    if provider == "custom":
+    if provider in IMAP_PROVIDERS:
         if timeout <= 0:
             return _imap_find_code_for(email)
         return _imap_wait_for_code(email, timeout=timeout, interval=interval)
@@ -2054,7 +2080,12 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
     mailbox = None
     try:
         provider = chosen
-        if provider != "custom":
+        gmail_addr = None
+        if provider == "gmail":
+            gmail_addr = _gmail_alias_address()
+            if gmail_addr is None:
+                provider = "custom"      # IMAP не на gmail.com — алиас сделать не из чего
+        if provider not in IMAP_PROVIDERS:
             mtm_kw: dict = {"timeout": 30}
             if proxy:
                 mtm_kw["proxy"] = proxy
@@ -2066,6 +2097,8 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
                 provider = "custom"  # выбранный сервис не создал ящик — не теряем попытку зря
         if provider == "custom":
             email = f"{uuid.uuid4().hex[:12]}@{random.choice(_email_domain_pool())}"
+        elif provider == "gmail":
+            email = gmail_addr
         else:
             email = mailbox.address
 
@@ -2080,7 +2113,7 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
                 return {"ok": False, "error": f"init статус {resp.status_code}: {resp.text[:300]}",
                         "email": email, "email_provider": provider}
 
-            if provider == "custom":
+            if provider in IMAP_PROVIDERS:
                 found = _imap_wait_for_code(email, timeout=otp_timeout)
                 code = found["code"] if found else None
             else:
@@ -7714,6 +7747,38 @@ document.addEventListener('DOMContentLoaded',()=>{loadPresets();loadVkPoolStats(
 
 PAGE_STATS = """
 <fieldset>
+  <legend>Бан по способу регистрации (почта / VK)</legend>
+  <p class="hint">Сколько анкет каждого способа заблокировал Twinby — чтобы понять, банит ли он
+    ВСЕ email-анкеты или только некоторые сервисы/домены. «VK» — контрольная группа.
+    Статус берётся из сохранённых данных анкеты: чтобы цифры были свежими, нажми
+    «Проверить статус у всех» в пресете. Мало анкет (меньше 3) — выводов делать рано.</p>
+  {% if email_stats %}
+  <table class="stat-table" style="width:100%;border-collapse:collapse;margin-bottom:14px">
+    <tr style="text-align:left;opacity:.7"><th>Способ</th><th>Всего</th><th>Заблокировано</th><th>Живых</th><th>% бана</th><th>Верифицировано</th></tr>
+    {% for r in email_stats %}
+    <tr style="border-top:1px solid rgba(255,255,255,.08)">
+      <td>{{ r.label }}</td><td>{{ r.total }}</td><td>{{ r.blocked }}</td><td>{{ r.alive }}</td>
+      <td style="color:{{ '#ff8a8a' if r.pct >= 50 else ('#e8c36a' if r.pct > 0 else '#8fd19e') }}"><b>{{ r.pct }}%</b>{% if r.total < 3 %} <span style="opacity:.6">(мало данных)</span>{% endif %}</td>
+      <td>{{ r.verified }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% if domain_stats %}
+  <p class="hint"><b>По домену почты</b> (только анкеты с email):</p>
+  <table class="stat-table" style="width:100%;border-collapse:collapse">
+    <tr style="text-align:left;opacity:.7"><th>Домен</th><th>Всего</th><th>Заблокировано</th><th>% бана</th></tr>
+    {% for r in domain_stats %}
+    <tr style="border-top:1px solid rgba(255,255,255,.08)">
+      <td>{{ r.label }}</td><td>{{ r.total }}</td><td>{{ r.blocked }}</td>
+      <td style="color:{{ '#ff8a8a' if r.pct >= 50 else ('#e8c36a' if r.pct > 0 else '#8fd19e') }}"><b>{{ r.pct }}%</b></td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+  {% else %}<p class="hint">Пока нет анкет.</p>{% endif %}
+</fieldset>
+
+<fieldset>
   <legend>Статистика по дням</legend>
   <p class="hint">Копится сама по себе из уже идущих процессов (лайкинг/рассылка/регистрация) —
     ничего отдельно запускать не нужно. «Время на лайкинге/рассылке» — сколько реально шёл
@@ -7750,6 +7815,46 @@ def _format_hms(seconds) -> str:
     return f"{h}:{m:02d}:{s:02d}"
 
 
+def _registration_method_stats() -> tuple[list[dict], list[dict]]:
+    """(по способу регистрации, по домену почты): всего / заблокировано (бан Twinby или
+    пометка dead) / живых / верифицировано. Способ — email_provider анкеты (EMAIL_PROVIDER_LABELS),
+    "VK" — анкеты без email (контрольная группа), старые email-анкеты без записанного провайдера
+    попадают в "Email (провайдер не записан)"."""
+    with ACCOUNTS_LOCK:
+        items = [a.copy() for a in ACCOUNTS.values()]
+    by_method: dict[str, dict] = {}
+    by_domain: dict[str, dict] = {}
+
+    def bump(table: dict, key: str, account: dict) -> None:
+        row = table.setdefault(key, {"label": key, "total": 0, "blocked": 0, "verified": 0})
+        row["total"] += 1
+        if _account_is_blocked(account) or account.get("dead"):
+            row["blocked"] += 1
+        if account.get("verified"):
+            row["verified"] += 1
+
+    for account in items:
+        email = (account.get("email") or "").strip().lower()
+        provider = account.get("email_provider") or ""
+        if email:
+            method = EMAIL_PROVIDER_LABELS.get(provider, provider) if provider else "Email (провайдер не записан)"
+            bump(by_domain, email.rsplit("@", 1)[-1], account)
+        else:
+            method = "VK"
+        bump(by_method, method, account)
+
+    def finish(table: dict) -> list[dict]:
+        rows = []
+        for row in table.values():
+            row["alive"] = row["total"] - row["blocked"]
+            row["pct"] = round(100 * row["blocked"] / row["total"]) if row["total"] else 0
+            rows.append(row)
+        rows.sort(key=lambda r: (-r["total"], r["label"].casefold()))
+        return rows
+
+    return finish(by_method), finish(by_domain)
+
+
 @app.route("/stats")
 def stats_page():
     """Дневная статистика по пресетам: лайки/скипы/сообщения/регистрации + время,
@@ -7782,7 +7887,8 @@ def stats_page():
                 "broadcast_active": _format_hms(s.get("broadcast_active_sec")),
             })
         days.append({"date": day_key, "presets": rows})
-    return _render(PAGE_STATS, "stats", None, days=days)
+    email_stats, domain_stats = _registration_method_stats()
+    return _render(PAGE_STATS, "stats", None, days=days, email_stats=email_stats, domain_stats=domain_stats)
 
 
 def _telegram_stats_report() -> str:
