@@ -5061,10 +5061,11 @@ def _pick_city_point(settings: dict, preset: str | None, account: dict) -> tuple
     city = random.choice(unused_cities or free_cities or names)
     return city, random.choice(available[city] or points[city])
 
-
 def _write_account_location(client, label: str, account: dict, city: str, point: dict) -> None:
     client.call("PATCH", tw.API["me"], json={
-        "location": f"POINT({point['lon']} {point['lat']})", "nameCity": city,
+        "location": f"POINT({point['lon']} {point['lat']})",
+        "language": "EN",
+        "systemLocale": "en_US",
     })
     with ACCOUNTS_LOCK:
         if ACCOUNTS.get(label) is not account:
