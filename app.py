@@ -10912,9 +10912,13 @@ def api_debug_incoming_likes():
         client.http.close()
     me_keys = ("city", "nameCity", "location", "moderationStatus", "onboardingCompleted", "isPremium", "verified",
                "dateJoined", "birthday", "gender", "targetId", "height", "about")
+    results = incoming.get("results") if isinstance(incoming, dict) else None
+    likers = [{k: item.get("user", {}).get(k) for k in ("name", "isPremium", "online", "distance", "compatibility")}
+              for item in results] if isinstance(results, list) else []
     return jsonify(ok=True,
                    me={k: me.get(k) for k in me_keys} if isinstance(me, dict) else me,
                    incoming_count=incoming.get("count") if isinstance(incoming, dict) else incoming,
+                   likers=likers,
                    local_city=account.get("city"), local_city_point=account.get("city_point"),
                    local_city_id=account.get("city_id"))
 
