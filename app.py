@@ -7031,7 +7031,7 @@ def preset_register():
                     f"{tw.BASE}/api/users/me/",
                     headers={"User-Agent": tw.UA, "Authorization": f"JWT {jwt_token}",
                              "Content-Type": "application/json"},
-                    json={"location": f"POINT({lon_s} {lat_s})"},
+                    json={"location": f"POINT({lat_s} {lon_s})"},
                     timeout=15,
                 )
             except Exception:
@@ -7063,7 +7063,7 @@ def apply_preset():
     lat_s = str(p.get("latitude", "")).strip()
     lon_s = str(p.get("longitude", "")).strip()
     if lat_s and lon_s:
-        me_body["location"] = f"POINT({lon_s} {lat_s})"
+        me_body["location"] = f"POINT({lat_s} {lon_s})"
     city_name = p.get("city_name", "")
     if city_name:
         me_body["nameCity"] = city_name
@@ -10937,8 +10937,10 @@ def api_preset_check_status():
 
 def _fix_account_location(label: str, account: dict) -> dict:
     """Пере-отправляет location уже назначенной city_point этого аккаунта —
-    с исправленным порядком координат (POINT(lon lat)). Нужно для анкет,
-    зарегистрированных до фикса порядка lat/lon (см. _write_account_location)."""
+    с правильным порядком координат (POINT(lat lon); ПОДТВЕРЖДЕНО дампом 2026-12-30
+    через get_closer_city/: Twinby не следует конвенции WKT/PostGIS POINT(lon lat),
+    а ждёт POINT(lat lon) — POINT(lon lat) резолвился в город в сотнях км от нужного).
+    Нужно для анкет, зарегистрированных до этого фикса (см. _write_account_location)."""
     point = account.get("city_point")
     city = account.get("city")
     token = account.get("jwt") or ""
@@ -10981,9 +10983,9 @@ def _fix_account_location(label: str, account: dict) -> dict:
 @app.post("/api/presets/fix-locations")
 def api_preset_fix_locations():
     """Кнопка «Исправить геопозицию у всех»: пере-PATCHит location уже
-    зарегистрированных анкет пресета в их же город/точку, но с исправленным
-    порядком координат — чтобы фикс порядка lat/lon применился и к анкетам,
-    зарегистрированным ДО фикса, а не только к новым."""
+    зарегистрированных анкет пресета в их же город/точку, но с правильным
+    порядком координат (POINT(lat lon), см. _fix_account_location) — чтобы фикс
+    применился и к анкетам, зарегистрированным ДО него, а не только к новым."""
     from concurrent.futures import ThreadPoolExecutor
 
     data = request.get_json(silent=True)
