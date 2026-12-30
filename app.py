@@ -233,7 +233,7 @@ from jinja2.utils import htmlsafe_json_dumps
 from curl_cffi import requests as cffi_requests
 from curl_cffi import CurlHttpVersion
 import httpx
-from multitempmail import extract_otp
+from multitempmail import extract_otp, TempMailClient
 
 # This copy lives one directory below the shared project helpers.
 APP_DIR = Path(__file__).resolve().parent
@@ -1046,6 +1046,58 @@ EMAIL_REG_DOMAIN = os.environ.get("EMAIL_REG_DOMAIN", "twbreg.xyz")
 EMAIL_REG_IMAP_HOST = os.environ.get("EMAIL_REG_IMAP_HOST", "imap.gmail.com")
 EMAIL_REG_IMAP_USER = os.environ.get("EMAIL_REG_IMAP_USER", "")
 EMAIL_REG_IMAP_PASSWORD = os.environ.get("EMAIL_REG_IMAP_PASSWORD", "")
+
+
+def _email_domains_list(settings: dict) -> list[str]:
+    raw = settings.get("email_domains")
+    if not isinstance(raw, list):
+        return []
+    out, seen = [], set()
+    for d in raw:
+        if not isinstance(d, str):
+            continue
+        d = d.strip().lstrip("@").lower()
+        if d and d not in seen:
+            out.append(d)
+            seen.add(d)
+    return out
+
+
+def _email_domain_pool() -> list[str]:
+    """Домены для email-регистрации — пул из Настроек (на случай если Twinby начнёт
+    банить по конкретному домену, не только по спискам disposable-доменов из
+    github.com/disposable-email-domains), плюс EMAIL_REG_DOMAIN как запасной вариант,
+    если пул из Настроек пуст (например сразу после обновления, пока его не заполнили)."""
+    domains = _email_domains_list(_load_onboarding_settings())
+    return domains or [EMAIL_REG_DOMAIN]
+
+
+def _email_domains_message(args) -> str | None:
+    try:
+        if "ed_added" in args:
+            return f"Добавлено доменов: {int(args['ed_added'])}. Всего в пуле: {int(args.get('ed_total', 0))}."
+    except ValueError:
+        return None
+    if args.get("ed_removed") == "1":
+        return "Домен удалён."
+    if args.get("ed_cleared") == "1":
+        return "Список доменов очищен."
+    return None
+
+
+# Готовые бесплатные temp-mail сервисы (библиотека multitempmail) — для A/B: "custom" (свой
+# домен из _email_domain_pool, через Cloudflare+IMAP) ранее тестировался и подтверждённо
+# работает; catchmail.io и mail.tm подтверждённо банятся Twinby сразу (чёрный список
+# disposable-доменов, 2026-12-29); mail.cx, mail.td, tempmail.lol ещё не проверялись —
+# добавлены специально, чтобы можно было сравнить результат по всем сразу.
+EMAIL_PROVIDER_LABELS = {
+    "custom": "свой домен",
+    "catchmail": "catchmail.io",
+    "mailcx": "mail.cx",
+    "mailtd": "mail.td",
+    "mailtm": "mail.tm",
+    "tempmail_lol": "tempmail.lol",
+}
 
 
 def _imap_connect() -> imaplib.IMAP4_SSL:
@@ -1880,7 +1932,7 @@ def _register_vk_token(vk_token: str, proxy: str = "", *, raise_connection_error
 
 
 def _register_email_code(proxy: str = "", *, raise_connection_error: bool = False,
-                          otp_timeout: float = 180.0) -> dict:
+                          otp_timeout: float = 180.0, provider: str | None = None) -> dict:
     """Регистрация/вход через email+код — альтернатива VK-токену (когда пул токенов
     пуст, или просто по выбору). ПОДТВЕРЖДЕНО живым HAR (twinby.ru/app, веб-клиент,
     2026-12-29) и дважды живым тестом полного цикла:
@@ -1891,17 +1943,44 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
            -> 200 {"accessToken","refreshToken"} — тот же формат JWT, что и у VK-пути,
            дальше весь онбординг идёт один в один (GET /api/users/me/ тоже отдаёт
            такую же НЕобёрнутую форму, без "data", как и для VK-аккаунтов).
-    Почта — свой домен (EMAIL_REG_DOMAIN) с бесплатным Cloudflare Email Routing
-    (catch-all на один Gmail-ящик), а не готовый temp-mail сервис: catchmail.io,
-    GuerrillaMail и mail.tm — ВСЕ оказались в открытом чёрном списке disposable-
-    email-доменов, и Twinby банит такие анкеты сразу после регистрации (подтверждено
-    живым тестом 2026-12-29). Код читается по IMAP (_imap_wait_for_code)."""
+    На каждую анкету СЛУЧАЙНО берётся один из EMAIL_PROVIDER_LABELS (если provider не
+    задан явно) — специально для A/B: "custom" (свой домен + Cloudflare+IMAP) подтверждённо
+    работает, catchmail.io/mail.tm подтверждённо банятся (чёрный список disposable-доменов,
+    2026-12-29), mail.cx/mail.td/tempmail.lol — непроверенные кандидаты. ПОДТВЕРЖДЕНО
+    (2026-12-30, живой тест create() для всех пяти): mail.cx и mail.td требуют платный
+    API-ключ, tempmail.lol с 26 ноября требует аккаунт, mail.tm временно отдаёт "нет
+    активных доменов" — то есть реально создать ящик без доп. настройки могут только
+    catchmail.io и наш custom. Поэтому создание ящика НЕ падает на одном провайдере:
+    перебирает остальных в случайном порядке и в конце гарантированно падает на "custom"
+    (ему для создания ничего не нужно — просто генерирует адрес). Какой провайдер
+    реально использован — в возврате под ключом "email_provider", сохраняется в
+    аккаунте, чтобы потом можно было сравнить, у кого бан, у кого нет. ВАЖНО: выбор —
+    это РОВНО один случайный провайдер (равный шанс всем, иначе статистика сравнения
+    нечестная); если именно у него не вышло создать ящик (нет API-ключа, сервис лёг) —
+    это НЕ повод перебирать остальные готовые сервисы подряд (они сейчас падают почти
+    всегда, см. выше, и так мы просто почти никогда не доходили бы до custom) — падаем
+    сразу на custom, единственный вариант, который не умеет не создаться."""
+    chosen = provider or random.choice(list(EMAIL_PROVIDER_LABELS))
     client_kw: dict = {"timeout": 30}
     if proxy:
         client_kw["proxy"] = proxy
     email, jwt_token, data = "", "", {}
+    mailbox = None
     try:
-        email = f"{uuid.uuid4().hex[:12]}@{EMAIL_REG_DOMAIN}"
+        provider = chosen
+        if provider != "custom":
+            mtm_kw: dict = {"timeout": 30}
+            if proxy:
+                mtm_kw["proxy"] = proxy
+            try:
+                mailbox = TempMailClient(provider=provider, **mtm_kw).create()
+            except Exception:
+                provider = "custom"  # выбранный сервис не создал ящик — не теряем попытку зря
+        if provider == "custom":
+            email = f"{uuid.uuid4().hex[:12]}@{random.choice(_email_domain_pool())}"
+        else:
+            email = mailbox.address
+
         with httpx.Client(**client_kw) as client:
             resp = client.post(
                 f"{tw.BASE}{AUTH_EMAIL_INIT_PATH}",
@@ -1910,12 +1989,20 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
                          "Content-Type": "application/json"},
             )
             if resp.status_code >= 400:
-                return {"ok": False, "error": f"init статус {resp.status_code}: {resp.text[:300]}"}
+                return {"ok": False, "error": f"init статус {resp.status_code}: {resp.text[:300]}",
+                        "email": email, "email_provider": provider}
 
-            found = _imap_wait_for_code(email, timeout=otp_timeout)
-            if not found:
-                return {"ok": False, "error": f"не дождался кода на {email}"}
-            code = found["code"]
+            if provider == "custom":
+                found = _imap_wait_for_code(email, timeout=otp_timeout)
+                code = found["code"] if found else None
+            else:
+                try:
+                    code = mailbox.wait_for_otp(timeout=otp_timeout)
+                except Exception:
+                    code = None
+            if not code:
+                return {"ok": False, "error": f"не дождался кода на {email} ({EMAIL_PROVIDER_LABELS.get(provider, provider)})",
+                        "email": email, "email_provider": provider}
 
             resp = client.post(
                 f"{tw.BASE}{AUTH_EMAIL_CONFIRM_PATH}",
@@ -1925,14 +2012,17 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
                          "Content-Type": "application/json"},
             )
             if resp.status_code >= 400:
-                return {"ok": False, "error": f"confirm статус {resp.status_code}: {resp.text[:300]}"}
+                return {"ok": False, "error": f"confirm статус {resp.status_code}: {resp.text[:300]}",
+                        "email": email, "email_provider": provider}
             try:
                 data = resp.json()
             except Exception:
-                return {"ok": False, "error": f"не json в ответе: {resp.text[:300]}"}
+                return {"ok": False, "error": f"не json в ответе: {resp.text[:300]}",
+                        "email": email, "email_provider": provider}
             jwt_token = data.get("accessToken", "")
             if not jwt_token:
-                return {"ok": False, "error": f"нет accessToken: {json.dumps(data, ensure_ascii=False)[:300]}"}
+                return {"ok": False, "error": f"нет accessToken: {json.dumps(data, ensure_ascii=False)[:300]}",
+                        "email": email, "email_provider": provider}
 
             user_name, user_id, moderation_status = "", "", None
             try:
@@ -1952,11 +2042,11 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
     except Exception as e:
         if raise_connection_error and isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
             raise
-        return {"ok": False, "error": f"сетевая ошибка: {e}"}
+        return {"ok": False, "error": f"сетевая ошибка: {e}", "email": email, "email_provider": provider}
 
     return {"ok": True, "jwt": jwt_token, "user_id": user_id, "name": user_name,
             "refresh_token": data.get("refreshToken", ""), "moderation_status": moderation_status,
-            "email": email}
+            "email": email, "email_provider": provider}
 
 
 def _page(tab: str, content: str, log: str = None, error: str = None) -> str:
@@ -3861,6 +3951,38 @@ PAGE_SETTINGS = r"""
   {% endif %}
   <form method="post" action="/settings/banwords/clear" style="margin-top:10px" onsubmit="return confirm('Очистить весь список бановорд?');">
     <button class="go danger" type="submit">Очистить бановорды</button>
+  </form>
+</fieldset>
+
+<fieldset id="email-domains">
+  <legend>Свои домены для Email-регистрации</legend>
+  <p class="hint">Регистрация (Email+код) случайно берёт один домен из этого списка на каждую анкету —
+    если Twinby начнёт банить по конкретному домену, остальные домены продолжат работать.
+    Каждый домен должен сам иметь Cloudflare Email Routing (catch-all на тот же Gmail-ящик,
+    что уже настроен через EMAIL_REG_IMAP_*), иначе код письма не придёт.
+    Кроме своих доменов, регистрация вразнобой пробует и готовые temp-mail сервисы
+    (catchmail.io, mail.cx, mail.td, mail.tm, tempmail.lol) — сравнить, кто банится, можно
+    по подписи "(сервис)" рядом с email в карточке анкеты.</p>
+  {% if ed_msg %}<p class="ok">{{ ed_msg }}</p>{% endif %}
+  <form method="post" action="/settings/email-domains">
+    <textarea name="email_domains_bulk" placeholder="по домену на строку, например twbreg2.xyz"></textarea>
+    <button class="go" type="submit">Добавить домены</button>
+  </form>
+  {% if f.email_domains %}
+  <p class="hint" style="margin-top:14px">В пуле сейчас: {{ f.email_domains|length }}. Нажми на домен, чтобы удалить его.</p>
+  <div style="display:flex;flex-wrap:wrap;gap:6px">
+    {% for d in f.email_domains %}
+    <form method="post" action="/settings/email-domains/delete" style="margin:0">
+      <input type="hidden" name="domain" value="{{ d }}">
+      <button type="submit" class="copy-btn" title="Удалить">{{ d }} ✕</button>
+    </form>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="hint" style="margin-top:14px">Пул пуст — регистрация использует только EMAIL_REG_DOMAIN по умолчанию.</p>
+  {% endif %}
+  <form method="post" action="/settings/email-domains/clear" style="margin-top:10px" onsubmit="return confirm('Очистить весь пул доменов?');">
+    <button class="go danger" type="submit">Очистить пул доменов</button>
   </form>
 </fieldset>
 
@@ -6411,6 +6533,7 @@ PAGE_PRESETS = r"""
 const DEFAULT_FEED_FILTER={{ default_feed_filter|tojson }};
 const PRESET_CITY_POPULATIONS={{ city_populations|tojson }};
 const FEED_GENDER_OPTIONS={{ feed_genders.items()|list|tojson }};
+const EMAIL_PROVIDER_LABELS_JS={{ email_provider_labels|tojson }};
 let PRESETS={};
 let PRESET_AVATARS={};
 let TRAFFIK_MEMBERS=[];
@@ -6929,7 +7052,7 @@ function renderPresetAccountCard(label,a,displayNumber){
     +'<span data-like-status></span><span class="preset-limit-countdown" data-like-countdown hidden></span></div>'
     +'<div class="hint" data-broadcast-progress hidden></div>'
     +(a.vk_id?'<span class="jwt">Номер: '+esc(a.vk_id)+'</span>':'')
-    +(a.email?'<span class="jwt">Email: '+esc(a.email)+'</span><span class="jwt" data-email-code-status hidden style="cursor:pointer" title="Нажми, чтобы скопировать код" onclick="event.stopPropagation();copyEmailCode(this)"></span>':'')+'</div>'
+    +(a.email?'<span class="jwt">Email: '+esc(a.email)+(a.email_provider?' ('+esc(EMAIL_PROVIDER_LABELS_JS[a.email_provider]||a.email_provider)+')':'')+'</span><span class="jwt" data-email-code-status hidden style="cursor:pointer" title="Нажми, чтобы скопировать код" onclick="event.stopPropagation();copyEmailCode(this)"></span>':'')+'</div>'
     +'<div class="account-actions" onclick="event.stopPropagation()">'
     +'<button class="copy-btn" type="button" data-copy="'+esc(jwt)+'" onclick="copyText(this)"'
     +(jwt?'':' disabled')+'>Copy JWT</button>'
@@ -8293,7 +8416,8 @@ def presets_page():
     return _render(PAGE_PRESETS, "presets", None, f={},
                    preset_aliases=PRESET_ALIASES,
                    city_populations={name.casefold(): population for name, _, _, population in RUSSIAN_CITIES},
-                   default_feed_filter=_default_feed_filter(_load_onboarding_settings()))
+                   default_feed_filter=_default_feed_filter(_load_onboarding_settings()),
+                   email_provider_labels=EMAIL_PROVIDER_LABELS)
 
 
 @app.route("/api/vk-pool-stats", methods=["GET"])
@@ -8454,6 +8578,7 @@ def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: di
 
                 label = _add_preset_account(f"{label_prefix}_{r.get('user_id') or uuid.uuid4().hex[:8]}", {
                     "email": r.get("email", ""),
+                    "email_provider": r.get("email_provider", ""),
                     "jwt": r["jwt"],
                     "moderation_status": r.get("moderation_status"),
                     "user_id": r.get("user_id", ""),
@@ -8468,7 +8593,8 @@ def _bulk_register_worker(job: dict, count: int, label_prefix: str, settings: di
                 })
                 registered += 1
                 _bump_daily_stat(label_prefix, "registered")
-                say(f"зарегистрирован {label} (id={r.get('user_id')}, email={r.get('email')}), запускаю онбординг...")
+                provider_label = EMAIL_PROVIDER_LABELS.get(r.get("email_provider", ""), r.get("email_provider", ""))
+                say(f"зарегистрирован {label} (id={r.get('user_id')}, email={r.get('email')} [{provider_label}]), запускаю онбординг...")
 
                 log_lines: list = []
                 tee = lambda m: log_lines.append(m)
@@ -8758,15 +8884,16 @@ def settings_page():
         if f["filter_gender"] in FEED_GENDERS:
             # banwords сюда не входят в SETTING_TEXT_FIELDS/форму — берём текущее сохранённое
             # значение из f, иначе эта полная перезапись файла стёрла бы список бановорд.
-            _save_onboarding_settings({key: f[key] for key in (*SETTING_TEXT_FIELDS, "language", "interest", "cities", "zodiac", "zodiac_touch", "banwords", "extra_photo_count", "photo_uniq", "random_profile")})
+            _save_onboarding_settings({key: f[key] for key in (*SETTING_TEXT_FIELDS, "language", "interest", "cities", "zodiac", "zodiac_touch", "banwords", "extra_photo_count", "photo_uniq", "random_profile", "email_domains")})
             saved = True
         else:
             error = "Выбери, кого искать."
     f["banwords"] = _banwords_list(f)
+    f["email_domains"] = _email_domains_list(f)
     page = _render(PAGE_SETTINGS, "settings", None, error=error, f=f, saved=saved,
                    vk_added=None, vk_stats=_vk_pool_stats(), proxy_added=None,
                    proxy_stats=_proxy_pool_stats(), proxy_cleared=request.args.get("proxy_cleared") == "1",
-                   bw_msg=_banwords_message(request.args))
+                   bw_msg=_banwords_message(request.args), ed_msg=_email_domains_message(request.args))
     return page, 400 if error else 200
 
 
@@ -8857,6 +8984,53 @@ def settings_banwords_clear():
         s["banwords"] = []
         _save_onboarding_settings(s)
     return redirect("/settings?bw_cleared=1#banwords", code=303)
+
+
+@app.route("/settings/email-domains", methods=["POST"])
+def settings_email_domains_add():
+    """Дописывает домены для email-регистрации (по одному на строку) к пулу — регистрация
+    берёт случайный домен из пула на каждую анкету (см. _email_domain_pool). Каждый домен
+    должен сам иметь Cloudflare Email Routing catch-all на тот же Gmail-ящик, что и
+    EMAIL_REG_DOMAIN, иначе код письма не придёт."""
+    raw = request.form.get("email_domains_bulk", "")
+    with _SETTINGS_WRITE_LOCK:
+        s = _load_onboarding_settings()
+        domains = _email_domains_list(s)
+        seen = set(domains)
+        added = 0
+        for line in raw.splitlines():
+            domain = line.strip().lstrip("@").lower()
+            if not domain or domain in seen:
+                continue
+            domains.append(domain)
+            seen.add(domain)
+            added += 1
+        if added:
+            s["email_domains"] = domains
+            _save_onboarding_settings(s)
+    return redirect(f"/settings?ed_added={added}&ed_total={len(domains)}#email-domains", code=303)
+
+
+@app.route("/settings/email-domains/delete", methods=["POST"])
+def settings_email_domains_delete():
+    target = request.form.get("domain", "").strip().lstrip("@").lower()
+    with _SETTINGS_WRITE_LOCK:
+        s = _load_onboarding_settings()
+        domains = _email_domains_list(s)
+        kept = [d for d in domains if d != target]
+        if len(kept) != len(domains):
+            s["email_domains"] = kept
+            _save_onboarding_settings(s)
+    return redirect("/settings?ed_removed=1#email-domains", code=303)
+
+
+@app.route("/settings/email-domains/clear", methods=["POST"])
+def settings_email_domains_clear():
+    with _SETTINGS_WRITE_LOCK:
+        s = _load_onboarding_settings()
+        s["email_domains"] = []
+        _save_onboarding_settings(s)
+    return redirect("/settings?ed_cleared=1#email-domains", code=303)
 
 
 @app.route("/settings/vk-pool", methods=["POST"])
