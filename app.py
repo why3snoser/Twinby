@@ -5656,7 +5656,7 @@ def _run_full_onboarding_once(c, settings: dict, tee, *, preset: str, label: str
     profile_settings = _randomize_profile_settings({**settings, "city_id": ""} if city else settings, gender, tee)
     fill_profile(c, _DictForm(profile_settings), tee)
 
-    video_ok = _try_random_video(c, tee, max_attempts=3)
+    video_ok = _try_random_video(c, tee, max_attempts=None)
     tee("  видео-верификация: " + ("пройдена" if video_ok else "не пройдена/пропущена (не критично)"))
 
     return {"ok": True, "video_verified": video_ok, "city": city, "birthday": birthday_raw}
