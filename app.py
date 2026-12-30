@@ -5061,12 +5061,38 @@ def _pick_city_point(settings: dict, preset: str | None, account: dict) -> tuple
     city = random.choice(unused_cities or free_cities or names)
     return city, random.choice(available[city] or points[city])
 
+def _resolve_closer_city_id(client) -> str | None:
+    """GET get_closer_city/ по уже отправленному location и вернуть id города из их справочника
+    (то же поле, что PATCH /me ждёт как "city" — см. main["city"] = city_id при ручной смене города).
+    Официальное приложение делает этот запрос при входе; софт раньше его не вызывал, из-за чего
+    "city" в /me оставался null и анкета не попадала в поиск/ленту, несмотря на валидный location."""
+    try:
+        closer = client.call("GET", tw.API["get_closer_city"])
+    except (_WebClientResponseError, httpx.RequestError) as exc:
+        print(f"get_closer_city: запрос не удался, city не обновлён: {exc}")
+        return None
+    if isinstance(closer, list):
+        closer = closer[0] if closer else None
+    if not isinstance(closer, dict):
+        print(f"get_closer_city: неожиданный формат ответа: {closer!r}")
+        return None
+    city_id = closer.get("id", closer.get("cityId"))
+    return str(city_id) if city_id is not None else None
+
+
 def _write_account_location(client, label: str, account: dict, city: str, point: dict) -> None:
     client.call("PATCH", tw.API["me"], json={
         "location": f"POINT({point['lon']} {point['lat']})",
         "language": "EN",
         "systemLocale": "en_US",
     })
+    city_id = _resolve_closer_city_id(client)
+    if city_id is not None:
+        try:
+            client.call("PATCH", tw.API["me"], json={"city": city_id})
+        except (_WebClientResponseError, httpx.RequestError) as exc:
+            print(f"PATCH /me city={city_id}: не удалось применить: {exc}")
+            city_id = None
     with ACCOUNTS_LOCK:
         if ACCOUNTS.get(label) is not account:
             raise RuntimeError("Анкета изменилась при назначении города.")
@@ -5075,6 +5101,8 @@ def _write_account_location(client, label: str, account: dict, city: str, point:
             if isinstance(name, str) and name and canonical_city_name(name) not in history:
                 history.append(canonical_city_name(name))
         account.update(city=city, city_point=point, city_history=history)
+        if city_id is not None:
+            account["city_id"] = city_id
         _save_accounts(ACCOUNTS)
 
 

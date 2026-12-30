@@ -43,6 +43,8 @@ API = {
     "oauth_by_token": "/api/auth/v3/oauth/by-token",
     "agreement": "/api/users/agreement/",
     "me": "/api/users/me/",
+    "get_closer_city": "/api/users/get_closer_city/",  # GET -> город по текущему location; формат ответа
+                                                         # не подтверждён дампом, см. _write_account_location в app.py
     "filter": "/api/users/me/filter/",
     "photo": "/api/photo/",
     "targets": "/api/user-target/",
