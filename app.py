@@ -23,6 +23,7 @@ import time
 import traceback
 import uuid
 import base64
+import hashlib
 import imaplib
 import email as email_lib
 import sys
