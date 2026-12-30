@@ -5660,6 +5660,69 @@ def process_liveness_video(video_bytes: bytes, tee) -> bytes:
             os.remove(tmp_out_path)
 
 
+
+def _xor_bytes(b: bytes) -> int:
+    r = 0
+    for x in b:
+        r ^= x
+    return r
+
+def _parse_top_boxes(data: bytes):
+    out, i = [], 0
+    while i + 8 <= len(data):
+        size = int.from_bytes(data[i:i+4], "big")
+        typ = data[i+4:i+8]
+        if size < 8 or i + size > len(data):
+            break
+        out.append((i, size, typ))
+        i += size
+    return out
+
+def _strip_wide(video: bytes) -> bytes:
+    data = video
+    while True:
+        boxes = _parse_top_boxes(data)
+        if not boxes:
+            break
+        off, size, typ = boxes[-1]
+        if typ == b"wide":
+            data = data[:off]
+        else:
+            break
+    return data
+
+def _build_wide(h32: bytes, flag: int = 0, pad_len: int = 59) -> bytes:
+    mini = bytes([flag, 1]) + h32
+    chk = 36 ^ _xor_bytes(h32)
+    body = (
+        (36).to_bytes(2, "big") + (1).to_bytes(2, "big")
+        + mini + bytes([chk]) + b"\x00" * pad_len
+    )
+    twpd_size = 8 + len(body) + 4
+    wide_size = 8 + twpd_size
+    twpd_box = twpd_size.to_bytes(4, "big") + b"twpd" + body + wide_size.to_bytes(4, "big")
+    return wide_size.to_bytes(4, "big") + b"wide" + twpd_box
+
+def _jwt_uuid(jwt_token: str) -> str:
+    p = jwt_token.split(".")[1]
+    p += "=" * (-len(p) % 4)
+    return str(json.loads(base64.urlsafe_b64decode(p))["uuid"])
+
+def _ensure_wide_twpd(video: bytes, jwt_token: str, tee) -> bytes:
+    """Если в конце уже есть wide — шлём как есть.
+    Иначе добавляем wide/twpd с h = sha256(uuid из JWT)."""
+    boxes = _parse_top_boxes(video)
+    has_wide = bool(boxes) and boxes[-1][2] == b"wide"
+    if has_wide:
+        tee("[wide] в видео уже есть wide/twpd — отправляю как есть")
+        return video
+
+    h32 = hashlib.sha256(_jwt_uuid(jwt_token).encode()).digest()
+    wb = _build_wide(h32)
+    tee(f"[wide] добавлен wide/twpd (h={h32.hex()[:16]}..., pad=59)")
+    return _strip_wide(video) + wb
+
+
 def send_liveness(c, video_file, tee) -> None:
     """Отправка готового (запатченного) liveness-видео.
 
