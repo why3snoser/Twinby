@@ -5061,38 +5061,56 @@ def _pick_city_point(settings: dict, preset: str | None, account: dict) -> tuple
     city = random.choice(unused_cities or free_cities or names)
     return city, random.choice(available[city] or points[city])
 
-def _resolve_closer_city_id(client) -> str | None:
-    """GET get_closer_city/ по уже отправленному location и вернуть id города из их справочника
-    (то же поле, что PATCH /me ждёт как "city" — см. main["city"] = city_id при ручной смене города).
-    Официальное приложение делает этот запрос при входе; софт раньше его не вызывал, из-за чего
-    "city" в /me оставался null и анкета не попадала в поиск/ленту, несмотря на валидный location."""
-    try:
-        closer = client.call("GET", tw.API["get_closer_city"])
-    except (_WebClientResponseError, httpx.RequestError) as exc:
-        print(f"get_closer_city: запрос не удался, city не обновлён: {exc}")
-        return None
-    if isinstance(closer, list):
-        closer = closer[0] if closer else None
-    if not isinstance(closer, dict):
-        print(f"get_closer_city: неожиданный формат ответа: {closer!r}")
-        return None
-    city_id = closer.get("id", closer.get("cityId"))
+def _extract_closer_city_id(closer) -> str | None:
+    """Достаёт id города из ответа get_closer_city/, поддерживая варианты формы ответа:
+    плоский {"id"|"cityId": ...}, вложенный {"city": {"id"|"cityId": ...}} и список любого из них."""
+    item = closer[0] if isinstance(closer, list) and closer else closer
+    if isinstance(item, dict) and isinstance(item.get("city"), dict):
+        item = item["city"]
+    city_id = item.get("id", item.get("cityId")) if isinstance(item, dict) else None
     return str(city_id) if city_id is not None else None
 
 
-def _write_account_location(client, label: str, account: dict, city: str, point: dict) -> None:
-    client.call("PATCH", tw.API["me"], json={
+def _resolve_closer_city_id(client, tee) -> str | None:
+    """GET get_closer_city/ по уже отправленному location и вернуть id города из их справочника
+    (то же поле, что PATCH /me ждёт как "city" — см. main["city"] = city_id при ручной смене города).
+    Официальное приложение делает этот запрос при входе; софт раньше его не вызывал, из-за чего
+    "city" в /me оставался null и анкета не попадала в поиск/ленту, несмотря на валидный location.
+    При любом сбое или неожиданном ответе ничего не ломает — просто оставляет city как было."""
+    path = tw.API["get_closer_city"]
+    tee(f"GET {path}")
+    try:
+        closer = client.call("GET", path)
+    except (_WebClientResponseError, httpx.RequestError) as exc:
+        tee(f"GET {path} -> ошибка, city не обновлён: {exc}")
+        return None
+    dumped = json.dumps(closer, ensure_ascii=False)[:300]
+    tee(f"GET {path} -> {dumped}")
+    city_id = _extract_closer_city_id(closer)
+    if city_id is None:
+        tee(f"GET {path}: не нашёл id/cityId в ответе, city не обновлён (полный ответ выше)")
+    return city_id
+
+
+def _write_account_location(client, label: str, account: dict, city: str, point: dict,
+                             tee=print) -> None:
+    patch_path = tw.API["me"]
+    tee(f"PATCH {patch_path} (location)")
+    client.call("PATCH", patch_path, json={
         "location": f"POINT({point['lon']} {point['lat']})",
         "language": "EN",
         "systemLocale": "en_US",
     })
-    city_id = _resolve_closer_city_id(client)
+    city_id = _resolve_closer_city_id(client, tee)
     if city_id is not None:
+        tee(f"PATCH {patch_path} city={city_id}")
         try:
-            client.call("PATCH", tw.API["me"], json={"city": city_id})
+            result = client.call("PATCH", patch_path, json={"city": city_id})
         except (_WebClientResponseError, httpx.RequestError) as exc:
-            print(f"PATCH /me city={city_id}: не удалось применить: {exc}")
+            tee(f"PATCH {patch_path} city={city_id} -> ошибка, city не обновлён: {exc}")
             city_id = None
+        else:
+            tee(f"PATCH {patch_path} city={city_id} -> {json.dumps(result, ensure_ascii=False)[:300]}")
     with ACCOUNTS_LOCK:
         if ACCOUNTS.get(label) is not account:
             raise RuntimeError("Анкета изменилась при назначении города.")
@@ -5115,7 +5133,7 @@ def _set_onboarding_city(client, settings: dict, preset: str | None, label: str,
             return None
 
         city, point = selected
-        _write_account_location(client, label, account, city, point)
+        _write_account_location(client, label, account, city, point, tee=tee)
         tee(f"  город: {city}, точка: {point['name']}")
         return city
 
@@ -10879,31 +10897,33 @@ def _fix_account_location(label: str, account: dict) -> dict:
     if _account_is_blocked(account):
         return {"ok": False, "skipped": True, "error": ACCOUNT_BLOCKED_MESSAGE}
 
-    def tee(_message):
-        pass
+    log_lines: list[str] = []
+
+    def tee(message):
+        log_lines.append(str(message))
 
     def send(jwt_token: str) -> None:
         client = _make_web_client(jwt_token, False, tee)
-        _write_account_location(client, label, account, city, point)
+        _write_account_location(client, label, account, city, point, tee=tee)
 
     try:
         send(token)
     except Exception as exc:
         message = str(exc)
         if not _is_token_expired_error(message):
-            return {"ok": False, "error": message}
+            return {"ok": False, "error": message, "log": log_lines}
         if not _refresh_account_jwt(label, tee):
-            return {"ok": False, "error": message}
+            return {"ok": False, "error": message, "log": log_lines}
         with ACCOUNTS_LOCK:
             refreshed = ACCOUNTS.get(label)
             new_token = refreshed.get("jwt") if refreshed else ""
         if not new_token:
-            return {"ok": False, "error": "нет JWT после обновления"}
+            return {"ok": False, "error": "нет JWT после обновления", "log": log_lines}
         try:
             send(new_token)
         except Exception as exc2:
-            return {"ok": False, "error": str(exc2)}
-    return {"ok": True}
+            return {"ok": False, "error": str(exc2), "log": log_lines}
+    return {"ok": True, "log": log_lines}
 
 
 @app.post("/api/presets/fix-locations")
@@ -10929,15 +10949,19 @@ def api_preset_fix_locations():
 
     def worker(item):
         label, account = item
-        return _fix_account_location(label, account)
+        result = _fix_account_location(label, account)
+        result["label"] = label
+        return result
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         results = list(pool.map(worker, targets))
 
     fixed = sum(1 for r in results if r.get("ok"))
     skipped = sum(1 for r in results if r.get("skipped"))
-    errors = sum(1 for r in results if not r.get("ok") and not r.get("skipped"))
-    return jsonify(ok=True, fixed=fixed, skipped=skipped, errors=errors, checked=len(targets))
+    failed = [r for r in results if not r.get("ok") and not r.get("skipped")]
+    sample_errors = [f"{r['label']}: {r.get('error', '')}" for r in failed[:3]]
+    return jsonify(ok=True, fixed=fixed, skipped=skipped, errors=len(failed), checked=len(targets),
+                   sample_errors=sample_errors)
 
 
 REDO_JOBS_LOCK = threading.Lock()
@@ -11655,7 +11679,7 @@ def _like_loop_for_account(label: str, stop_event: threading.Event, tee,
                 if selected is None:
                     return "none"
                 city, point = selected
-                _write_account_location(c, label, acc, city, point)
+                _write_account_location(c, label, acc, city, point, tee=tee)
         except (PresetRequestStopped, _AccountBlockedError):
             raise
         except Exception as exc:
