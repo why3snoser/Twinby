@@ -10870,6 +10870,22 @@ def api_debug_raw_profile():
                    profile={k: profile.get(k) for k in keys})
 
 
+@app.get("/api/debug/fix-location-one")
+def api_debug_fix_location_one():
+    """Диагностика: прогоняет _fix_account_location для ОДНОГО аккаунта и отдаёт
+    полный log (все GET/PATCH, включая get_closer_city и второй PATCH city), а не
+    только sample_errors, как массовая кнопка. Делает реальный PATCH, как и кнопка."""
+    label = request.args.get("label", "").strip()
+    if not label:
+        return jsonify(ok=False, error="Укажи ?label=."), 400
+    with ACCOUNTS_LOCK:
+        account = ACCOUNTS.get(label)
+    if account is None:
+        return jsonify(ok=False, error="Аккаунт не найден."), 404
+    result = _fix_account_location(label, account)
+    return jsonify(result)
+
+
 @app.post("/api/presets/check-status")
 def api_preset_check_status():
     """Кнопка «Проверить статус у всех»: та же сверка с Twinby, что и одиночная
