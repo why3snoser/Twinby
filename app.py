@@ -5063,11 +5063,16 @@ def _pick_city_point(settings: dict, preset: str | None, account: dict) -> tuple
 
 def _extract_closer_city_id(closer) -> str | None:
     """Достаёт id города из ответа get_closer_city/, поддерживая варианты формы ответа:
-    плоский {"id"|"cityId": ...}, вложенный {"city": {"id"|"cityId": ...}} и список любого из них."""
+    плоский {"id"|"cityId": ...}, вложенный {"city": {"id"|"cityId": ...}} и список любого из них.
+    ПОДТВЕРЖДЕНО дампом 2026-12-30: get_closer_city/ отдаёт {"id": <geo-id>, "cityId": <city-id>,
+    "name", "regionName"} — и "id" там НЕ город (PATCH /me {"city": id} падает с HTTP 500),
+    а "cityId" — тот самый id, что /api/city/ отдаёт как "id" и что реально принимает PATCH /me.
+    Поэтому здесь порядок обратный тому, что в /api/city/: сначала cityId, потом id (запасной вариант
+    на случай другой формы ответа)."""
     item = closer[0] if isinstance(closer, list) and closer else closer
     if isinstance(item, dict) and isinstance(item.get("city"), dict):
         item = item["city"]
-    city_id = item.get("id", item.get("cityId")) if isinstance(item, dict) else None
+    city_id = item.get("cityId", item.get("id")) if isinstance(item, dict) else None
     return str(city_id) if city_id is not None else None
 
 
