@@ -5097,9 +5097,46 @@ def _resolve_closer_city_id(client, tee) -> str | None:
     return city_id
 
 
+def _device_identity(account: dict) -> tuple[str, str]:
+    """ID и push-токен устройства для аккаунта: генерируются один раз и переиспользуются при
+    повторных вызовах (как у настоящего устройства — оно не меняет deviceId на каждом запуске)."""
+    device_id = account.get("device_id")
+    token = account.get("device_token")
+    if not device_id or not token:
+        device_id = uuid.uuid4().hex
+        token = (base64.urlsafe_b64encode(os.urandom(16)).decode().rstrip("=") + ":APA91b" +
+                 base64.urlsafe_b64encode(os.urandom(100)).decode().rstrip("="))
+    return device_id, token
+
+
+def _register_device(client, tee, account: dict) -> tuple[str, str] | None:
+    """POST /api/device/ — регистрация устройства с push-токеном, как это делает официальное
+    приложение на каждом запуске (mitm-дамп 2026-12-30, Dart-клиент шлёт это сразу после входа,
+    до открытия WS-соединения). Гипотеза: один из сигналов "настоящего устройства", без которого
+    анкета может хуже попадать в выдачу у других, даже при корректных city/location. При сбое
+    не ломает остальной флоу — просто логирует и возвращает None."""
+    device_id, token = _device_identity(account)
+    path = tw.API["device"]
+    body = {
+        "token": token,
+        "os": '3.11.4 (stable) (Tue Mar 24 01:02:20 2026 -0700) on "android_x64"',
+        "type": "android",
+        "deviceId": device_id,
+    }
+    tee(f"POST {path} (device)")
+    try:
+        result = client.call("POST", path, json=body, headers={"Idempotency-Key": str(uuid.uuid4())})
+    except (_WebClientResponseError, httpx.RequestError) as exc:
+        tee(f"POST {path} -> ошибка, устройство не зарегистрировано: {exc}")
+        return None
+    tee(f"POST {path} -> {json.dumps(result, ensure_ascii=False)[:300]}")
+    return device_id, token
+
+
 def _write_account_location(client, label: str, account: dict, city: str, point: dict,
                              tee=print) -> None:
     patch_path = tw.API["me"]
+    device_identity = _register_device(client, tee, account)
     tee(f"PATCH {patch_path} (location)")
     client.call("PATCH", patch_path, json={
         "location": f"POINT({point['lat']} {point['lon']})",
@@ -5127,6 +5164,8 @@ def _write_account_location(client, label: str, account: dict, city: str, point:
         account.update(city=city, city_point=point, city_history=history)
         if city_id is not None:
             account["city_id"] = city_id
+        if device_identity is not None:
+            account["device_id"], account["device_token"] = device_identity
         _save_accounts(ACCOUNTS)
 
 

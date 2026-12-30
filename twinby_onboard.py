@@ -44,7 +44,8 @@ API = {
     "agreement": "/api/users/agreement/",
     "me": "/api/users/me/",
     "get_closer_city": "/api/users/get_closer_city/",  # GET -> город по текущему location; формат ответа
-                                                         # не подтверждён дампом, см. _write_account_location в app.py
+                                                         # подтверждён дампом, см. _write_account_location в app.py
+    "device": "/api/device/",  # POST -> регистрация устройства/push-токена, см. _register_device в app.py
     "filter": "/api/users/me/filter/",
     "photo": "/api/photo/",
     "targets": "/api/user-target/",
