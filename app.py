@@ -1046,6 +1046,11 @@ EMAIL_REG_DOMAIN = os.environ.get("EMAIL_REG_DOMAIN", "twbreg.xyz")
 EMAIL_REG_IMAP_HOST = os.environ.get("EMAIL_REG_IMAP_HOST", "imap.gmail.com")
 EMAIL_REG_IMAP_USER = os.environ.get("EMAIL_REG_IMAP_USER", "")
 EMAIL_REG_IMAP_PASSWORD = os.environ.get("EMAIL_REG_IMAP_PASSWORD", "")
+# Личный API-токен mail.td (personal_full / "Full Account Access", mail.td/pro -> API Tokens).
+# Без него provider="mailtd" у multitempmail падает на create() и регистрация тихо
+# переключается на свой домен (см. _register_email_code) — не секрет, который должен
+# лежать в коде или коммититься, только в переменных окружения (локально/на Northflank).
+MAILTD_API_KEY = os.environ.get("MAILTD_API_KEY", "")
 
 
 def _email_domains_list(settings: dict) -> list[str]:
@@ -1972,6 +1977,8 @@ def _register_email_code(proxy: str = "", *, raise_connection_error: bool = Fals
             mtm_kw: dict = {"timeout": 30}
             if proxy:
                 mtm_kw["proxy"] = proxy
+            if provider == "mailtd" and MAILTD_API_KEY:
+                mtm_kw["api_key"] = MAILTD_API_KEY
             try:
                 mailbox = TempMailClient(provider=provider, **mtm_kw).create()
             except Exception:
