@@ -10844,6 +10844,38 @@ def api_accounts_check_onboarding():
     return jsonify(result), status
 
 
+@app.get("/api/debug/incoming-likes")
+def api_debug_incoming_likes():
+    """Диагностика (временная): сколько реальных входящих лайков видно у одного
+    аккаунта через GET /api/dating/action/incoming/, плюс moderationStatus/
+    onboardingCompleted/isPremium/verified из GET /me. Ничего не меняет на Twinby."""
+    label = request.args.get("label", "").strip()
+    if not label:
+        return jsonify(ok=False, error="Укажи ?label=."), 400
+    with ACCOUNTS_LOCK:
+        account = ACCOUNTS.get(label)
+    if account is None:
+        return jsonify(ok=False, error="Аккаунт не найден."), 404
+    token = account.get("jwt") or ""
+    if not token:
+        return jsonify(ok=False, error="У аккаунта нет JWT."), 409
+    try:
+        client = _make_web_client(token, False, lambda _msg: None, proxy=account.get("proxy") or "")
+    except _AccountBlockedError as exc:
+        return jsonify(ok=False, error=str(exc)), 409
+    try:
+        me = client.call("GET", tw.API["me"])
+        incoming = client.call("GET", INCOMING_LIKES_PATH)
+    except (_WebClientResponseError, httpx.RequestError) as exc:
+        return jsonify(ok=False, error=str(exc)), 502
+    finally:
+        client.http.close()
+    me_keys = ("city", "nameCity", "moderationStatus", "onboardingCompleted", "isPremium", "verified")
+    return jsonify(ok=True,
+                   me={k: me.get(k) for k in me_keys} if isinstance(me, dict) else me,
+                   incoming_count=incoming.get("count") if isinstance(incoming, dict) else incoming)
+
+
 @app.post("/api/presets/check-status")
 def api_preset_check_status():
     """Кнопка «Проверить статус у всех»: та же сверка с Twinby, что и одиночная
