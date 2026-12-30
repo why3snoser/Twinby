@@ -9800,6 +9800,29 @@ def api_downloader_verified():
     return jsonify(ok=True, updated=len(matched), unknown=unknown)
 
 
+@app.route("/api/downloader/dead", methods=["POST"])
+def api_downloader_dead():
+    """Downloader сообщает, что аккаунт забанен (экран Twinby с Account ID/Log out/
+    Support вместо обычного профиля) — помечаем мёртвым, чтобы больше не раздавать."""
+    denied = _downloader_gate()
+    if denied is not None:
+        return denied
+    data = request.get_json(silent=True) or {}
+    phone = _phone_digits(data.get("phone")) if isinstance(data, dict) else ""
+    email = str(data.get("email") or "").strip().lower() if isinstance(data, dict) else ""
+    reason = str(data.get("reason") or "заблокирован (Twinby)")[:200]
+    if not phone and not email:
+        return jsonify(ok=False, error="Укажи номер или email."), 400
+    with ACCOUNTS_LOCK:
+        matched = [label for label, account in ACCOUNTS.items()
+                   if (phone and _phone_digits(account.get("vk_id")) == phone)
+                   or (email and (account.get("email") or "").strip().lower() == email)]
+        if matched:
+            for label in matched:
+                _mark_account_dead(label, reason, lambda *_a, **_k: None)
+    return jsonify(ok=True, updated=len(matched))
+
+
 @app.route("/api/downloader/email-code", methods=["POST"])
 def api_downloader_email_code():
     """Downloader уже запустил отправку кода входа на email в самом приложении — тут
